@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<!--
+  Unified SOC dashboard.
+
+  Single file, no build step, Chart.js from CDN -- the same stack both
+  per-sensor dashboards already use. Matching them was deliberate: three
+  dashboards a reviewer can read end to end beats one that needs npm install.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOC Platform &mdash; unified view</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2230; --line:#30363d;
+    --fg:#e6edf3; --dim:#8b949e;
+    --acc:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --crit:#ff7b72;
+    --ips:#f78166; --labctl:#79c0ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+         padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+  h1{font-size:15px;margin:0;letter-spacing:.5px}
+  h1 span{color:var(--dim);font-weight:400}
+  .conn{margin-left:auto;display:flex;align-items:center;gap:10px;color:var(--dim);font-size:11px}
+  .conn a{color:var(--acc);text-decoration:none;border:1px solid var(--line);
+          border-radius:5px;padding:2px 7px}
+  .conn a:hover{border-color:var(--acc)}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--bad)}
+  .dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+
+  .wrap{padding:14px 18px;display:grid;gap:14px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+  .panel h2{font-size:11px;text-transform:uppercase;letter-spacing:1px;
+            color:var(--dim);margin:0 0 10px;font-weight:600}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:11px 13px}
+  .card .n{font-size:24px;font-weight:600;line-height:1.15}
+  .card .l{font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--dim)}
+
+  .filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  select,input,button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
+        border-radius:6px;padding:5px 8px;font:inherit;font-size:12px}
+  button{cursor:pointer}
+  button:hover{border-color:var(--acc)}
+  button.active{border-color:var(--acc);color:var(--acc)}
+  label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);font-size:12px}
+
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid3{display:grid;grid-template-columns:2fr 1fr 1fr;gap:14px}
+  @media(max-width:1000px){.grid2,.grid3{grid-template-columns:1fr}}
+
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th{text-align:left;color:var(--dim);font-weight:600;font-size:10px;
+     text-transform:uppercase;letter-spacing:.8px;padding:0 8px 6px 0;border-bottom:1px solid var(--line)}
+  td{padding:4px 8px 4px 0;border-bottom:1px solid rgba(48,54,61,.4);white-space:nowrap;
+     overflow:hidden;text-overflow:ellipsis;max-width:340px}
+  tbody tr:hover{background:rgba(88,166,255,.06)}
+
+  .feed{max-height:420px;overflow:auto}
+  .feed tr{cursor:pointer}
+  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;
+       letter-spacing:.4px;border:1px solid transparent}
+  .src-ips{color:var(--ips);border-color:rgba(247,129,102,.35);background:rgba(247,129,102,.08)}
+  .src-labctl{color:var(--labctl);border-color:rgba(121,192,255,.35);background:rgba(121,192,255,.08)}
+  .sev-1{color:var(--dim)} .sev-2{color:var(--acc)} .sev-3{color:var(--warn)}
+  .sev-4{color:var(--bad)} .sev-5{color:var(--crit);font-weight:600}
+  .blocked{color:var(--ok)} .observed{color:var(--warn)}
+  .mono-dim{color:var(--dim)}
+
+  /* ATT&CK matrix */
+  .matrix{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+  .tactic{min-width:160px;flex:1}
+  .tactic h3{font-size:10px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);
+             margin:0 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line)}
+  .tactic h3 em{display:block;font-style:normal;color:#5a6470;font-size:9px;letter-spacing:.5px}
+  .tech{background:var(--panel2);border:1px solid var(--line);border-radius:5px;
+        padding:6px 7px;margin-bottom:5px;font-size:11px}
+  .tech.hit{border-color:var(--bad);background:rgba(248,81,73,.10)}
+  .tech.hit.crit{border-color:var(--crit);background:rgba(255,123,114,.16)}
+  .tech.miss{opacity:.4}
+  .tech .id{color:var(--acc);font-size:10px}
+  .tech .nm{display:block;color:var(--fg);margin:1px 0}
+  .tech .ct{float:right;font-weight:600}
+  .tech.miss .ct{color:var(--dim);font-weight:400}
+
+  /* health strip */
+  .health{display:flex;gap:10px;flex-wrap:wrap}
+  .sensor{flex:1;min-width:210px;background:var(--panel2);border:1px solid var(--line);
+          border-radius:6px;padding:9px 11px}
+  .sensor .top{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+  .sensor .name{font-weight:600}
+  .sensor .st{font-size:10px;text-transform:uppercase;letter-spacing:.8px;padding:1px 6px;border-radius:4px}
+  .st.healthy{color:var(--ok);background:rgba(63,185,80,.12)}
+  .st.degraded{color:var(--warn);background:rgba(210,153,34,.12)}
+  .st.stale{color:var(--bad);background:rgba(248,81,73,.12)}
+  .st.unknown{color:var(--dim);background:rgba(139,148,158,.12)}
+  .sensor .kv{color:var(--dim);font-size:11px}
+  .sensor .kv b{color:var(--fg);font-weight:600}
+
+  .corr{border-left:2px solid var(--bad);padding:7px 10px;margin-bottom:7px;
+        background:rgba(248,81,73,.06);border-radius:0 5px 5px 0}
+  .corr .ip{font-weight:600;color:var(--bad)}
+  .corr .meta{color:var(--dim);font-size:11px}
+
+  .empty{color:var(--dim);font-style:italic;padding:10px 0}
+  dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);
+         border-radius:8px;max-width:min(860px,92vw);max-height:82vh;padding:0}
+  dialog::backdrop{background:rgba(0,0,0,.6)}
+  dialog .dh{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid var(--line)}
+  dialog pre{margin:0;padding:14px;overflow:auto;max-height:64vh;font-size:11.5px;color:#c9d1d9}
+  canvas{max-height:210px}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SOC PLATFORM <span>&mdash; unified view</span></h1>
+  <div class="filters">
+    <select id="f-source"><option value="">all sensors</option></select>
+    <select id="f-attack"><option value="">all attack classes</option></select>
+    <select id="f-window">
+      <option value="">all time</option>
+      <option value="15">last 15m</option>
+      <option value="60">last 1h</option>
+      <option value="1440">last 24h</option>
+    </select>
+    <input id="f-ip" placeholder="source IP" size="13">
+    <label class="chk"><input type="checkbox" id="f-alerts"> alerts only</label>
+    <button id="f-reset">reset</button>
+  </div>
+  <div class="conn">
+    <span id="sensor-links"></span>
+    <span class="dot" id="dot"></span><span id="conn-t">connecting</span>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="cards" id="cards"></div>
+
+  <div class="panel">
+    <h2>sensor health</h2>
+    <div class="health" id="health"></div>
+    <div id="ops-errors"></div>
+  </div>
+
+  <div class="grid3">
+    <div class="panel">
+      <h2>events over time <span class="mono-dim" id="bucket-label"></span></h2>
+      <canvas id="c-timeline"></canvas>
+    </div>
+    <div class="panel">
+      <h2>attack classes</h2>
+      <canvas id="c-attack"></canvas>
+    </div>
+    <div class="panel">
+      <h2>by sensor</h2>
+      <canvas id="c-source"></canvas>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>MITRE ATT&amp;CK coverage &mdash; observed vs. taxonomy</h2>
+    <div class="matrix" id="matrix"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <h2>cross-sensor correlation &mdash; IPs seen by both sensors</h2>
+      <div id="corr"></div>
+    </div>
+    <div class="panel">
+      <h2>top sources</h2>
+      <table><thead><tr><th>source ip</th><th>events</th><th>alerts</th></tr></thead>
+      <tbody id="top-src"></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>live feed <span class="mono-dim" id="feed-n"></span></h2>
+    <div class="feed">
+      <table>
+        <thead><tr><th>time</th><th>sensor</th><th>sev</th><th>source ip</th>
+        <th>attack</th><th>technique</th><th>outcome</th><th>detail</th></tr></thead>
+        <tbody id="feed"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<dialog id="drill">
+  <div class="dh"><b>OCSF event</b><span class="mono-dim" id="drill-id"></span>
+    <button style="margin-left:auto" onclick="document.getElementById('drill').close()">close</button></div>
+  <pre id="drill-body"></pre>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+const MAX_FEED = 250;
+let charts = {}, feedRows = [];
+
+// ---- filters ---------------------------------------------------------------
+function filters(){
+  const p = new URLSearchParams();
+  const add = (k,v) => { if(v) p.set(k,v); };
+  add('source',       $('#f-source').value);
+  add('attack_class', $('#f-attack').value);
+  add('window',       $('#f-window').value);
+  add('src_ip',       $('#f-ip').value.trim());
+  if($('#f-alerts').checked) p.set('alerts_only','1');
+  return p.toString();
+}
+
+// A client-side mirror of the server filter, so a streamed event is only shown
+// if it would have matched the current query. Without it the live feed quietly
+// ignores the filters the user just set.
+function matchesFilters(e){
+  const s = $('#f-source').value, a = $('#f-attack').value, ip = $('#f-ip').value.trim();
+  if(s  && e.source !== s) return false;
+  if(a  && e.attack_class !== a) return false;
+  if(ip && e.src_ip !== ip) return false;
+  if($('#f-alerts').checked && !e.is_alert) return false;
+  const w = $('#f-window').value;
+  if(w && e.time < Date.now() - w*60000) return false;
+  return true;
+}
+
+// ---- rendering helpers -----------------------------------------------------
+const fmtTime = ms => new Date(ms).toISOString().slice(11,19);
+const esc = s => String(s ?? '').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
+
+function feedRow(e){
+  const outcome = e.disposition === 'Blocked'
+      ? '<span class="blocked">blocked</span>'
+      : (e.is_alert ? '<span class="observed">observed</span>' : '<span class="mono-dim">allowed</span>');
+  const detail = e.rule || (e.method ? `${e.method} ${e.path||''}`.slice(0,60) : (e.message||''));
+  return `<tr data-uid="${esc(e.uid)}">
+    <td class="mono-dim">${fmtTime(e.time)}</td>
+    <td><span class="tag src-${esc(e.source)}">${esc(e.source)}</span></td>
+    <td class="sev-${e.severity_id}">${esc(e.severity)}</td>
+    <td>${esc(e.src_ip||'-')}</td>
+    <td>${esc(e.attack_class||'-')}</td>
+    <td class="mono-dim">${esc(e.technique||'-')}</td>
+    <td>${outcome}</td>
+    <td class="mono-dim" title="${esc(detail)}">${esc(detail)}</td>
+  </tr>`;
+}
+
+function renderFeed(){
+  $('#feed').innerHTML = feedRows.map(feedRow).join('');
+  $('#feed-n').textContent = `(${feedRows.length})`;
+}
+
+function pushEvent(e){
+  if(!matchesFilters(e)) return;
+  feedRows.unshift(e);
+  if(feedRows.length > MAX_FEED) feedRows.length = MAX_FEED;
+  renderFeed();
+}
+
+// ---- charts ----------------------------------------------------------------
+const CH = {grid:'rgba(48,54,61,.5)', tick:'#8b949e'};
+const axes = {
+  x:{grid:{color:CH.grid}, ticks:{color:CH.tick, font:{size:10}}},
+  y:{grid:{color:CH.grid}, ticks:{color:CH.tick, font:{size:10}}, beginAtZero:true}
+};
+
+function upsertChart(id, cfg){
+  if(charts[id]){ charts[id].destroy(); }
+  charts[id] = new Chart($('#'+id), cfg);
+}
+
+function bucketLabel(seconds){
+  if(!seconds) return '';
+  if(seconds < 60)   return `(${seconds}s buckets)`;
+  if(seconds < 3600) return `(${seconds/60}m buckets)`;
+  if(seconds < 86400)return `(${seconds/3600}h buckets)`;
+  return `(${seconds/86400}d buckets)`;
+}
+
+// Labels shorten as buckets widen: HH:MM is meaningless on a 1-second bucket
+// and noise on a 1-day one.
+function timeLabel(ms, bucketSeconds){
+  const d = new Date(ms).toISOString();
+  if(bucketSeconds < 60)    return d.slice(11,19);
+  if(bucketSeconds < 86400) return d.slice(11,16);
+  return d.slice(0,10);
+}
+
+function drawTimeline(tl, bucketSeconds){
+  upsertChart('c-timeline', {
+    type:'line',
+    data:{ labels: tl.map(b=>timeLabel(b.bucket_ms, bucketSeconds)),
+      datasets:[
+        {label:'events', data:tl.map(b=>b.total), borderColor:'#58a6ff',
+         backgroundColor:'rgba(88,166,255,.12)', fill:true, tension:.3, pointRadius:0},
+        {label:'alerts', data:tl.map(b=>b.alerts), borderColor:'#f85149',
+         backgroundColor:'rgba(248,81,73,.12)', fill:true, tension:.3, pointRadius:0}
+      ]},
+    options:{responsive:true, maintainAspectRatio:false, scales:axes,
+      plugins:{legend:{labels:{color:CH.tick, boxWidth:10, font:{size:10}}}}}
+  });
+}
+
+function drawDoughnut(id, obj, palette){
+  const labels = Object.keys(obj), data = Object.values(obj);
+  upsertChart(id, {
+    type:'doughnut',
+    data:{labels, datasets:[{data, backgroundColor:labels.map((l,i)=>palette(l,i)),
+          borderColor:'#161b22', borderWidth:2}]},
+    options:{responsive:true, maintainAspectRatio:false, cutout:'58%',
+      plugins:{legend:{position:'right', labels:{color:CH.tick, boxWidth:9, font:{size:10}}}}}
+  });
+}
+
+const ATTACK_COLORS = ['#f85149','#d29922','#58a6ff','#3fb950','#bc8cff','#f78166','#79c0ff','#56d4dd'];
+const SOURCE_COLORS = {ips:'#f78166', labctl:'#79c0ff'};
+
+// ---- ATT&CK matrix ---------------------------------------------------------
+// Renders the full taxonomy, not only what was observed. An empty cell is a
+// finding in itself: either the rule set doesn't cover that technique, or
+// nobody has tried it against the lab yet.
+function drawMatrix(payload){
+  const counts = {};
+  payload.observed.forEach(o => {
+    counts[o.technique_uid] = (counts[o.technique_uid]||0) + o.n;
+  });
+
+  const tactics = {};
+  payload.taxonomy.forEach(t => {
+    (tactics[t.tactic_uid] ??= {name:t.tactic_name, uid:t.tactic_uid, techs:{}});
+    const cell = (tactics[t.tactic_uid].techs[t.technique_uid] ??=
+        {uid:t.technique_uid, name:t.technique_name, classes:[], sev:0});
+    cell.classes.push(t.label);
+    cell.sev = Math.max(cell.sev, t.severity_id);
+  });
+
+  // ATT&CK kill-chain order, so the matrix reads left to right like the real one.
+  const ORDER = ['TA0043','TA0001','TA0002','TA0003','TA0006','TA0007'];
+  const ordered = Object.values(tactics)
+    .sort((a,b) => (ORDER.indexOf(a.uid)+1||99) - (ORDER.indexOf(b.uid)+1||99));
+
+  $('#matrix').innerHTML = ordered.map(t => `
+    <div class="tactic">
+      <h3>${esc(t.name)}<em>${esc(t.uid)}</em></h3>
+      ${Object.values(t.techs).map(c => {
+        const n = counts[c.uid] || 0;
+        const cls = n ? (c.sev >= 5 ? 'tech hit crit' : 'tech hit') : 'tech miss';
+        return `<div class="${cls}" title="${esc(c.classes.join(', '))}">
+          <span class="ct">${n}</span>
+          <span class="id">${esc(c.uid)}</span>
+          <span class="nm">${esc(c.name)}</span>
+        </div>`;
+      }).join('')}
+    </div>`).join('');
+}
+
+// ---- health ----------------------------------------------------------------
+function drawHealth(h){
+  if(!h.sensors.length){ $('#health').innerHTML = '<div class="empty">no sensors have reported yet</div>'; return; }
+  $('#health').innerHTML = h.sensors.map(s => {
+    const silent = s.silent_seconds == null ? '&mdash;'
+      : s.silent_seconds < 90 ? `${s.silent_seconds}s ago`
+      : s.silent_seconds < 5400 ? `${Math.round(s.silent_seconds/60)}m ago`
+      : `${Math.round(s.silent_seconds/3600)}h ago`;
+    return `<div class="sensor">
+      <div class="top"><span class="name">${esc(s.sensor)}</span>
+        <span class="st ${esc(s.status)}">${esc(s.status)}</span>
+        <span class="kv" style="margin-left:auto">${silent}</span></div>
+      <div class="kv"><b>${s.events}</b> events &middot; <b>${s.alerts}</b> alerts
+        &middot; <b>${s.errors||0}</b> errors</div>
+      <div class="kv"><b>${s.block_failures||0}</b> block failures
+        &middot; <b>${s.restarts||0}</b> restarts</div>
+    </div>`;
+  }).join('');
+
+  $('#ops-errors').innerHTML = h.recent_errors.length ? `
+    <table style="margin-top:10px"><thead><tr><th>time</th><th>sensor</th><th>kind</th><th>message</th></tr></thead>
+    <tbody>${h.recent_errors.map(e => `<tr>
+      <td class="mono-dim">${fmtTime(e.time_ms)}</td>
+      <td><span class="tag src-${esc(e.source)}">${esc(e.source)}</span></td>
+      <td class="sev-3">${esc(e.kind)}</td>
+      <td class="mono-dim">${esc(e.message)}</td></tr>`).join('')}</tbody></table>` : '';
+}
+
+// ---- correlations ----------------------------------------------------------
+function drawCorrelations(rows){
+  if(!rows.length){
+    $('#corr').innerHTML = `<div class="empty">no cross-sensor correlations yet &mdash;
+      both sensors must see the same IP within the window</div>`;
+    return;
+  }
+  $('#corr').innerHTML = rows.map(r => `
+    <div class="corr">
+      <div><span class="ip">${esc(r.src_ip)}</span>
+        ${r.sources.map(s=>`<span class="tag src-${esc(s)}">${esc(s)}</span>`).join(' ')}</div>
+      <div class="meta">${fmtTime(r.first_ms)}&ndash;${fmtTime(r.last_ms)} &middot;
+        ${r.events} events &middot; ${r.alerts} alerts &middot;
+        ${esc(r.attack_classes.join(', ') || '-')}</div>
+    </div>`).join('');
+}
+
+// ---- refresh ---------------------------------------------------------------
+const j = u => fetch(u).then(r => r.json());
+
+async function refresh(){
+  const q = filters();
+  const [stats, events, corr, matrix, health] = await Promise.all([
+    j('/api/stats?'+q), j('/api/events?limit=150&'+q),
+    j('/api/correlations'), j('/api/attack-matrix'), j('/api/health')
+  ]);
+
+  const benign = stats.total_events - stats.total_alerts;
+  $('#cards').innerHTML = [
+    ['events', stats.total_events, ''],
+    ['alerts', stats.total_alerts, 'sev-4'],
+    ['benign', benign, 'mono-dim'],
+    ['sensors', Object.keys(stats.by_source).length, ''],
+    ['attack classes', Object.keys(stats.by_attack_class).filter(k=>k!=='(benign)').length, ''],
+    ['techniques', Object.keys(stats.by_technique).filter(k=>k!=='(none)').length, 'sev-2'],
+    ['correlated ips', corr.length, corr.length ? 'sev-4' : 'mono-dim'],
+  ].map(([l,n,c]) => `<div class="card"><div class="n ${c}">${n}</div><div class="l">${l}</div></div>`).join('');
+
+  $('#bucket-label').textContent = bucketLabel(stats.bucket_seconds);
+  drawTimeline(stats.timeline, stats.bucket_seconds || 60);
+  drawDoughnut('c-attack', stats.by_attack_class,
+    (l,i) => l === '(benign)' ? '#30363d' : ATTACK_COLORS[i % ATTACK_COLORS.length]);
+  drawDoughnut('c-source', stats.by_source, l => SOURCE_COLORS[l] || '#8b949e');
+
+  $('#top-src').innerHTML = stats.top_sources.map(s => `<tr>
+    <td>${esc(s.src_ip)}</td><td>${s.events}</td>
+    <td class="${s.alerts ? 'sev-4' : 'mono-dim'}">${s.alerts||0}</td></tr>`).join('');
+
+  drawCorrelations(corr);
+  drawMatrix(matrix);
+  drawHealth(health);
+
+  feedRows = events;
+  renderFeed();
+}
+
+async function loadFilterOptions(){
+  const f = await j('/api/filters');
+  $('#f-source').innerHTML = '<option value="">all sensors</option>' +
+    f.sources.map(s => `<option>${esc(s)}</option>`).join('');
+  $('#f-attack').innerHTML = '<option value="">all attack classes</option>' +
+    f.attack_classes.map(s => `<option>${esc(s)}</option>`).join('');
+
+  // Link out to each sensor's own console. The Week 2 decision was to keep all
+  // three dashboards; three dashboards you cannot navigate between is not
+  // really three dashboards.
+  const links = f.sensor_dashboards || {};
+  $('#sensor-links').innerHTML = Object.entries(links)
+    .map(([name, url]) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(name)} console ↗</a>`)
+    .join(' ');
+}
+
+// ---- drill-down ------------------------------------------------------------
+$('#feed').addEventListener('click', async ev => {
+  const tr = ev.target.closest('tr[data-uid]');
+  if(!tr) return;
+  const uid = tr.dataset.uid;
+  $('#drill-id').textContent = uid;
+  $('#drill-body').textContent = 'loading…';
+  $('#drill').showModal();
+  const full = await j('/api/event/' + encodeURIComponent(uid));
+  $('#drill-body').textContent = JSON.stringify(full, null, 2);
+});
+
+// ---- stream ----------------------------------------------------------------
+function connect(){
+  const es = new EventSource('/api/stream');
+  es.addEventListener('hello', () => {
+    $('#dot').classList.add('on'); $('#conn-t').textContent = 'live';
+  });
+  es.onmessage = m => pushEvent(JSON.parse(m.data));
+  es.onerror = () => {
+    $('#dot').classList.remove('on'); $('#conn-t').textContent = 'reconnecting';
+  };
+}
+
+// ---- wire up ---------------------------------------------------------------
+['#f-source','#f-attack','#f-window','#f-alerts'].forEach(s =>
+  $(s).addEventListener('change', refresh));
+let ipTimer;
+$('#f-ip').addEventListener('input', () => {
+  clearTimeout(ipTimer); ipTimer = setTimeout(refresh, 350);
+});
+$('#f-reset').addEventListener('click', () => {
+  $('#f-source').value=''; $('#f-attack').value=''; $('#f-window').value='';
+  $('#f-ip').value=''; $('#f-alerts').checked=false; refresh();
+});
+
+loadFilterOptions().then(refresh).then(connect);
+// Aggregates are recomputed on a slow timer; the feed updates instantly over
+// SSE. Splitting them means a busy sensor doesn't trigger a chart redraw per
+// event, which is what makes a live dashboard unusable.
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

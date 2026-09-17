@@ -1,0 +1,51 @@
+title: Automated Scanner User-Agent
+id: 5f1a2b30-0012-4c00-9a01-soc0000000012
+status: stable
+description: >
+  Scanner identified by a parsed user-agent field. Field-bound, so it compiles
+  to labctl only -- the IPS inspects raw packet payload and has no parsed
+  user-agent to bind to. The compiler reports it as unsupported for the IPS
+  target rather than silently dropping it; a compiler that quietly discards a
+  rule is worse than one that fails.
+references:
+  - https://attack.mitre.org/techniques/T1595/002/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  selection:
+    c-useragent|contains:
+      - "sqlmap"
+      - "nikto"
+      - "nmap"
+      - "nuclei"
+      - "dirbuster"
+      - "gobuster"
+      - "wpscan"
+      - "masscan"
+      - "hydra"
+      - "feroxbuster"
+      - "ffuf"
+  condition: selection
+falsepositives:
+  - A user agent string a human deliberately set to a scanner name.
+  - Authorised assessment windows.
+level: low
+tags:
+  - attack.t1595.002
+  - attack.ta0043
+x-soc-platform:
+  attack_class: scanner
+  targets: ["labctl"]
+  ports: [80, 8080, 443]
+  legacy_rule_names: {}
+  tests:
+    positive:
+      - "GET / HTTP/1.1 User-Agent: sqlmap/1.7.2"
+      - "GET / HTTP/1.1 User-Agent: gobuster/3.6"
+      - "GET / HTTP/1.1 User-Agent: ffuf/2.1.0"
+    negative:
+      - "GET /index.html HTTP/1.1 User-Agent: Mozilla/5.0 (X11; Linux x86_64)"
+      - "GET / HTTP/1.1 User-Agent: curl/8.5.0"
+      - "GET / HTTP/1.1 User-Agent: Googlebot/2.1"

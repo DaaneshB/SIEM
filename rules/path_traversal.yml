@@ -1,0 +1,63 @@
+title: Path Traversal Attempt
+id: 5f1a2b30-0003-4c00-9a01-soc0000000003
+status: stable
+description: >
+  Relative or absolute path manipulation used to reach files outside the web
+  root. Note /etc/passwd and /etc/shadow are classified as credential access,
+  not traversal -- see the credential_access rule.
+references:
+  - https://owasp.org/www-community/attacks/Path_Traversal
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    # Two or more segments, not one. A single "../" inside a URL is routinely
+    # emitted by a misconfigured front-end building relative links --
+    # "/assets/../assets/app.js" is benign and appeared 21 times in a 2000-line
+    # benign corpus. Traversal intent means escaping the root, which needs
+    # repetition; one segment that resolves back inside the root does not.
+    - "../../"
+    - "..\\..\\"
+    - "../..\\"
+    - "..%2f..%2f"
+    - "%2e%2e%2f%2e%2e%2f"
+    - "..%252f"
+    - "\\windows\\system32"
+    - "/proc/self/environ"
+    - "/proc/self/cmdline"
+  condition: keywords
+falsepositives:
+  - A front-end that builds deeply-relative asset URLs, e.g.
+    "/static/../../shared/x.js". Requiring two segments removes the common
+    single-segment case but not this one.
+  - Authorised directory-traversal testing against the lab targets.
+level: high
+tags:
+  - attack.t1083
+  - attack.ta0007
+x-soc-platform:
+  attack_class: path_traversal
+  ports: [80, 8080, 443, 21]
+  legacy_rule_names:
+    "\\windows\\system32": "Directory Traversal (Windows)"
+    "../../": "Path Traversal Dot-Dot"
+    "/proc/self/environ": "Path Traversal (Absolute Path)"
+  tests:
+    positive:
+      - "GET /ftp/../../../../etc/hosts HTTP/1.1"
+      - "GET /view?f=..\\..\\windows\\system32\\config\\sam HTTP/1.1"
+      - "GET /f?p=%2e%2e%2f%2e%2e%2fboot.ini HTTP/1.1"
+      - "GET /read?file=/proc/self/environ HTTP/1.1"
+      - "GET /f?p=..%2f..%2fetc%2fhosts HTTP/1.1"
+    negative:
+      - "GET /index.html HTTP/1.1"
+      - "GET /assets/img/logo.png HTTP/1.1"
+      - "GET /developers/docs HTTP/1.1"
+      - "POST /api/upload HTTP/1.1"
+      # Found by the benign corpus: a single "../" is a front-end artifact,
+      # not traversal. 21 occurrences in 2000 benign requests.
+      - "GET /assets/../assets/app.js HTTP/1.1"
+      - "GET /downloads/v1.2.3/installer.pkg HTTP/1.1"
+      - "GET /media/2026/09/photo.1234.jpg HTTP/1.1"

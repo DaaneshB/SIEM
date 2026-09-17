@@ -1,0 +1,280 @@
+"""soc-ingest -- the collector.
+
+    soc-ingest backfill --source ips    --path ips_events.log
+    soc-ingest backfill --source labctl --path access.log --target juice-shop
+    soc-ingest tail     --source labctl --path access.log
+    soc-ingest stats
+    soc-ingest correlate
+
+Backfill is idempotent (deterministic event uids), so re-running it over a
+growing log file is always safe -- which is what makes `tail` optional rather
+than load-bearing.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Any, Iterator, Optional
+
+from soc_core.mappers import ips as ips_mapper
+from soc_core.mappers import labctl as labctl_mapper
+from soc_core.mappers import ops as ops_mapper
+from soc_core.store import EventStore
+
+SOURCES = ("ips", "labctl")
+
+
+def _map_file(source: str, path: str, target: Optional[str]) -> Iterator[dict[str, Any]]:
+    if source == "ips":
+        return ips_mapper.map_file(path)
+    return labctl_mapper.map_file(path, target=target)
+
+
+def _map_line(source: str, line: str, target: Optional[str]) -> Optional[dict[str, Any]]:
+    if source == "ips":
+        return ips_mapper.map_line(line)
+    return labctl_mapper.map_line(line, target=target)
+
+
+def cmd_backfill(args: argparse.Namespace) -> int:
+    if not os.path.exists(args.path):
+        print(f"error: no such file: {args.path}", file=sys.stderr)
+        return 1
+
+    with EventStore(args.db) as store:
+        result = store.insert_many(_map_file(args.source, args.path, args.target))
+        print(
+            f"{args.source}: {result.inserted} new, {result.already_present} already "
+            f"present ({result.read} mapped) -> {args.db}"
+        )
+        if result.collisions:
+            # Not a re-ingest. The source log contained events this schema
+            # cannot tell apart -- surface it rather than let it look routine.
+            print(
+                f"  note: {result.collisions} event(s) collapsed -- byte-identical "
+                f"lines within the same second. The combined log format has no "
+                f"request id, so they are indistinguishable in the file. "
+                f"Use the native emit hook for exact counts."
+            )
+
+        if args.source == "ips":
+            # Same file, second pass, different table. The IPS log interleaves
+            # detections and housekeeping; the two mappers partition it.
+            ops = store.insert_ops_many(ops_mapper.map_file(args.path))
+            if ops.read:
+                print(f"{args.source}: {ops.inserted} new ops records, "
+                      f"{ops.already_present} already present")
+
+        print(f"store now holds {store.count()} events")
+    return 0
+
+
+def cmd_tail(args: argparse.Namespace) -> int:
+    """Follow a log file and ingest new lines as they land.
+
+    Polls rather than using inotify, matching how both projects' existing
+    dashboards follow their logs -- same behaviour on Linux, macOS and
+    Windows, and it survives log rotation.
+    """
+    print(f"tailing {args.path} as source={args.source} -> {args.db} (ctrl-c to stop)")
+    position: Optional[int] = None
+    inserted = 0
+    ops_inserted = 0
+
+    with EventStore(args.db) as store:
+        try:
+            while True:
+                try:
+                    size = os.path.getsize(args.path)
+                except OSError:
+                    time.sleep(args.poll)
+                    continue
+
+                if position is None:
+                    position = 0 if args.from_start else size
+                if size < position:      # rotated or truncated
+                    position = 0
+
+                if size > position:
+                    with open(args.path, "r", encoding="utf-8", errors="replace") as handle:
+                        handle.seek(position)
+                        for line in handle:
+                            event = _map_line(args.source, line, args.target)
+                            if event is not None and store.insert(event):
+                                inserted += 1
+                                if args.verbose:
+                                    print(_format_event(event))
+                            elif args.source == "ips":
+                                record = ops_mapper.map_line(line)
+                                if record is not None and store.insert_ops(record):
+                                    ops_inserted += 1
+                                    if args.verbose:
+                                        print(_format_ops(record))
+                        position = handle.tell()
+                time.sleep(args.poll)
+        except KeyboardInterrupt:
+            suffix = f", {ops_inserted} ops records" if ops_inserted else ""
+            print(f"\nstopped. {inserted} events ingested this run{suffix}.")
+    return 0
+
+
+def _format_event(event: dict[str, Any]) -> str:
+    when = datetime.fromtimestamp(event["time"] / 1000, tz=timezone.utc).strftime("%H:%M:%S")
+    attack = next(
+        (e["value"] for e in event.get("enrichments", []) if e["name"] == "attack_class"),
+        "-",
+    )
+    src = (event.get("src_endpoint") or {}).get("ip", "-")
+    return (
+        f"{when}  {event['class_name']:<18} {event['severity']:<13} "
+        f"{src:<16} {attack}"
+    )
+
+
+def _format_ops(record: dict[str, Any]) -> str:
+    when = datetime.fromtimestamp(record["time_ms"] / 1000, tz=timezone.utc).strftime("%H:%M:%S")
+    return f"{when}  {'ops:' + record['level']:<18} {record['kind']:<13} {record['message'][:60]}"
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    """Is each sensor alive, and is it failing at anything?"""
+    with EventStore(args.db) as store:
+        health = store.sensor_health(stale_after_seconds=args.stale_after)
+        recent_errors = store.ops_events(level="ERROR", limit=5)
+
+    if args.json:
+        print(json.dumps({"sensors": health, "recent_errors": recent_errors}, indent=2))
+        return 0
+
+    if not health:
+        print("no sensors have reported yet")
+        return 0
+
+    print(f"{'sensor':<10} {'status':<10} {'silent':>9}  {'events':>7} {'alerts':>7} "
+          f"{'errors':>7} {'blockfail':>10} {'restarts':>9}")
+    for row in health:
+        silent = f"{row['silent_seconds']}s" if row["silent_seconds"] is not None else "-"
+        print(
+            f"{row['sensor']:<10} {row['status']:<10} {silent:>9}  "
+            f"{row['events']:>7} {row['alerts']:>7} {row.get('errors', 0):>7} "
+            f"{row.get('block_failures', 0):>10} {row.get('restarts', 0):>9}"
+        )
+
+    if recent_errors:
+        print("\nrecent errors")
+        for err in recent_errors:
+            when = datetime.fromtimestamp(err["time_ms"] / 1000, tz=timezone.utc)
+            print(f"  {when:%H:%M:%S}  {err['kind']:<16} {err['message'][:70]}")
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    with EventStore(args.db) as store:
+        stats = store.stats()
+
+    if args.json:
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    print(f"events: {stats['total_events']}   alerts: {stats['total_alerts']}")
+    if stats["first_event_ms"]:
+        first = datetime.fromtimestamp(stats["first_event_ms"] / 1000, tz=timezone.utc)
+        last = datetime.fromtimestamp(stats["last_event_ms"] / 1000, tz=timezone.utc)
+        print(f"window: {first:%Y-%m-%d %H:%M:%S} .. {last:%Y-%m-%d %H:%M:%S} UTC")
+
+    _print_table("by source", stats["by_source"])
+    _print_table("by attack class", stats["by_attack_class"])
+    _print_table("by ATT&CK technique", stats["by_technique"])
+
+    if stats["top_sources"]:
+        print("\ntop sources")
+        for row in stats["top_sources"]:
+            print(f"  {row['src_ip']:<18} {row['events']:>5} events  {row['alerts'] or 0:>5} alerts")
+    return 0
+
+
+def _print_table(title: str, counts: dict[str, int]) -> None:
+    if not counts:
+        return
+    print(f"\n{title}")
+    width = max(len(str(k)) for k in counts)
+    for key, value in counts.items():
+        print(f"  {str(key):<{width}}  {value}")
+
+
+def cmd_correlate(args: argparse.Namespace) -> int:
+    """Show source IPs both sensors saw inside the same time window."""
+    with EventStore(args.db) as store:
+        rows = store.correlate_by_source_ip(window_seconds=args.window)
+
+    if not rows:
+        print("no cross-sensor correlations found")
+        print("(both sensors must have events for the same IP within "
+              f"{args.window}s -- check SOC_IPS_LOG_TZ if you expected some)")
+        return 0
+
+    print(f"cross-sensor correlations (window={args.window}s)\n")
+    for row in rows:
+        when = datetime.fromtimestamp(row["first_ms"] / 1000, tz=timezone.utc)
+        print(
+            f"  {row['src_ip']:<18} {when:%H:%M:%S}  "
+            f"sensors={'+'.join(sorted(row['sources']))}  "
+            f"events={row['events']}  alerts={row['alerts']}  "
+            f"classes={','.join(row['attack_classes']) or '-'}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="soc-ingest", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--db", default=os.environ.get("SOC_STORE_PATH", "soc_events.db"),
+                        help="event store path (default: $SOC_STORE_PATH or soc_events.db)")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def add_source_args(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--source", required=True, choices=SOURCES)
+        sub.add_argument("--path", required=True, help="log file to read")
+        sub.add_argument("--target", default=None,
+                         help="labctl target name to attribute requests to")
+
+    backfill = subparsers.add_parser("backfill", help="ingest an existing log file")
+    add_source_args(backfill)
+    backfill.set_defaults(func=cmd_backfill)
+
+    tail = subparsers.add_parser("tail", help="follow a log file and ingest live")
+    add_source_args(tail)
+    tail.add_argument("--poll", type=float, default=0.5, help="poll interval seconds")
+    tail.add_argument("--from-start", action="store_true",
+                      help="replay the file from the beginning")
+    tail.add_argument("--verbose", action="store_true", help="print each ingested event")
+    tail.set_defaults(func=cmd_tail)
+
+    stats = subparsers.add_parser("stats", help="summarise the store")
+    stats.add_argument("--json", action="store_true")
+    stats.set_defaults(func=cmd_stats)
+
+    health = subparsers.add_parser("health", help="sensor liveness and error summary")
+    health.add_argument("--stale-after", type=int, default=300,
+                        help="seconds of silence before a sensor is 'stale'")
+    health.add_argument("--json", action="store_true")
+    health.set_defaults(func=cmd_health)
+
+    correlate = subparsers.add_parser("correlate", help="find IPs seen by both sensors")
+    correlate.add_argument("--window", type=int, default=60, help="bucket size in seconds")
+    correlate.set_defaults(func=cmd_correlate)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

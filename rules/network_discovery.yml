@@ -1,0 +1,42 @@
+title: Network Service Discovery
+id: 5f1a2b30-0010-4c00-9a01-soc0000000010
+status: stable
+description: >
+  Enumeration of reachable services, including via protocol abuse such as the
+  FTP bounce technique. Deliberately separate from the scanner rule: service
+  enumeration (T1046) is a different tactic from a web scanner spraying
+  payloads at an application (T1595.002), and the analyst response differs.
+references:
+  - https://attack.mitre.org/techniques/T1046/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "Nmap NSE"
+    - "Nmap Scripting Engine"
+    - "PORT 127,0,0,1"
+    - "masscan"
+  condition: keywords
+falsepositives:
+  - Authorised vulnerability scanning windows.
+level: medium
+tags:
+  - attack.t1046
+  - attack.ta0007
+x-soc-platform:
+  attack_class: network_discovery
+  ports: [80, 8080, 443, 22, 21]
+  legacy_rule_names:
+    "Nmap NSE": "Nmap Service Scan"
+    "PORT 127,0,0,1": "FTP Bounce Attack"
+  tests:
+    positive:
+      - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine)"
+      - "PORT 127,0,0,1,0,80"
+      - "GET / HTTP/1.1 User-Agent: masscan/1.3"
+    negative:
+      - "GET /index.html HTTP/1.1"
+      - "GET /api/ports HTTP/1.1"
+      - "POST /api/scan-results HTTP/1.1"

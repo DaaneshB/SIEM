@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Rust
+socd/target/
+**/*.rs.bk
+
+# Runtime artefacts -- the store and the logs are generated, never committed.
+# The one that matters: a committed soc_events.db would ship whatever traffic
+# happened to be in it, and "sample data" that nobody curated is how a repo
+# leaks something it shouldn't.
+*.db
+*.db-wal
+*.db-shm
+ips_events.log
+access.log
+!samples/access.log
+!samples/benign.log
+!samples/ips_events.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

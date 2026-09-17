@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "soc-core"
+version = "0.1.0"
+description = "OCSF-conformant normalization layer joining the IPS and labctl telemetry sources"
+requires-python = ">=3.10"
+dependencies = []
+
+# Sigma is defined as YAML, so a YAML parser is not optional for the detection
+# engine. Kept out of the core dependency list anyway: the mappers, store and
+# ingest CLI all work without it, falling back to the vendored signature table.
+[project.optional-dependencies]
+detect = ["pyyaml>=6"]
+dashboard = ["flask>=3"]
+dev = ["pytest>=7", "flask>=3", "pyyaml>=6"]
+
+[project.scripts]
+soc-ingest = "soc_core.ingest.cli:main"
+soc-dashboard = "soc_core.dashboard.app:main"
+soc-sigma = "soc_core.detect.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["soc_core*"]
+
+[tool.setuptools.package-data]
+soc_core = ["store/*.sql", "dashboard/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

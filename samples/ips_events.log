@@ -1,0 +1,12 @@
+[2026-07-03 12:00:00.000] [INFO] IPS started | Mode: block | Threshold: 5 in 60s
+[2026-07-03 12:00:04.118] [ALERT] Signature match on inbound packet | SRC_IP: 198.51.100.23 | ATTACK: Automated SQL Scanner (sqlmap) | PORT: 80 | RESPONSE_TIME: 0.84ms
+[2026-07-03 12:00:04.902] [ALERT] Signature match on inbound packet | SRC_IP: 198.51.100.23 | ATTACK: SQL Injection (Union Based) | PORT: 80 | RESPONSE_TIME: 1.02ms
+[2026-07-03 12:00:05.410] [ALERT] Signature match on inbound packet | SRC_IP: 198.51.100.23 | ATTACK: SQL Injection (Boolean Blind) | PORT: 80 | RESPONSE_TIME: 0.91ms
+[2026-07-03 12:00:06.004] [ALERT] Signature match on inbound packet | SRC_IP: 198.51.100.23 | ATTACK: SQL Injection (Time-Based) | PORT: 80 | RESPONSE_TIME: 1.11ms
+[2026-07-03 12:00:06.550] [ALERT] Signature match on inbound packet | SRC_IP: 198.51.100.23 | ATTACK: SQL Injection (Comment-Based) | PORT: 80 | RESPONSE_TIME: 0.97ms
+[2026-07-03 12:00:06.612] [BLOCK] Blocked IP: 198.51.100.23 | SRC_IP: 198.51.100.23 | ATTACK: SQL Injection (Comment-Based) | PORT: 80 | RESPONSE_TIME: 12.44ms
+[2026-07-03 12:00:31.207] [ALERT] Signature match on inbound packet | SRC_IP: 203.0.113.77 | ATTACK: Directory Traversal (Linux) | PORT: 80 | RESPONSE_TIME: 0.72ms
+[2026-07-03 12:00:31.884] [ALERT] Signature match on inbound packet | SRC_IP: 203.0.113.77 | ATTACK: Password File Access (Linux) | PORT: 80 | RESPONSE_TIME: 0.66ms
+[2026-07-03 12:00:44.301] [ALERT] Signature match on inbound packet | SRC_IP: 203.0.113.9 | ATTACK: Remote Code Execution (Log4j) | PORT: 8080 | RESPONSE_TIME: 1.30ms
+[2026-07-03 12:00:44.377] [BLOCK] Blocked IP: 203.0.113.9 | SRC_IP: 203.0.113.9 | ATTACK: Remote Code Execution (Log4j) | PORT: 8080 | RESPONSE_TIME: 9.81ms
+[2026-07-03 12:00:52.010] [ERROR] Failed to block IP: 203.0.113.250 | SRC_IP: 203.0.113.250

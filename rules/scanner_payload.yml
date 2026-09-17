@@ -1,0 +1,47 @@
+title: Automated Scanner Payload Signature
+id: 5f1a2b30-0011-4c00-9a01-soc0000000011
+status: stable
+description: >
+  Scanner identifiers appearing anywhere in the request text. This is the
+  keyword-search half of scanner detection, so it compiles to both sensors;
+  the user-agent-field half lives in scanner_useragent.yml and compiles to
+  labctl only, because the IPS has no parsed user-agent on the packet path.
+references:
+  - https://attack.mitre.org/techniques/T1595/002/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "User-Agent: sqlmap"
+    - "User-Agent: Nikto"
+    - "User-Agent: Mozilla/5.0 (compatible; burp"
+    - "sqlmap/"
+    - "Nikto/"
+    - "nuclei/"
+  condition: keywords
+falsepositives:
+  - Authorised assessments. Scanner traffic is worth surfacing regardless,
+    which is why this is level low rather than suppressed.
+level: low
+tags:
+  - attack.t1595.002
+  - attack.ta0043
+x-soc-platform:
+  attack_class: scanner
+  ports: [80, 8080, 443]
+  legacy_rule_names:
+    "User-Agent: sqlmap": "Automated SQL Scanner (sqlmap)"
+    "User-Agent: Nikto": "Nikto Web Scanner"
+    "User-Agent: Mozilla/5.0 (compatible; burp": "Burp Suite Scanner"
+  tests:
+    positive:
+      - "GET / HTTP/1.1 User-Agent: sqlmap/1.7.2#stable"
+      - "GET /admin HTTP/1.1 User-Agent: Nikto/2.5.0"
+      - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (compatible; burp suite)"
+      - "GET /x HTTP/1.1 User-Agent: nuclei/3.1"
+    negative:
+      - "GET /index.html HTTP/1.1 User-Agent: Mozilla/5.0 (X11; Linux x86_64)"
+      - "GET /api/scan HTTP/1.1"
+      - "POST /api/report HTTP/1.1"

@@ -1,0 +1,57 @@
+title: Brute Force Indicator
+id: 5f1a2b30-0009-4c00-9a01-soc0000000009
+status: stable
+description: >
+  Automated authentication attempts, detected by *rate* rather than by client
+  identifier. A single request from libssh is not an attack; eight in a minute
+  is. The keyword list below still identifies candidate clients, and the
+  threshold block is what turns a candidate into a finding.
+
+  Week 3 shipped this as `experimental` precisely because it matched client
+  libraries and called that brute force. It is now a threshold rule evaluated
+  over the store, which is the only place the required state exists.
+references:
+  - https://attack.mitre.org/techniques/T1110/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "SSH-2.0-libssh"
+    - "SSH-2.0-Go"
+    - "hydra"
+    - "medusa/"
+    - "patator"
+  condition: keywords
+falsepositives:
+  - Legitimate automation that authenticates in bursts -- CI runners, backup
+    jobs, config-management agents. The threshold reduces this substantially
+    compared to flagging the client library alone, but a busy deploy pipeline
+    can still cross 8 in 60s.
+level: medium
+tags:
+  - attack.t1110
+  - attack.ta0006
+x-soc-platform:
+  attack_class: brute_force
+  kind: threshold
+  threshold:
+    field: src_ip
+    count: 8
+    window_seconds: 60
+    scope:
+      attack_class: brute_force
+  ports: [22, 21, 80, 443]
+  legacy_rule_names:
+    "SSH-2.0-libssh": "SSH Brute Force Indicator"
+  tests:
+    positive:
+      - "SSH-2.0-libssh-0.9.6"
+      - "GET /login HTTP/1.1 User-Agent: hydra"
+      - "POST /login HTTP/1.1 User-Agent: medusa/2.2"
+    negative:
+      - "SSH-2.0-OpenSSH_9.6"
+      - "GET /login HTTP/1.1"
+      - "GET /index.html HTTP/1.1"
+      - "POST /api/session HTTP/1.1"

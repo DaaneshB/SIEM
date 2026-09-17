@@ -1,0 +1,43 @@
+title: Web Shell Upload or Invocation
+id: 5f1a2b30-0006-4c00-9a01-soc0000000006
+status: stable
+description: Upload or invocation of a server-side backdoor script.
+references:
+  - https://attack.mitre.org/techniques/T1505/003/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "c99.php"
+    - "<?php system"
+    - "r57.php"
+    - "eval($_POST"
+    - "eval($_GET"
+    - "shell.jsp"
+    - "cmd.aspx"
+  condition: keywords
+falsepositives:
+  - Security research or CTF write-up sites hosting shell samples by name.
+level: critical
+tags:
+  - attack.t1505.003
+  - attack.ta0003
+x-soc-platform:
+  attack_class: webshell
+  ports: [80, 8080, 443]
+  legacy_rule_names:
+    "c99.php": "PHP Reverse Shell"
+    "<?php system": "PHP Web Shell Upload"
+  tests:
+    positive:
+      - "GET /uploads/c99.php?act=ls HTTP/1.1"
+      - "POST /upload.php body=<?php system($_GET['c']); ?> HTTP/1.1"
+      - "POST /x.php c=eval($_POST['a']) HTTP/1.1"
+      - "GET /tmp/shell.jsp HTTP/1.1"
+    negative:
+      - "GET /index.php HTTP/1.1"
+      - "GET /wp-admin/admin-ajax.php HTTP/1.1"
+      - "POST /api/upload HTTP/1.1"
+      - "GET /assets/main.css HTTP/1.1"

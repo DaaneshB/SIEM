@@ -1,0 +1,57 @@
+title: OS Command Injection Attempt
+id: 5f1a2b30-0005-4c00-9a01-soc0000000005
+status: stable
+description: >
+  Shell syntax injected into an application parameter. Distinct from
+  exploit_public_app: this is post-exploitation command execution (T1059),
+  not exploitation of a parser flaw (T1190).
+references:
+  - https://owasp.org/www-community/attacks/Command_Injection
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "$(whoami)"
+    - "; rm -rf /"
+    - "cmd.exe /c"
+    - "`id`"
+    - "system("
+    - ";cat "
+    - "&&whoami"
+    - "|id"
+    - ";id"
+    - "$(id)"
+    - "/bin/sh -c"
+    - "powershell -enc"
+  condition: keywords
+falsepositives:
+  - Code-hosting or paste sites where shell snippets are normal request bodies.
+  - The bare `system(` pattern matches PHP documentation URLs.
+level: critical
+tags:
+  - attack.t1059
+  - attack.ta0002
+x-soc-platform:
+  attack_class: cmd_injection
+  ports: [80, 8080, 443, 22]
+  legacy_rule_names:
+    "$(whoami)": "RCE (Bash Injection)"
+    "; rm -rf /": "Command Injection (Linux)"
+    "cmd.exe /c": "Command Injection (Windows)"
+    "`id`": "Command Injection (Backtick)"
+    "system(": "Perl Command Injection"
+  tests:
+    positive:
+      - "GET /ping?host=127.0.0.1;cat /etc/hosts HTTP/1.1"
+      - "GET /run?c=$(whoami) HTTP/1.1"
+      - "GET /x?y=`id` HTTP/1.1"
+      - "GET /admin?cmd=cmd.exe /c dir HTTP/1.1"
+      - "POST /exec payload=/bin/sh -c uname HTTP/1.1"
+      - "GET /ping?h=127.0.0.1%3Bcat%20/etc/hosts HTTP/1.1"
+    negative:
+      - "GET /index.html HTTP/1.1"
+      - "GET /api/systems HTTP/1.1"
+      - "GET /assets/id-card.png HTTP/1.1"
+      - "POST /api/checkout HTTP/1.1"

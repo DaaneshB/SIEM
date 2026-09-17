@@ -1,0 +1,511 @@
+{
+  "attack_version": "17.1",
+  "generated_from": "12 Sigma rules",
+  "rules": [
+    {
+      "attack_class": "sqli",
+      "field_selections": [],
+      "id": "5f1a2b30-0001-4c00-9a01-soc0000000001",
+      "keywords": [
+        "union select",
+        "union all select",
+        "union%20select",
+        "' or '1'='1",
+        "' or 1=1--",
+        " or 1=1",
+        "'--",
+        "waitfor delay",
+        "; drop table",
+        "sleep(",
+        "benchmark("
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "' OR '1'='1": "SQL Injection (Boolean Blind)",
+        "' OR 1=1--": "SQL Injection (Comment-Based)",
+        "; DROP TABLE": "SQL Injection (Stacked Queries)",
+        "WAITFOR DELAY": "SQL Injection (Time-Based)",
+        "union select": "SQL Injection (Union Based)"
+      },
+      "level": "high",
+      "ports": [
+        80,
+        443,
+        3306,
+        5432,
+        8080
+      ],
+      "severity_id": 4,
+      "tactic_name": "Initial Access",
+      "tactic_uid": "TA0001",
+      "technique_name": "Exploit Public-Facing Application",
+      "technique_uid": "T1190",
+      "title": "SQL Injection Attempt"
+    },
+    {
+      "attack_class": "xss",
+      "field_selections": [],
+      "id": "5f1a2b30-0002-4c00-9a01-soc0000000002",
+      "keywords": [
+        "<script",
+        "javascript:",
+        "<svg onload=",
+        "onerror=alert",
+        "onerror=",
+        "onload=",
+        "<img src=x",
+        "document.cookie"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "<script": "Cross-Site Scripting (XSS)",
+        "<svg onload=": "SVG/XML Injection (XSS)",
+        "javascript:": "JavaScript Event Handler Injection",
+        "onerror=alert": "HTML5 Event Handler Injection"
+      },
+      "level": "medium",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 3,
+      "tactic_name": "Execution",
+      "tactic_uid": "TA0002",
+      "technique_name": "Command and Scripting Interpreter: JavaScript",
+      "technique_uid": "T1059.007",
+      "title": "Cross-Site Scripting Attempt"
+    },
+    {
+      "attack_class": "path_traversal",
+      "field_selections": [],
+      "id": "5f1a2b30-0003-4c00-9a01-soc0000000003",
+      "keywords": [
+        "../../",
+        "..\\..\\",
+        "../..\\",
+        "..%2f..%2f",
+        "%2e%2e%2f%2e%2e%2f",
+        "..%252f",
+        "\\windows\\system32",
+        "/proc/self/environ",
+        "/proc/self/cmdline"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "../../": "Path Traversal Dot-Dot",
+        "/proc/self/environ": "Path Traversal (Absolute Path)",
+        "\\windows\\system32": "Directory Traversal (Windows)"
+      },
+      "level": "high",
+      "ports": [
+        21,
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 4,
+      "tactic_name": "Discovery",
+      "tactic_uid": "TA0007",
+      "technique_name": "File and Directory Discovery",
+      "technique_uid": "T1083",
+      "title": "Path Traversal Attempt"
+    },
+    {
+      "attack_class": "credential_access",
+      "field_selections": [],
+      "id": "5f1a2b30-0004-4c00-9a01-soc0000000004",
+      "keywords": [
+        "/etc/passwd",
+        "/etc/shadow",
+        "-----begin rsa private key-----",
+        "-----begin openssh private key-----",
+        "akia",
+        ".aws/credentials",
+        "id_rsa",
+        "jdbc:",
+        "mongodb://",
+        "postgres://",
+        "data source=",
+        ";password=",
+        "&password=root"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "-----BEGIN OPENSSH PRIVATE KEY-----": "Private Key Theft (OpenSSH)",
+        "-----BEGIN RSA PRIVATE KEY-----": "Private Key Theft (RSA)",
+        "/etc/passwd": "Password File Access (Linux)",
+        "/etc/shadow": "Directory Traversal (Linux)",
+        "AKIA": "AWS Credentials Exposure",
+        "jdbc:": "Database Connection String Leak"
+      },
+      "level": "high",
+      "ports": [
+        21,
+        22,
+        25,
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 4,
+      "tactic_name": "Credential Access",
+      "tactic_uid": "TA0006",
+      "technique_name": "Unsecured Credentials: Credentials In Files",
+      "technique_uid": "T1552.001",
+      "title": "Credential or Secret Exposure"
+    },
+    {
+      "attack_class": "cmd_injection",
+      "field_selections": [],
+      "id": "5f1a2b30-0005-4c00-9a01-soc0000000005",
+      "keywords": [
+        "$(whoami)",
+        "; rm -rf /",
+        "cmd.exe /c",
+        "`id`",
+        "system(",
+        ";cat ",
+        "&&whoami",
+        "|id",
+        ";id",
+        "$(id)",
+        "/bin/sh -c",
+        "powershell -enc"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "$(whoami)": "RCE (Bash Injection)",
+        "; rm -rf /": "Command Injection (Linux)",
+        "`id`": "Command Injection (Backtick)",
+        "cmd.exe /c": "Command Injection (Windows)",
+        "system(": "Perl Command Injection"
+      },
+      "level": "critical",
+      "ports": [
+        22,
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 5,
+      "tactic_name": "Execution",
+      "tactic_uid": "TA0002",
+      "technique_name": "Command and Scripting Interpreter",
+      "technique_uid": "T1059",
+      "title": "OS Command Injection Attempt"
+    },
+    {
+      "attack_class": "webshell",
+      "field_selections": [],
+      "id": "5f1a2b30-0006-4c00-9a01-soc0000000006",
+      "keywords": [
+        "c99.php",
+        "<?php system",
+        "r57.php",
+        "eval($_post",
+        "eval($_get",
+        "shell.jsp",
+        "cmd.aspx"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "<?php system": "PHP Web Shell Upload",
+        "c99.php": "PHP Reverse Shell"
+      },
+      "level": "critical",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 5,
+      "tactic_name": "Persistence",
+      "tactic_uid": "TA0003",
+      "technique_name": "Server Software Component: Web Shell",
+      "technique_uid": "T1505.003",
+      "title": "Web Shell Upload or Invocation"
+    },
+    {
+      "attack_class": "exploit_public_app",
+      "field_selections": [],
+      "id": "5f1a2b30-0007-4c00-9a01-soc0000000007",
+      "keywords": [
+        "${jndi:",
+        "jndi:ldap://",
+        "jndi:rmi://",
+        "jndi:dns://",
+        "${lower:j",
+        "<!entity",
+        "system \"file://",
+        "*)(uid=*",
+        "*)(objectclass=*"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "${jndi:": "Remote Code Execution (Log4j)",
+        "*)(uid=*": "LDAP Injection",
+        "<!ENTITY": "XML External Entity (XXE)"
+      },
+      "level": "critical",
+      "ports": [
+        80,
+        389,
+        443,
+        636,
+        8080,
+        8443
+      ],
+      "severity_id": 5,
+      "tactic_name": "Initial Access",
+      "tactic_uid": "TA0001",
+      "technique_name": "Exploit Public-Facing Application",
+      "technique_uid": "T1190",
+      "title": "Public Application Exploitation"
+    },
+    {
+      "attack_class": "file_inclusion",
+      "field_selections": [],
+      "id": "5f1a2b30-0008-4c00-9a01-soc0000000008",
+      "keywords": [
+        "php://filter",
+        "php://input",
+        "file://",
+        "data://text/plain",
+        "expect://",
+        "page=http",
+        "file=http",
+        "include=http",
+        "template=http",
+        "path=http",
+        "doc=http"
+      ],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "high",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 4,
+      "tactic_name": "Initial Access",
+      "tactic_uid": "TA0001",
+      "technique_name": "Exploit Public-Facing Application",
+      "technique_uid": "T1190",
+      "title": "Local or Remote File Inclusion"
+    },
+    {
+      "attack_class": "brute_force",
+      "field_selections": [],
+      "id": "5f1a2b30-0009-4c00-9a01-soc0000000009",
+      "keywords": [
+        "ssh-2.0-libssh",
+        "ssh-2.0-go",
+        "hydra",
+        "medusa/",
+        "patator"
+      ],
+      "kind": "threshold",
+      "legacy_names": {
+        "SSH-2.0-libssh": "SSH Brute Force Indicator"
+      },
+      "level": "medium",
+      "ports": [
+        21,
+        22,
+        80,
+        443
+      ],
+      "severity_id": 3,
+      "tactic_name": "Credential Access",
+      "tactic_uid": "TA0006",
+      "technique_name": "Brute Force",
+      "technique_uid": "T1110",
+      "threshold": {
+        "count": 8,
+        "field": "src_ip",
+        "scope": {
+          "attack_class": "brute_force"
+        },
+        "window_seconds": 60
+      },
+      "title": "Brute Force Indicator"
+    },
+    {
+      "attack_class": "network_discovery",
+      "field_selections": [],
+      "id": "5f1a2b30-0010-4c00-9a01-soc0000000010",
+      "keywords": [
+        "nmap nse",
+        "nmap scripting engine",
+        "port 127,0,0,1",
+        "masscan"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "Nmap NSE": "Nmap Service Scan",
+        "PORT 127,0,0,1": "FTP Bounce Attack"
+      },
+      "level": "medium",
+      "ports": [
+        21,
+        22,
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 3,
+      "tactic_name": "Discovery",
+      "tactic_uid": "TA0007",
+      "technique_name": "Network Service Discovery",
+      "technique_uid": "T1046",
+      "title": "Network Service Discovery"
+    },
+    {
+      "attack_class": "scanner",
+      "field_selections": [],
+      "id": "5f1a2b30-0011-4c00-9a01-soc0000000011",
+      "keywords": [
+        "user-agent: sqlmap",
+        "user-agent: nikto",
+        "user-agent: mozilla/5.0 (compatible; burp",
+        "sqlmap/",
+        "nikto/",
+        "nuclei/"
+      ],
+      "kind": "match",
+      "legacy_names": {
+        "User-Agent: Mozilla/5.0 (compatible; burp": "Burp Suite Scanner",
+        "User-Agent: Nikto": "Nikto Web Scanner",
+        "User-Agent: sqlmap": "Automated SQL Scanner (sqlmap)"
+      },
+      "level": "low",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 2,
+      "tactic_name": "Reconnaissance",
+      "tactic_uid": "TA0043",
+      "technique_name": "Active Scanning: Vulnerability Scanning",
+      "technique_uid": "T1595.002",
+      "title": "Automated Scanner Payload Signature"
+    },
+    {
+      "attack_class": "scanner",
+      "field_selections": [
+        {
+          "field": "c-useragent",
+          "op": "contains",
+          "require_all": false,
+          "values": [
+            "sqlmap",
+            "nikto",
+            "nmap",
+            "nuclei",
+            "dirbuster",
+            "gobuster",
+            "wpscan",
+            "masscan",
+            "hydra",
+            "feroxbuster",
+            "ffuf"
+          ]
+        }
+      ],
+      "id": "5f1a2b30-0012-4c00-9a01-soc0000000012",
+      "keywords": [],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "low",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 2,
+      "tactic_name": "Reconnaissance",
+      "tactic_uid": "TA0043",
+      "technique_name": "Active Scanning: Vulnerability Scanning",
+      "technique_uid": "T1595.002",
+      "title": "Automated Scanner User-Agent"
+    }
+  ],
+  "taxonomy": {
+    "brute_force": {
+      "label": "Brute Force",
+      "severity_id": 3,
+      "tactic_uid": "TA0006",
+      "technique_uid": "T1110"
+    },
+    "cmd_injection": {
+      "label": "Command Injection",
+      "severity_id": 5,
+      "tactic_uid": "TA0002",
+      "technique_uid": "T1059"
+    },
+    "credential_access": {
+      "label": "Credential / Secret Exposure",
+      "severity_id": 4,
+      "tactic_uid": "TA0006",
+      "technique_uid": "T1552.001"
+    },
+    "exploit_public_app": {
+      "label": "Public Application Exploitation",
+      "severity_id": 5,
+      "tactic_uid": "TA0001",
+      "technique_uid": "T1190"
+    },
+    "file_inclusion": {
+      "label": "Local/Remote File Inclusion",
+      "severity_id": 4,
+      "tactic_uid": "TA0001",
+      "technique_uid": "T1190"
+    },
+    "network_discovery": {
+      "label": "Network Service Discovery",
+      "severity_id": 3,
+      "tactic_uid": "TA0007",
+      "technique_uid": "T1046"
+    },
+    "path_traversal": {
+      "label": "Path Traversal",
+      "severity_id": 4,
+      "tactic_uid": "TA0007",
+      "technique_uid": "T1083"
+    },
+    "scanner": {
+      "label": "Automated Scanning",
+      "severity_id": 2,
+      "tactic_uid": "TA0043",
+      "technique_uid": "T1595.002"
+    },
+    "sqli": {
+      "label": "SQL Injection",
+      "severity_id": 4,
+      "tactic_uid": "TA0001",
+      "technique_uid": "T1190"
+    },
+    "unclassified": {
+      "label": "Unclassified Detection",
+      "severity_id": 2,
+      "tactic_uid": "TA0043",
+      "technique_uid": "T1595"
+    },
+    "webshell": {
+      "label": "Web Shell / Backdoor",
+      "severity_id": 5,
+      "tactic_uid": "TA0003",
+      "technique_uid": "T1505.003"
+    },
+    "xss": {
+      "label": "Cross-Site Scripting",
+      "severity_id": 3,
+      "tactic_uid": "TA0002",
+      "technique_uid": "T1059.007"
+    }
+  },
+  "version": 1
+}

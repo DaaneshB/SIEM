@@ -1,0 +1,65 @@
+title: SQL Injection Attempt
+id: 5f1a2b30-0001-4c00-9a01-soc0000000001
+status: stable
+description: >
+  SQL syntax injected into an application parameter. Consolidates the five
+  separate SQLi signatures the IPS previously carried; the original rule names
+  are preserved per-pattern under x-soc-platform.legacy_rule_names so historical
+  ips_events.log lines still resolve through the Week 1 taxonomy aliases.
+references:
+  - https://owasp.org/www-community/attacks/SQL_Injection
+  - https://attack.mitre.org/techniques/T1190/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "union select"
+    - "union all select"
+    - "union%20select"
+    - "' OR '1'='1"
+    - "' OR 1=1--"
+    - " or 1=1"
+    - "'--"
+    - "WAITFOR DELAY"
+    - "; DROP TABLE"
+    - "sleep("
+    - "benchmark("
+  condition: keywords
+falsepositives:
+  - Search queries where a user typed an apostrophe followed by two dashes.
+  - Applications that accept raw SQL fragments by design (admin query consoles).
+level: high
+tags:
+  - attack.t1190
+  - attack.ta0001
+x-soc-platform:
+  attack_class: sqli
+  ports: [80, 8080, 443, 3306, 5432]
+  legacy_rule_names:
+    "union select": "SQL Injection (Union Based)"
+    "' OR '1'='1": "SQL Injection (Boolean Blind)"
+    "WAITFOR DELAY": "SQL Injection (Time-Based)"
+    "; DROP TABLE": "SQL Injection (Stacked Queries)"
+    "' OR 1=1--": "SQL Injection (Comment-Based)"
+  tests:
+    positive:
+      - "GET /rest/products/search?q=1 union select 1,2,3 HTTP/1.1"
+      - "GET /rest/products/search?q=1' OR '1'='1 HTTP/1.1"
+      - "GET /login?u=admin'-- HTTP/1.1"
+      - "POST /api/report?d=1; DROP TABLE users HTTP/1.1"
+      - "GET /p?id=1'; WAITFOR DELAY '0:0:5'-- HTTP/1.1"
+      - "GET /s?q=1%27%20OR%20%271%27=%271 HTTP/1.1"
+      - "GET /s?q=1%20union%20select%201 HTTP/1.1"
+    negative:
+      - "GET /index.html HTTP/1.1"
+      - "GET /assets/app.js HTTP/1.1"
+      - "POST /rest/user/login HTTP/1.1"
+      - "GET /api/orders?status=shipped HTTP/1.1"
+      # The four below all fired against the original bare "UNION" pattern
+      # inherited from rules.json. Pinned so it can never come back.
+      - "GET /products?category=unionized-labor HTTP/1.1"
+      - "GET /blog/2026/class-reunion-photos HTTP/1.1"
+      - "GET /church/communion-times HTTP/1.1"
+      - "GET /api/credit-unions?state=CA HTTP/1.1"

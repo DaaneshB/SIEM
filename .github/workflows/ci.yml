@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # The sample logs are UTC. Pinning this here is the same guard the test suite
+  # applies: without it the IPS mapper interprets naive timestamps in the
+  # runner's local zone, and cross-sensor correlation silently returns nothing.
+  SOC_IPS_LOG_TZ: UTC
+
+jobs:
+  # --------------------------------------------------------------------------
+  # The job that makes "detection-as-code" literal rather than aspirational.
+  # --------------------------------------------------------------------------
+  rules:
+    name: rules (validate, test, no drift)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,detect]"
+
+      - name: Validate the rule set
+        run: soc-sigma validate
+
+      - name: Run every rule against its own vectors
+        run: soc-sigma test
+
+      - name: Coverage against the taxonomy and ATT&CK
+        run: soc-sigma coverage
+
+      - name: False positives against the benign corpus
+        run: soc-sigma falsepositives --corpus samples/benign.log --max-rate 0.5
+
+      # A rule edit and its compiled artefacts must never diverge in a commit.
+      # `compile --out` is idempotent, so a clean tree after recompiling is the
+      # assertion.
+      - name: Compiled artefacts are current
+        run: |
+          soc-sigma compile --target socd --out socd/rulepack.json
+          soc-sigma export-vectors --out socd/vectors.json
+          if ! git diff --exit-code -- socd/rulepack.json socd/vectors.json; then
+            echo "::error::Compiled artefacts are stale. Run:"
+            echo "  soc-sigma compile --target socd --out socd/rulepack.json"
+            echo "  soc-sigma export-vectors --out socd/vectors.json"
+            exit 1
+          fi
+
+  # --------------------------------------------------------------------------
+  python:
+    name: python (soc-platform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,detect,dashboard]"
+      - run: pytest -q
+
+  # --------------------------------------------------------------------------
+  # Both sensors must pass with soc_core absent. That is the integration
+  # contract: soc-platform is an optional consumer, never a dependency.
+  # --------------------------------------------------------------------------
+  sensors:
+    name: sensors (standalone, no soc_core)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: DaaneshB/IPS
+            dir: IPS
+            deps: REQUIREMENTS.txt
+            disable: IPS_SIEM_EMIT
+          - repo: DaaneshB/CLI_lab
+            dir: CLI_lab
+            deps: requirements-dev.txt
+            disable: LABCTL_SIEM_EMIT
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check out the sensor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          path: sensor
+      - name: Install sensor deps only
+        working-directory: sensor
+        run: |
+          pip install pytest
+          [ -f "${{ matrix.deps }}" ] && pip install -r "${{ matrix.deps }}" || true
+      - name: Test with the SIEM hook disabled
+        working-directory: sensor
+        env:
+          PYTHONPATH: .
+        run: ${{ matrix.disable }}=0 pytest -q
+
+  # --------------------------------------------------------------------------
+  rust:
+    name: rust (socd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: socd
+      - name: Format
+        working-directory: socd
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: socd
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        working-directory: socd
+        run: cargo test
+      - name: Release build
+        working-directory: socd
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: socd
+          path: socd/target/release/socd
+
+  # --------------------------------------------------------------------------
+  # The job that converts "the Rust version is faster" into "and it returns the
+  # same answers". Depends on `rust` so it runs against a real binary.
+  # --------------------------------------------------------------------------
+  parity:
+    name: parity (python vs socd)
+    needs: [rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: socd
+      - run: pip install -e ".[dev,detect]"
+      - name: Build socd
+        working-directory: socd
+        run: cargo build --release
+      - name: Cross-language parity
+        run: pytest tests/test_parity.py -q
+      - name: Fail if parity was skipped
+        run: |
+          # A skipped parity suite passing is exactly the false green this job
+          # exists to prevent.
+          if pytest tests/test_parity.py -q 2>&1 | grep -q "skipped"; then
+            echo "::error::parity tests skipped -- socd binary was not found"
+            exit 1
+          fi

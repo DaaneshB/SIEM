@@ -1,0 +1,50 @@
+title: Cross-Site Scripting Attempt
+id: 5f1a2b30-0002-4c00-9a01-soc0000000002
+status: stable
+description: >
+  Script content injected into a request parameter, intended to execute in a
+  victim's browser. Consolidates four IPS signatures.
+references:
+  - https://owasp.org/www-community/attacks/xss/
+author: DaaneshB
+date: 2026/08/18
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "<script"
+    - "javascript:"
+    - "<svg onload="
+    - "onerror=alert"
+    - "onerror="
+    - "onload="
+    - "<img src=x"
+    - "document.cookie"
+  condition: keywords
+falsepositives:
+  - CMS or documentation pages that legitimately submit HTML fragments.
+  - Analytics beacons carrying a javascript: URL in a referrer.
+level: medium
+tags:
+  - attack.t1059.007
+  - attack.ta0002
+x-soc-platform:
+  attack_class: xss
+  ports: [80, 8080, 443]
+  legacy_rule_names:
+    "<script": "Cross-Site Scripting (XSS)"
+    "javascript:": "JavaScript Event Handler Injection"
+    "<svg onload=": "SVG/XML Injection (XSS)"
+    "onerror=alert": "HTML5 Event Handler Injection"
+  tests:
+    positive:
+      - "GET /search?q=<script>alert(1)</script> HTTP/1.1"
+      - "GET /p?next=javascript:alert(document.cookie) HTTP/1.1"
+      - "GET /profile?bio=<svg onload=alert(1)> HTTP/1.1"
+      - "GET /x?y=<img src=x onerror=alert(1)> HTTP/1.1"
+      - "GET /search?q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1"
+    negative:
+      - "GET /index.html HTTP/1.1"
+      - "GET /docs/javascript-guide HTTP/1.1"
+      - "GET /assets/onload-handler.js HTTP/1.1"
+      - "POST /api/comment HTTP/1.1"
