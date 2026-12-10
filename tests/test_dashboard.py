@@ -161,3 +161,38 @@ def test_ui_escapes_rendered_values():
     html = STATIC.read_text(encoding="utf-8")
     assert "const esc =" in html
     assert html.count("esc(") > 25, "values are being interpolated unescaped"
+
+
+# ---------------------------------------------------------------------------
+# Query-string handling: refuse, do not guess
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("query,reason", [
+    ("limit=-1", "reached SQLite as LIMIT -1, which means no limit, so one "
+                 "request serialized the entire store"),
+    ("limit=99999", "no ceiling existed"),
+    ("limit=abc", "silently became the default"),
+    ("min_severity=abc", "returned UNFILTERED rows as though a filter had "
+                         "been applied"),
+    ("window=abc", "same"),
+    ("offset=-9999999999999999999999", "raised OverflowError at SQLite's "
+                                       "bind and escaped as a 500"),
+])
+def test_bad_query_values_are_refused(client, query, reason):
+    """A filter value the endpoint cannot honour must be a 400, not a default.
+
+    `_filters()` says two endpoints disagreeing about the filter is "worse
+    than having no filters at all". Returning unfiltered rows for
+    `min_severity=abc` is the same failure reached through the argument
+    parser instead.
+    """
+    response = client.get(f"/api/events?{query}")
+    assert response.status_code == 400, (
+        f"{query} -> {response.status_code}: {reason}")
+    assert "error" in response.get_json()
+
+
+def test_a_valid_limit_is_honoured_and_capped(client):
+    assert client.get("/api/events?limit=5").status_code == 200
+    assert client.get(f"/api/events?limit={1000}").status_code == 200
+    assert client.get(f"/api/events?limit={1001}").status_code == 400

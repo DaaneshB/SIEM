@@ -50,14 +50,54 @@ def _store() -> EventStore:
     return EventStore(DB_PATH)
 
 
-def _int_arg(name: str, default: Optional[int] = None) -> Optional[int]:
+class BadRequest(Exception):
+    """A query-string value this endpoint will not guess at."""
+
+
+@app.errorhandler(BadRequest)
+def _bad_request(exc: BadRequest):
+    return jsonify({"error": str(exc)}), 400
+
+
+#: Hard ceiling on how many events one response may carry.
+#:
+#: There was none. `limit=-1` reached SQLite as `LIMIT -1`, which means no
+#: limit at all, so a single request serialized the entire store into one
+#: response.
+MAX_LIMIT = 1000
+
+
+def _int_arg(name: str, default: Optional[int] = None,
+             minimum: Optional[int] = None,
+             maximum: Optional[int] = None) -> Optional[int]:
+    """Parse one integer query parameter, or refuse the request.
+
+    It used to swallow `ValueError` and return the default, so
+    `min_severity=abc` produced the *unfiltered* rows while looking like a
+    filter had been applied -- which `_filters()` calls worse than having no
+    filters at all, reached here through the argument parser rather than
+    through two endpoints disagreeing.
+
+    `OverflowError` is caught too, because an integer wider than eight bytes
+    parses happily in Python and then raises at SQLite's bind, which escaped
+    as a 500 with a traceback.
+    """
     raw = request.args.get(name)
     if raw is None or raw == "":
         return default
     try:
-        return int(raw)
-    except ValueError:
-        return default
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{name!r} must be an integer, got {raw!r}")
+    if minimum is not None and value < minimum:
+        raise BadRequest(f"{name!r} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise BadRequest(f"{name!r} must be <= {maximum}, got {value}")
+    # SQLite binds 8-byte integers. Anything wider is rejected here rather
+    # than at bind time, where it became a 500.
+    if not (-(2 ** 63) <= value < 2 ** 63):
+        raise BadRequest(f"{name!r} is out of range: {value}")
+    return value
 
 
 def _filters() -> dict[str, Any]:
@@ -67,7 +107,7 @@ def _filters() -> dict[str, Any]:
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
     """
-    window_minutes = _int_arg("window")
+    window_minutes = _int_arg("window", minimum=1)
     since_ms = None
     if window_minutes:
         since_ms = int(time.time() * 1000) - window_minutes * 60_000
@@ -76,7 +116,7 @@ def _filters() -> dict[str, Any]:
         "source": request.args.get("source") or None,
         "attack_class": request.args.get("attack_class") or None,
         "src_ip": request.args.get("src_ip") or None,
-        "min_severity": _int_arg("min_severity"),
+        "min_severity": _int_arg("min_severity", minimum=1, maximum=99),
         "alerts_only": request.args.get("alerts_only") == "1",
         "since_ms": since_ms,
     }
@@ -91,9 +131,10 @@ def index() -> Response:
 def api_events():
     """Filtered event feed, newest first."""
     with _store() as store:
-        events = store.query(limit=_int_arg("limit", 100) or 100,
-                             offset=_int_arg("offset", 0) or 0,
-                             **_filters())
+        events = store.query(
+            limit=_int_arg("limit", 100, minimum=1, maximum=MAX_LIMIT) or 100,
+            offset=_int_arg("offset", 0, minimum=0) or 0,
+            **_filters())
     return jsonify([_summarize(e) for e in events])
 
 
@@ -119,7 +160,7 @@ def api_stats():
         stats = store.stats(**filters)
         # Same filters as the feed and the aggregates -- see _build_where().
         # bucket=None means "pick from the span" -- see auto_bucket_seconds().
-        bucket = _int_arg("bucket")
+        bucket = _int_arg("bucket", minimum=1)
         stats["timeline"] = store.timeline(bucket_seconds=bucket, **filters)
         stats["bucket_seconds"] = (
             stats["timeline"][0]["bucket_seconds"] if stats["timeline"] else 60
@@ -131,7 +172,7 @@ def api_stats():
 def api_correlations():
     with _store() as store:
         return jsonify(store.correlate_by_source_ip(
-            window_seconds=_int_arg("window_seconds", 60) or 60
+            window_seconds=_int_arg("window_seconds", 60, minimum=1) or 60
         ))
 
 
@@ -179,7 +220,7 @@ def api_ops():
         return jsonify(store.ops_events(
             source=request.args.get("source") or None,
             level=request.args.get("level") or None,
-            limit=_int_arg("limit", 50) or 50,
+            limit=_int_arg("limit", 50, minimum=1, maximum=MAX_LIMIT) or 50,
         ))
 
 
