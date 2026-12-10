@@ -224,3 +224,59 @@ def test_mapper_falls_back_when_the_rule_set_is_unavailable(monkeypatch):
     )
     assert labctl.classify(event) == "SQL Injection"
     labctl.reset_rule_cache()
+
+
+def test_an_unparseable_timestamp_is_dropped_not_stamped_with_zero():
+    """One bad line used to poison the whole time axis.
+
+    It fell back to epoch 0, putting the event in January 1970, which made
+    the store's span 56 years, which made `auto_bucket_seconds` jump from 1
+    second to 86,400 -- so the timeline chart collapsed to daily bars for
+    *every* event in the store, and the event itself was invisible to any
+    windowed query. `parse_line`'s comment promised to mark such a time as
+    "an assumption, not a fact", and nothing marked it.
+    """
+    from soc_core.mappers import labctl as labctl_mapper
+
+    bad = ('203.0.113.9 - - [not-a-timestamp] "GET /b HTTP/1.1" 200 10 '
+           '"-" "curl/8"')
+    assert labctl_mapper.map_line(bad, target="t") is None
+
+    good = ('203.0.113.9 - - [09/Dec/2026:19:00:01 +0000] "GET /a HTTP/1.1" '
+            '200 10 "-" "curl/8"')
+    event = labctl_mapper.map_line(good, target="t")
+    assert event is not None and event["time"] > 0
+
+
+def test_a_dropped_timestamp_does_not_move_the_bucket_ladder(tmp_path):
+    """The symptom, asserted end to end rather than at the mapper."""
+    from soc_core.mappers import labctl as labctl_mapper
+    from soc_core.store import EventStore
+
+    good = ('203.0.113.9 - - [09/Dec/2026:19:00:0{} +0000] "GET /p{} '
+            'HTTP/1.1" 200 1{} "-" "curl/8"\n')
+    lines = [good.format(i % 10, i, i) for i in range(5)]
+    lines.append('203.0.113.9 - - [not-a-timestamp] "GET /b HTTP/1.1" 200 10 '
+                 '"-" "curl/8"\n')
+    log = tmp_path / "access.log"
+    log.write_text("".join(lines), encoding="utf-8")
+
+    with EventStore(str(tmp_path / "bucket.db")) as store:
+        store.insert_many(labctl_mapper.map_file(str(log), target="t"))
+        assert store.auto_bucket_seconds() < 3600, (
+            "one unparseable line must not widen the span to decades")
+
+
+def test_a_dropped_packet_warning_reaches_the_ops_table():
+    """WARNING was in neither mapper, and it has exactly one producer:
+    the sniffer's packet-queue-full line. So a sensor shedding packets --
+    inspecting less traffic than arrives -- reported status: healthy."""
+    from soc_core.mappers import ops as ops_mapper
+
+    line = ("[2026-12-10 03:00:00.000] [WARNING] Packet queue full -- "
+            "dropped 4812 packet(s) in the last 5s (9001 total); the sensor "
+            "is inspecting less traffic than is arriving")
+    record = ops_mapper.map_line(line)
+    assert record is not None, "WARNING fell through both mappers"
+    assert record["kind"] == "packet_drop"
+    assert record["level"] == "WARNING"
