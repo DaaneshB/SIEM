@@ -23,8 +23,66 @@ access.log
 !samples/benign.log
 !samples/ips_events.log
 
+# The two sensor repositories are checked out beside this one inside the
+# SIEM_Proj workspace so all three can be worked on together. They are their
+# own repositories and must never be tracked here -- as gitlinks they would
+# pin a commit nobody updates, and as content they would duplicate two repos
+# that already exist.
+# Sibling working copies of the two sensor repositories. Ignored rather than
+# submodules -- see docs/decisions_log.md.
+#
+# An earlier comment here claimed the trailing slash was the problem: that
+# "/IPS/" cannot match a gitlink. That is wrong, and review demonstrated it
+# -- `git check-ignore -v IPS` matches "/IPS/" against a nested repository
+# perfectly well. The real reason both stayed tracked is duller and worth
+# recording correctly: they were already in the index, and .gitignore has no
+# effect on a path git is already tracking. The fix was `git rm -r --cached`,
+# not the slash. Written down because the next person to debug an ignore rule
+# will read this file first.
+/IPS
+/CLI_lab
+
 # Editors / OS
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# The T1 handoff bundle. Present on disk, deliberately NOT tracked.
+#
+# It is a patch of the pre-de-branding source, so it carries 214 product-name
+# mentions in the patch alone and a further 11 across its two companion
+# files. Committing it would reintroduce, in one file, every mention the
+# guard exists to keep out -- the guard caught it on the first run, which is
+# the check working. It is also superseded: the work is in the tree, so
+# applying the patch would only conflict.
+#
+# Kept on disk because it is the only record of the state T1 was handed over
+# in. See docs/handoff/NOTE.md.
+/docs/handoff/
+
+# Runtime artefacts the bring-up script generates at the repository root.
+# The sensors need somewhere to write, and the collector needs somewhere to
+# read; neither belongs in git. The artefact-hygiene check already refuses a
+# log outside samples/, which is how these were caught the first time the
+# stack ran.
+/lab-access.log
+/ips_events.log
+
+# Process and log documents: untracked on purpose.
+#
+# These narrate how the work was done -- every task, every review round,
+# every finding and the reasoning behind each decision. Useful to keep on
+# disk and beside the point for anyone reading the repository, which is why
+# they are not published.
+#
+# Deliberately NOT a blanket *.md rule. README.md is the first thing anyone
+# sees, RUNBOOK.md is how the project is operated, docs/SCHEMA.md documents
+# the OCSF mapping, and PROJECT_LOOP.md and AGENTS.md are referenced by the
+# pre-push guard at those exact paths. A blanket rule would have silently
+# untracked all five.
+/relevant_log.md
+/running_timeline.md
+/lessons_learned.md
+/CHANGE_DOC.md
+/docs/plans/
