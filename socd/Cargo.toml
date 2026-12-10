@@ -13,7 +13,12 @@ aho-corasick = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
-clap = { version = "4", features = ["derive"] }
+# "env" as well as "derive": `#[arg(env = "...")]` is behind its own feature
+# flag, and without it the attribute is not a method on clap's builder, so
+# main.rs failed with `no method named 'env' found for struct 'Arg'`. The
+# source had always used it; the manifest had never enabled it, which is the
+# kind of mismatch that only surfaces the first time anything compiles.
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 sha2 = "0.10"
 percent-encoding = "2.3"

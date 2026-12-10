@@ -42,10 +42,32 @@ def _socd_binary() -> Path | None:
         SOCD_DIR / "target" / "release" / "socd.exe",
         SOCD_DIR / "target" / "debug" / "socd.exe",
     ):
-        if candidate.exists():
+        if candidate.exists() and _is_runnable(candidate):
             return candidate
     found = shutil.which("socd")
-    return Path(found) if found else None
+    return Path(found) if found and _is_runnable(Path(found)) else None
+
+
+def _is_runnable(path: Path) -> bool:
+    """Whether this machine can actually execute that file.
+
+    `exists()` is not enough. A repository checked out on one platform and
+    opened on another carries the other platform's build artefacts: a
+    Windows `cargo build --release` leaves `target/release/socd.exe`, and on
+    Linux every parity test then died with
+
+        OSError: [Errno 8] Exec format error: .../socd.exe
+
+    -- six errors that look like parity failures and are a foreign binary.
+    The point of these tests is to skip loudly when socd is unavailable, and
+    a binary for another architecture is a kind of unavailable.
+    """
+    try:
+        subprocess.run([str(path), "--version"], capture_output=True,
+                       timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 SOCD = _socd_binary()
@@ -53,8 +75,8 @@ SOCD = _socd_binary()
 requires_socd = pytest.mark.skipif(
     SOCD is None,
     reason=(
-        "socd binary not built -- run `cd socd && cargo build --release`. "
-        "The Rust crate ships unverified; see WEEK4_PLAN.md."
+        "no runnable socd binary -- run `cd socd && cargo build --release` "
+        "on this platform. A build from another OS does not count."
     ),
 )
 

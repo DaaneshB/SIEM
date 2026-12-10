@@ -66,10 +66,106 @@ missing is a broken sensor.
 
 ---
 
-## Quick start
+## Setting up
+
+Three projects live here -- this one at the root, with `IPS/` and `CLI_lab/`
+as sibling working copies -- and each gets **its own** virtual environment at
+`<project>/.venv`. Not one shared environment: they are three separate
+repositories with three separate dependency sets, and sharing one would hide
+a missing dependency in whichever project failed to declare it.
+
+One command builds all three:
+
+```powershell
+.\scripts\setup-venvs.ps1            # Windows
+```
 
 ```bash
-pip install -e ".[dev]"
+./scripts/setup-venvs.sh              # macOS / Linux
+```
+
+Both are idempotent, so re-run after changing a dependency list. `-Recreate`
+/ `--recreate` rebuilds from scratch; `-Test` / `--test` also runs each test
+suite. The script installs, then verifies by importing each project's key
+modules, so it fails loudly rather than leaving a half-built environment that
+looks fine.
+
+Then activate the one you want:
+
+| Project | Activate | Dependencies |
+|---|---|---|
+| soc-platform (root) | `.venv\Scripts\Activate.ps1` | `-e ".[dev,detect,dashboard]"` |
+| `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
+| `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev,dashboard]"` |
+
+`.venv/` is gitignored in all three. Two notes worth knowing: the IPS needs
+[Npcap](https://npcap.com) for *live* capture but not for its tests or
+dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
+uses `cargo`, not a venv.
+
+## Running the whole thing
+
+Two commands from a clean checkout:
+
+```powershell
+.\scripts\setup-venvs.ps1        # three virtual environments, once
+.\scripts\run-stack.ps1          # the platform
+```
+
+```bash
+./scripts/setup-venvs.sh
+./scripts/run-stack.sh
+```
+
+Then open **<http://127.0.0.1:5100>**. `Ctrl+C` stops everything.
+
+Six processes start, in an order that matters:
+
+| | Process | Role |
+|---|---|---|
+| 1 | `soc-ingest listen` | the collector, TCP 5140, writes the event store |
+| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard opens with history rather than empty |
+| 3 | `soc-dashboard` | HTTP 5100 |
+| 4 | `labctl watch` | CLI_lab's live push: follows the access log, pushes each request to the collector |
+| 5 | `soc-ingest tail` | the IPS log into the store |
+| 6 | two traffic simulators | one per sensor, generating the traffic |
+
+The collector goes first because the sensors push fire-and-forget: start a
+sensor before the socket is bound and those events are gone, with no error
+anywhere. Both simulators get the same seed deliberately -- they draw source
+addresses from one pool, so some addresses land on **both** sensors, which is
+what the correlation view exists to find.
+
+Useful flags: `-Fresh` / `--fresh` clears the store first, `-Rate` / `--rate`
+sets events per second per sensor, and `-NoTraffic` / `--no-traffic` starts
+just the collector and dashboard so you can drive real Docker targets
+instead:
+
+```powershell
+.\scripts\run-stack.ps1 -NoTraffic
+cd CLI_lab; .\.venv\Scripts\Activate.ps1; labctl up juice-shop
+```
+
+Afterwards the store is still there:
+
+```powershell
+.\.venv\Scripts\python.exe -m soc_core.ingest stats
+.\.venv\Scripts\python.exe -m soc_core.ingest correlate     # the payoff
+.\.venv\Scripts\python.exe -m soc_core.ingest health
+```
+
+**What is not exercised:** live packet capture. The IPS sniffer needs
+administrator rights and [Npcap](https://npcap.com), so the stack runs its
+traffic simulator writing the same log format the sniffer writes. Everything
+downstream -- the matcher, the mappers, the store, the dashboard -- is the
+production path.
+
+## Quick start
+
+With the root venv active (`pip install -e ".[dev,detect,dashboard]"` is what
+the setup script runs):
+
+```bash
 
 export SOC_IPS_LOG_TZ=UTC          # sample logs are UTC; see docs/SCHEMA.md §4
 export SOC_STORE_PATH=soc_events.db
