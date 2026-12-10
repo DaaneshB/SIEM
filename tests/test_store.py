@@ -1,8 +1,11 @@
 """Store tests. The idempotency test is the important one."""
 from __future__ import annotations
 
+import pytest
+
 from soc_core.mappers import ips, labctl
 from soc_core.ocsf.constants import Severity
+from soc_core.store import EventStore
 
 
 def _load(store, sample_ips_log, sample_access_log):
@@ -112,3 +115,87 @@ def test_store_survives_reopen(tmp_path, sample_ips_log):
         count = first.count()
     with EventStore(path) as second:
         assert second.count() == count
+
+
+# ---------------------------------------------------------------------------
+# T5: the index set, and the query plans that justify it
+# ---------------------------------------------------------------------------
+
+T5_INDEXES = (
+    "idx_events_source_alert",
+    "idx_events_class",
+    "idx_events_attack_matrix",
+    "idx_events_correlate",
+)
+
+
+def test_the_dashboard_indexes_exist(tmp_path):
+    """Each of these was kept because leave-one-out measurement showed it
+    paying for itself; the numbers are in soc_core/store/schema.sql. They
+    cost 22% of ingest throughput, so a future reader deciding they look
+    redundant should see this test and go read why."""
+    store = EventStore(str(tmp_path / "idx.db"))
+    try:
+        names = {row[0] for row in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        for index in T5_INDEXES:
+            assert index in names, index
+    finally:
+        store.close()
+
+
+def test_an_existing_database_gains_the_indexes_on_open(tmp_path):
+    """The schema runs with IF NOT EXISTS on every open, which is the whole
+    migration story for these -- an existing store picks them up next time
+    it is opened. Worth pinning, because the alternative design was a
+    migration script and this is only safe while every statement in
+    schema.sql is idempotent."""
+    path = str(tmp_path / "old.db")
+    store = EventStore(path)
+    try:
+        store._conn.execute("DROP INDEX idx_events_correlate")
+        store._conn.commit()
+        names = {row[0] for row in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "idx_events_correlate" not in names
+    finally:
+        store.close()
+    reopened = EventStore(path)
+    try:
+        names = {row[0] for row in reopened._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "idx_events_correlate" in names
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("sql,expected", [
+    ("SELECT source, COUNT(*), SUM(is_alert), MAX(time_ms) FROM events "
+     "GROUP BY source", "COVERING INDEX"),
+    ("SELECT class_uid, COUNT(*) FROM events GROUP BY class_uid",
+     "COVERING INDEX"),
+    ("SELECT tactic_uid, technique_uid, attack_class, COUNT(*), "
+     "SUM(is_alert), MAX(severity_id) FROM events "
+     "WHERE technique_uid IS NOT NULL "
+     "GROUP BY tactic_uid, technique_uid, attack_class", "COVERING INDEX"),
+    ("SELECT src_ip, time_ms / 60000 AS bucket, COUNT(DISTINCT source), "
+     "COUNT(*), SUM(is_alert) FROM events WHERE src_ip IS NOT NULL "
+     "GROUP BY src_ip, bucket", "COVERING INDEX"),
+])
+def test_the_aggregates_are_index_only(tmp_path, sql, expected):
+    """"The index exists" is not the property that matters -- "the planner
+    uses it without touching the table" is.
+
+    Every row carries the full OCSF document, 887 bytes on average, so an
+    aggregate that falls back to a table scan reads 67 MB to count 50,000
+    rows. That is the entire reason these indexes are wide enough to cover
+    their queries, and a plan that stops saying COVERING is the regression.
+    """
+    store = EventStore(str(tmp_path / "plan.db"))
+    try:
+        plan = " ".join(
+            row["detail"] for row in
+            store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert expected in plan, plan
+    finally:
+        store.close()
