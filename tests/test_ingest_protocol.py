@@ -123,16 +123,24 @@ def test_client_reconnects_after_the_collector_restarts(tmp_path):
     try:
         import time as _time
 
-        delivered = False
+        # Poll for delivery instead of sleeping a fixed amount after each
+        # send. A constant sleep makes the *send count* depend on machine
+        # load: under load the event lands after the sleep window and the loop
+        # burns another send, so the bound assertion fails for a reason that
+        # has nothing to do with the protocol.
+        delivered_after = None
         for i in range(6):
             client.send(ips_detection_message(rule=RULE, src_ip="5.6.7.8", dst_port=80,
                                               time_ms=1_780_000_001_000 + i))
-            _time.sleep(0.1)
+            deadline = _time.time() + 2.0
+            while _time.time() < deadline and second.stored < 1:
+                _time.sleep(0.02)
             if second.stored >= 1:
-                delivered = True
+                delivered_after = i
                 break
-        assert delivered, "must recover within a few messages of a restart"
-        assert i <= 3, f"loss should be bounded; took {i + 1} sends"
+        assert delivered_after is not None, "must recover within a few messages"
+        assert delivered_after <= 3, (
+            f"loss should be bounded; took {delivered_after + 1} sends")
     finally:
         second.stop()
         client.close()
@@ -146,9 +154,18 @@ def test_client_detects_a_closed_collector_before_sending(tmp_path):
     client = IngestClient("ips", port=port)
     assert client.connected()
     rx.stop()
+
+    # Poll rather than sleeping a fixed 0.15s. The FIN has to traverse the
+    # loopback and be reaped by the kernel before the socket reads as closed,
+    # and on a loaded machine that can exceed any constant you pick -- which
+    # made this the one test that could fail a clean run for no reason.
     import time as _time
 
-    _time.sleep(0.15)
+    deadline = _time.time() + 20.0
+    while _time.time() < deadline:
+        if client._peer_gone():
+            break
+        _time.sleep(0.02)
     assert client._peer_gone() is True
 
 
@@ -281,10 +298,13 @@ def test_receiver_handles_a_message_split_across_packets(receiver):
         sock.close()
 
 
-def test_receiver_binds_localhost_only():
+def test_receiver_binds_localhost_only(tmp_path):
     """A collector ingesting attacker-controlled payloads must not accept them
     from the network."""
-    rx = IngestReceiver("/tmp/never-used.db", port=0)
+    # Not "/tmp/...": that is not a path on Windows. The store is never
+    # opened here anyway, but the literal made the test platform-specific
+    # for no reason.
+    rx = IngestReceiver(str(tmp_path / "never-used.db"), port=0)
     rx.bind()
     try:
         assert rx._server.getsockname()[0] == "127.0.0.1"
@@ -300,3 +320,284 @@ def test_hello_carries_the_protocol_version(receiver):
 
 def test_message_to_event_ignores_hello():
     assert message_to_event(protocol.hello("ips")) is None
+
+
+# ---------------------------------------------------------------------------
+# The `listen` subcommand
+# ---------------------------------------------------------------------------
+
+def test_listen_is_reachable_from_the_cli(tmp_path, monkeypatch):
+    """`IngestReceiver` existed before any way to start it did.
+
+    Nothing outside the test suite could run it, so the live push path both
+    sensors are written to use had no entry point at all -- and backfill
+    covered for the gap well enough that the dashboard filled up either way,
+    which is why it went unnoticed.
+    """
+    import socket
+    import threading
+    import time as _time
+
+    from soc_core.ingest import cli as ingest_cli
+
+    db = str(tmp_path / "listen.db")
+    stop = threading.Event()
+    bound: dict[str, int] = {}
+
+    # Drive cmd_listen on a thread, then interrupt it the way Ctrl+C would.
+    real_sleep = _time.sleep
+
+    def fake_sleep(_seconds):
+        if stop.is_set():
+            raise KeyboardInterrupt
+        real_sleep(0.01)
+
+    monkeypatch.setattr(ingest_cli.time, "sleep", fake_sleep)
+
+    result: dict[str, int] = {}
+
+    def run():
+        result["code"] = ingest_cli.main(
+            ["--db", db, "listen", "--port", "0", "--interval", "0.01"])
+
+    # Port 0 means the kernel picks one, so this cannot collide with a real
+    # collector or with a parallel test run.
+    receiver_port: list[int] = []
+    original_start = ingest_cli.IngestReceiver.start
+
+    def capturing_start(self):
+        port = original_start(self)
+        receiver_port.append(port)
+        return port
+
+    monkeypatch.setattr(ingest_cli.IngestReceiver, "start", capturing_start)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(200):
+        if receiver_port:
+            break
+        real_sleep(0.01)
+    assert receiver_port, "the receiver never reported a bound port"
+    bound["port"] = receiver_port[0]
+
+    # Built with the protocol's own helper rather than a hand-written dict,
+    # so this tests the collector and not my guess at the wire format. The
+    # first version of this test invented a shape and the receiver rejected
+    # it -- which is the receiver being right.
+    message = protocol.ips_detection_message(
+        rule={"name": "SQL Injection (Union Based)", "pattern": "union select"},
+        src_ip="198.51.100.44",
+        dst_port=80,
+        payload="GET /?id=1 UNION SELECT 1",
+        blocked=True,
+        response_time_s=0.0001,
+        time_ms=int(_time.time() * 1000),
+    )
+    with socket.create_connection(("127.0.0.1", bound["port"]), timeout=5) as sock:
+        sock.sendall(protocol.encode(message))
+        # Half-close so the receiver's reader sees EOF and processes the
+        # buffered line immediately. Without it the test raced the socket
+        # teardown -- harmlessly on Linux, and not on Windows, where it
+        # reported "a pushed event did not reach the store".
+        sock.shutdown(socket.SHUT_WR)
+        try:
+            sock.recv(1)
+        except OSError:
+            pass
+
+    from soc_core.store import EventStore
+    deadline = _time.time() + 5
+    stored = 0
+    while _time.time() < deadline:
+        with EventStore(db) as store:
+            stored = store.count()
+        if stored:
+            break
+        real_sleep(0.05)
+
+    stop.set()
+    thread.join(timeout=5)
+    assert stored == 1, "a pushed event did not reach the store"
+    assert result.get("code") == 0
+
+
+def test_listen_reports_a_port_it_cannot_bind(tmp_path, capsys):
+    """A collector that cannot bind must say so and exit non-zero, not look
+    like it started. Two of these running on one port is an ordinary mistake
+    when restarting the stack."""
+    import socket
+
+    from soc_core.ingest import cli as ingest_cli
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    port = blocker.getsockname()[1]
+    try:
+        code = ingest_cli.main(
+            ["--db", str(tmp_path / "x.db"), "listen", "--port", str(port)])
+    finally:
+        blocker.close()
+    assert code == 1
+    assert "cannot listen" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Event identity, and the counters that make a loss visible
+# ---------------------------------------------------------------------------
+
+def test_the_live_path_and_the_file_path_agree(tmp_path):
+    """A brute force must be as detectable over the socket as from a log.
+
+    The receiver's HTTP uid used four fields -- class, time, source ip, path.
+    An access log has one-second resolution, so over the socket that reduced
+    to (ip, path, second): 20 POSTs to /login from one address in two seconds
+    stored as 2, the threshold rule saw 2 where it fires at 8, and the one
+    200 that meant the attacker got in lost a tie against a 401 and was
+    discarded. 18 events vanished with no counter moving.
+    """
+    import socket as _socket
+
+    from soc_core.ingest.receiver import IngestReceiver
+    from soc_core.mappers import labctl as labctl_mapper
+    from soc_core.store import EventStore
+
+    rows = [(i, 200 if i == 19 else 401, 120 + i) for i in range(20)]
+    lines = [f'203.0.113.9 - - [09/Dec/2026:19:00:0{i // 10} +0000] '
+             f'"POST /login HTTP/1.1" {status} {size} "-" "hydra/9.5"\n'
+             for i, status, size in rows]
+    log = tmp_path / "access.log"
+    log.write_text("".join(lines), encoding="utf-8")
+
+    with EventStore(str(tmp_path / "file.db")) as store:
+        result = store.insert_many(
+            labctl_mapper.map_file(str(log), target="juice-shop"))
+        file_rows = store.count()
+        file_evidence = len(
+            store.threshold_candidates(field="src_ip").get("203.0.113.9", []))
+
+    live_db = str(tmp_path / "live.db")
+    receiver = IngestReceiver(live_db, port=0)
+    port = receiver.start()
+    try:
+        messages = [
+            protocol.http_activity_message(
+                src_ip="203.0.113.9", method="POST", path="/login",
+                status_code=status, response_size=size,
+                user_agent="hydra/9.5", target="juice-shop",
+                time_ms=(1796000000 + (i // 10)) * 1000)
+            for i, status, size in rows]
+        with _socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            for message in messages:
+                sock.sendall(protocol.encode(message))
+            sock.shutdown(_socket.SHUT_WR)
+            try:
+                sock.recv(1)
+            except OSError:
+                pass
+        assert receiver.wait_for(len(messages), timeout=10)
+    finally:
+        receiver.stop()
+
+    with EventStore(live_db) as store:
+        live_rows = store.count()
+        live_evidence = len(
+            store.threshold_candidates(field="src_ip").get("203.0.113.9", []))
+        statuses = [r.get("http_response", {}).get("code")
+                    for r in store.query(limit=100)]
+
+    assert file_rows == result.read == 20
+    assert live_rows == file_rows, (
+        f"live push stored {live_rows}, the file path stored {file_rows}")
+    assert live_evidence == file_evidence == 20, (
+        "the threshold rule fires at 8 in 60s; it must see every attempt")
+    assert 200 in statuses, "the successful login was discarded"
+
+
+def test_every_received_event_lands_in_exactly_one_counter(tmp_path):
+    """received = stored + duplicate + rejected, always.
+
+    `duplicate` exists because it used to be an unnamed gap. The collector
+    printed received, stored and rejected; a uid collapse fell between them,
+    so eighteen dropped events looked like nothing at all.
+    """
+    import socket as _socket
+    import time as _time
+
+    from soc_core.ingest.receiver import IngestReceiver
+
+    receiver = IngestReceiver(str(tmp_path / "counters.db"), port=0)
+    port = receiver.start()
+    try:
+        message = protocol.http_activity_message(
+            src_ip="198.51.100.5", method="GET", path="/", status_code=200,
+            response_size=10, user_agent="curl/8", target="t",
+            time_ms=1796000000000)
+        with _socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            for _ in range(3):                      # the same event 3 times
+                sock.sendall(protocol.encode(message))
+            poison = dict(message)
+            poison["time_ms"] = 2 ** 70             # wider than SQLite accepts
+            sock.sendall(protocol.encode(poison))
+            sock.shutdown(_socket.SHUT_WR)
+            try:
+                sock.recv(1)
+            except OSError:
+                pass
+        receiver.wait_for(1, timeout=10)
+        _time.sleep(1)
+    finally:
+        receiver.stop()
+
+    assert receiver.received == 4
+    assert receiver.stored == 1
+    assert receiver.duplicate == 2
+    assert receiver.rejected == 1
+    assert (receiver.received - receiver.stored
+            - receiver.duplicate - receiver.rejected) == 0
+
+
+def test_an_unbindable_value_does_not_kill_the_connection(tmp_path):
+    """The insert used to sit outside the `except Exception` whose comment
+    reads "one bad message must not kill the receiver" -- so an integer wider
+    than SQLite accepts raised past the guard, took the handler thread with
+    it, and silently dropped every event still queued on that connection."""
+    import socket as _socket
+    import time as _time
+
+    from soc_core.ingest.receiver import IngestReceiver
+    from soc_core.store import EventStore
+
+    db = str(tmp_path / "poison.db")
+    receiver = IngestReceiver(db, port=0)
+    port = receiver.start()
+
+    def good(i):
+        return protocol.http_activity_message(
+            src_ip=f"203.0.113.{i}", method="GET", path="/x", status_code=200,
+            response_size=10, user_agent="curl/8", target="t",
+            time_ms=1796000000000 + i)
+
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(protocol.encode(good(1)))
+            _time.sleep(0.2)
+            poison = dict(good(99))
+            poison["time_ms"] = 2 ** 70
+            sock.sendall(protocol.encode(poison))
+            _time.sleep(0.2)
+            for i in range(2, 7):
+                sock.sendall(protocol.encode(good(i)))
+            sock.shutdown(_socket.SHUT_WR)
+            try:
+                sock.recv(1)
+            except OSError:
+                pass
+        assert receiver.wait_for(6, timeout=10), "events after the poison line were lost"
+    finally:
+        receiver.stop()
+
+    with EventStore(db) as store:
+        assert store.count() == 6
+    assert receiver.rejected == 1

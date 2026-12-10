@@ -1,5 +1,6 @@
 """soc-ingest -- the collector.
 
+    soc-ingest listen                              # live push from both sensors
     soc-ingest backfill --source ips    --path ips_events.log
     soc-ingest backfill --source labctl --path access.log --target juice-shop
     soc-ingest tail     --source labctl --path access.log
@@ -20,6 +21,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
+from soc_core.ingest import protocol
+from soc_core.ingest.receiver import IngestReceiver
 from soc_core.mappers import ips as ips_mapper
 from soc_core.mappers import labctl as labctl_mapper
 from soc_core.mappers import ops as ops_mapper
@@ -140,6 +143,60 @@ def _format_ops(record: dict[str, Any]) -> str:
     return f"{when}  {'ops:' + record['level']:<18} {record['kind']:<13} {record['message'][:60]}"
 
 
+def cmd_listen(args: argparse.Namespace) -> int:
+    """Run the push receiver until interrupted.
+
+    `IngestReceiver` existed before this subcommand did, and nothing outside
+    the test suite could start it -- so the live path both sensors are
+    written to use had no entry point at all. Backfill covered for it well
+    enough that the gap was easy to miss: the dashboard filled up either way.
+
+    Fire-and-forget by design. A sensor that blocks waiting for its SIEM to
+    acknowledge an event is a sensor that stops inspecting traffic when the
+    SIEM restarts, which is the wrong failure.
+    """
+    receiver = IngestReceiver(args.db, host=args.host, port=args.port)
+    try:
+        port = receiver.start()
+    except OSError as exc:
+        print(f"error: cannot listen on {args.host}:{args.port} -- {exc}",
+              file=sys.stderr)
+        if getattr(exc, "errno", None) in (48, 98, 10048):
+            print("  something is already bound there; "
+                  "stop it or pass --port", file=sys.stderr)
+        return 1
+
+    print(f"listening on {args.host}:{port} -> {args.db}")
+    print("  sensors reach this via SOC_INGEST_HOST / SOC_INGEST_PORT")
+    print("  Ctrl+C to stop")
+    last = -1
+    try:
+        while True:
+            time.sleep(args.interval)
+            # Only print on change, so an idle collector does not scroll a
+            # terminal full of identical lines overnight.
+            if receiver.stored != last:
+                last = receiver.stored
+                # `duplicate` is printed because it used to be the gap that
+                # hid 18 of every 20 brute-force attempts: received minus
+                # stored minus rejected was non-zero and nothing said so.
+                print(f"  received {receiver.received}  stored {receiver.stored}"
+                      f"  duplicate {receiver.duplicate}"
+                      f"  rejected {receiver.rejected}", flush=True)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        receiver.stop()
+    unaccounted = (receiver.received - receiver.stored
+                   - receiver.duplicate - receiver.rejected)
+    print(f"stopped: {receiver.stored} stored, {receiver.duplicate} duplicate, "
+          f"{receiver.rejected} rejected, of {receiver.received} received")
+    if unaccounted:
+        print(f"  WARNING: {unaccounted} received event(s) are unaccounted "
+              f"for -- this should be impossible; please report it")
+    return 0
+
+
 def cmd_health(args: argparse.Namespace) -> int:
     """Is each sensor alive, and is it failing at anything?"""
     with EventStore(args.db) as store:
@@ -253,6 +310,19 @@ def build_parser() -> argparse.ArgumentParser:
                       help="replay the file from the beginning")
     tail.add_argument("--verbose", action="store_true", help="print each ingested event")
     tail.set_defaults(func=cmd_tail)
+
+    listen = subparsers.add_parser(
+        "listen", help="accept live pushed events from the sensors")
+    listen.add_argument("--host", default=protocol.DEFAULT_HOST,
+                        help="bind address (default: $SOC_INGEST_HOST or "
+                             "127.0.0.1 -- loopback, because this ingests "
+                             "attacker-controlled payloads)")
+    listen.add_argument("--port", type=int, default=protocol.DEFAULT_PORT,
+                        help="bind port (default: $SOC_INGEST_PORT or 5140); "
+                             "0 picks a free one")
+    listen.add_argument("--interval", type=float, default=2.0,
+                        help="seconds between progress lines (default 2)")
+    listen.set_defaults(func=cmd_listen)
 
     stats = subparsers.add_parser("stats", help="summarise the store")
     stats.add_argument("--json", action="store_true")

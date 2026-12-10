@@ -18,11 +18,13 @@ sensor cannot spawn threads without limit.
 from __future__ import annotations
 
 import socket
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional
 
 from soc_core import taxonomy
+from soc_core.ocsf import identity
 from soc_core.ingest import protocol
 from soc_core.ocsf.constants import ActionId, DispositionId, Severity
 from soc_core.ocsf.detection_finding import build_detection_finding
@@ -62,8 +64,10 @@ def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
         response_time_s = message.get("response_time_s")
         return build_detection_finding(
             time_ms=time_ms,
-            finding_uid=_uid("ips", rule.get("name"), message.get("src_ip"),
-                             message.get("dst_port"), time_ms, message.get("payload")),
+            finding_uid=identity.detection_uid(
+                source="ips", rule_name=rule.get("name"),
+                src_ip=message.get("src_ip"), dst_port=message.get("dst_port"),
+                time_ms=time_ms, payload=message.get("payload")),
             title=rule.get("name") or "IPS detection",
             attack=attack,
             src_ip=message.get("src_ip"),
@@ -132,6 +136,9 @@ class IngestReceiver:
         self.received = 0
         self.stored = 0
         self.rejected = 0
+        #: Accepted, mapped, and already present under the same uid. Every
+        #: received message must land in exactly one of these four counters.
+        self.duplicate = 0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -281,12 +288,45 @@ class IngestReceiver:
         if event is None:
             return
 
-        event["metadata"]["uid"] = event.get("finding_info", {}).get("uid") or _uid(
-            event["class_uid"], event["time"],
-            (event.get("src_endpoint") or {}).get("ip"),
-            (event.get("http_request") or {}).get("url", {}).get("path"),
+        event["metadata"]["uid"] = (
+            event.get("finding_info", {}).get("uid")
+            or identity.http_activity_uid(
+                source=event["metadata"].get("log_provider", "unknown"),
+                time_ms=event["time"],
+                src_ip=(event.get("src_endpoint") or {}).get("ip"),
+                method=(event.get("http_request") or {}).get("http_method"),
+                path=((event.get("http_request") or {}).get("url") or {}).get("path"),
+                status_code=(event.get("http_response") or {}).get("code"),
+                user_agent=(event.get("http_request") or {}).get("user_agent"),
+                response_size=(event.get("http_response") or {}).get("length"),
+                referrer=(event.get("http_request") or {}).get("referrer"),
+                target=(event.get("dst_endpoint") or {}).get("hostname"),
+            )
         )
-        if store.insert(event):
+
+        # The insert is INSIDE this guard, not after it. It used to sit
+        # outside, so a value SQLite refuses to bind -- an integer wider than
+        # 8 bytes, which `validate()` accepts because it only checks
+        # isinstance(int) -- raised OverflowError past the `except Exception`
+        # whose comment reads "one bad message must not kill the receiver".
+        # That killed the connection handler, and every event still queued
+        # behind it on that connection was lost with no counter moving.
+        try:
+            inserted = store.insert(event)
+        except (OverflowError, ValueError, sqlite3.Error):
+            self.rejected += 1
+            return
+
+        if inserted:
             self.stored += 1
+        else:
+            # Not an error, and not silence either. `insert` returns False
+            # when the uid already exists, which is a genuine duplicate on a
+            # replay -- but it is also what a uid collision looks like, and
+            # for a long time that was 18 of every 20 brute-force attempts.
+            # Counted so `received - stored - duplicate - rejected` is always
+            # zero and a collapse can never hide in the gap.
+            self.duplicate += 1
+
         if self.on_event is not None:
             self.on_event(event)
