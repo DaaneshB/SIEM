@@ -199,3 +199,30 @@ def test_the_aggregates_are_index_only(tmp_path, sql, expected):
         assert expected in plan, plan
     finally:
         store.close()
+
+
+def test_a_sensor_dropping_packets_is_not_healthy(tmp_path):
+    """A sensor shedding packets is inspecting less traffic than arrives --
+    a silent detection gap. It used to report `healthy`, because the only
+    signal it emits for that (a WARNING line) was discarded by both mappers,
+    and `sensor_health` degraded only on block failures."""
+    import time
+
+    from soc_core.store import EventStore
+
+    now_ms = int(time.time() * 1000)
+    with EventStore(str(tmp_path / "health.db")) as store:
+        store.insert_ops_many([
+            {"uid": "a", "time_ms": now_ms, "source": "ips", "level": "INFO",
+             "kind": "startup", "src_ip": None, "message": "IPS started",
+             "ingested_at_ms": now_ms, "raw": "x"},
+            {"uid": "b", "time_ms": now_ms, "source": "ips",
+             "level": "WARNING", "kind": "packet_drop", "src_ip": None,
+             "message": "dropped 4812 packet(s)", "ingested_at_ms": now_ms,
+             "raw": "y"},
+        ])
+        health = {h["sensor"]: h for h in store.sensor_health()}
+
+    assert health["ips"]["packet_drops"] == 1
+    assert health["ips"]["status"] == "degraded", (
+        "a sensor dropping packets reported as healthy")

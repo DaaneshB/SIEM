@@ -21,7 +21,18 @@ SOURCE = "ips"
 
 #: Operational levels. Anything else is a detection and belongs to
 #: mappers.ips -- the two mappers partition the log, they don't overlap.
-_OPS_LEVELS = frozenset({"INFO", "ERROR"})
+# WARNING belongs here. It was in neither mapper: this one took
+# {"INFO","ERROR"} and the detection mapper takes {"ALERT","BLOCK"}, so a
+# WARNING line fell through both -- while this module's own docstring claims
+# "the two mappers partition the log, they don't overlap."
+#
+# That mattered because WARNING has exactly one producer:
+# sniffer.py's "Packet queue full - dropping packet". A sensor shedding
+# packets under load therefore reported status: healthy, which is the precise
+# failure this module's header says it exists to prevent -- "a SIEM that
+# can't detect a dead sensor is worse than no SIEM: it shows a reassuring
+# zero".
+_OPS_LEVELS = frozenset({"INFO", "WARNING", "ERROR"})
 
 
 def _classify_kind(level: str, message: str) -> str:
@@ -33,6 +44,11 @@ def _classify_kind(level: str, message: str) -> str:
     would need updating every time a log string is reworded.
     """
     lowered = message.casefold()
+
+    if level == "WARNING":
+        if "queue full" in lowered or "dropping packet" in lowered:
+            return "packet_drop"
+        return "warning"
 
     if level == "ERROR":
         if "failed to block" in lowered or "error blocking" in lowered:

@@ -488,6 +488,7 @@ class EventStore:
                 "ops_events": 0,
                 "errors": 0,
                 "block_failures": 0,
+                "packet_drops": 0,
                 "restarts": 0,
             }
 
@@ -495,6 +496,7 @@ class EventStore:
             "SELECT source, MAX(time_ms) AS last_ms, COUNT(*) AS n, "
             "SUM(level = 'ERROR') AS errors, "
             "SUM(kind IN ('block_failure', 'block_timeout')) AS block_failures, "
+            "SUM(kind = 'packet_drop') AS packet_drops, "
             "SUM(kind = 'startup') AS restarts "
             "FROM ops_events GROUP BY source"
         ):
@@ -510,6 +512,7 @@ class EventStore:
                 ops_events=row["n"],
                 errors=row["errors"] or 0,
                 block_failures=row["block_failures"] or 0,
+                packet_drops=row["packet_drops"] or 0,
                 restarts=row["restarts"] or 0,
             )
 
@@ -526,7 +529,11 @@ class EventStore:
                 entry["status"] = "unknown"
             elif (now_ms - last_seen) > stale_after_seconds * 1000:
                 entry["status"] = "stale"
-            elif entry.get("block_failures"):
+            elif entry.get("block_failures") or entry.get("packet_drops"):
+                # A sensor dropping packets is not healthy. It is inspecting
+                # less traffic than arrives, which is a silent detection gap
+                # -- and the one signal it emits for that was previously
+                # discarded by both mappers.
                 entry["status"] = "degraded"
             else:
                 entry["status"] = "healthy"
