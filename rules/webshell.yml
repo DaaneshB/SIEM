@@ -32,6 +32,11 @@ x-soc-platform:
     "<?php system": "PHP Web Shell Upload"
   tests:
     positive:
+      # Reaches the rule through normalize_request() rather than by
+      # containing the keyword, so it exercises the decoder and not
+      # the substring matcher. See the tautology guard in
+      # tests/test_detect.py.
+      - "POST /upload.php?c=%3C%3Fphp+system%28%24_GET%5B0%5D%29%3F%3E HTTP/1.1"
       - "GET /uploads/c99.php?act=ls HTTP/1.1"
       - "POST /upload.php body=<?php system($_GET['c']); ?> HTTP/1.1"
       - "POST /x.php c=eval($_POST['a']) HTTP/1.1"

@@ -265,10 +265,29 @@ def cmd_falsepositives(args: argparse.Namespace) -> int:
     """Measure the rule set against a corpus asserted to be benign.
 
     Every line in the corpus is something a real site serves, so any hit is by
-    definition a false positive. The rate is only meaningful because the corpus
-    was written to be adversarial toward the rules -- paths containing `union`,
-    `system(`, `onload`, absolute URLs in query parameters, apostrophes in
-    search terms. Random benign noise would score 0% and prove nothing.
+    definition a false positive.
+
+    **What the number means depends entirely on which corpus you point this
+    at, and the two bundled corpora mean different things.**
+
+    `samples/benign.log` is a REGRESSION corpus. It was written alongside the
+    rules, and 27 of the 54 negative vectors in `rules/*.yml` appear in it
+    verbatim. It scores 0.00%, and that figure says only that previously
+    fixed false positives have not come back -- which is worth knowing, and
+    is not a measurement. Reporting it as one, which this docstring
+    previously did, was circular: the rules were tuned until this corpus was
+    clean, so of course it is clean.
+
+    `samples/benign-holdout.log` is the MEASUREMENT corpus. Its paths were
+    enumerated from documented product and protocol conventions without
+    reference to any rule, so a hit on it is information. On the rule set as
+    it stands it scores 3.44% -- the residue is `<script`, `javascript:` and
+    `union all select` appearing in search queries and documentation titles,
+    which substring matching on an unparsed request cannot separate from the
+    attacks they name. Fixing that needs field-aware matching, not tuning.
+
+    Quote the held-out figure. Quoting the regression figure as a
+    false-positive rate overstates the rule set by roughly five times.
     """
     from soc_core.mappers import labctl as labctl_mapper
 

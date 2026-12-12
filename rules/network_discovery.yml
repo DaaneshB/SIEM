@@ -17,7 +17,16 @@ detection:
     - "Nmap NSE"
     - "Nmap Scripting Engine"
     - "PORT 127,0,0,1"
-    - "masscan"
+    # UA form with its version separator. Bare "masscan" matched
+    # /integrations/masscan/webhook -- a product integration named after the
+    # tool, not the tool itself. 14 false positives on 1,800 held-out
+    # requests.
+    # Version-prefixed, because "masscan/" on its own is still a path
+    # segment: /integrations/masscan/webhook contains it. The UA is
+    # "masscan/1.0 (...)". This costs a rule edit at masscan 2.0, which is
+    # the price of a literal matcher having no notion of which field it is
+    # looking at.
+    - "masscan/1."
   condition: keywords
 falsepositives:
   - Authorised vulnerability scanning windows.
@@ -33,6 +42,11 @@ x-soc-platform:
     "PORT 127,0,0,1": "FTP Bounce Attack"
   tests:
     positive:
+      # Reaches the rule through normalize_request() rather than by
+      # containing the keyword, so it exercises the decoder and not
+      # the substring matcher. See the tautology guard in
+      # tests/test_detect.py.
+      - "GET /robots.txt HTTP/1.1 User-Agent: Nmap%20Scripting%20Engine"
       - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine)"
       - "PORT 127,0,0,1,0,80"
       - "GET / HTTP/1.1 User-Agent: masscan/1.3"

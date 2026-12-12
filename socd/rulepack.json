@@ -1,6 +1,6 @@
 {
   "attack_version": "17.1",
-  "generated_from": "12 Sigma rules",
+  "generated_from": "14 Sigma rules",
   "rules": [
     {
       "attack_class": "sqli",
@@ -16,7 +16,10 @@
         "'--",
         "waitfor delay",
         "; drop table",
-        "sleep(",
+        "or sleep(",
+        "and sleep(",
+        ";sleep(",
+        "||sleep(",
         "benchmark("
       ],
       "kind": "match",
@@ -120,9 +123,10 @@
         "/etc/shadow",
         "-----begin rsa private key-----",
         "-----begin openssh private key-----",
-        "akia",
+        "aws_access_key_id",
+        "aws_secret_access_key",
         ".aws/credentials",
-        "id_rsa",
+        ".ssh/id_rsa",
         "jdbc:",
         "mongodb://",
         "postgres://",
@@ -136,7 +140,7 @@
         "-----BEGIN RSA PRIVATE KEY-----": "Private Key Theft (RSA)",
         "/etc/passwd": "Password File Access (Linux)",
         "/etc/shadow": "Directory Traversal (Linux)",
-        "AKIA": "AWS Credentials Exposure",
+        "aws_access_key_id": "AWS Credentials Exposure",
         "jdbc:": "Database Connection String Leak"
       },
       "level": "high",
@@ -164,7 +168,10 @@
         "; rm -rf /",
         "cmd.exe /c",
         "`id`",
-        "system(",
+        ";system(",
+        "|system(",
+        "=system(",
+        "`system(",
         ";cat ",
         "&&whoami",
         "|id",
@@ -177,9 +184,9 @@
       "legacy_names": {
         "$(whoami)": "RCE (Bash Injection)",
         "; rm -rf /": "Command Injection (Linux)",
+        ";system(": "Perl Command Injection",
         "`id`": "Command Injection (Backtick)",
-        "cmd.exe /c": "Command Injection (Windows)",
-        "system(": "Perl Command Injection"
+        "cmd.exe /c": "Command Injection (Windows)"
       },
       "level": "critical",
       "ports": [
@@ -272,13 +279,7 @@
         "php://input",
         "file://",
         "data://text/plain",
-        "expect://",
-        "page=http",
-        "file=http",
-        "include=http",
-        "template=http",
-        "path=http",
-        "doc=http"
+        "expect://"
       ],
       "kind": "match",
       "legacy_names": {},
@@ -301,8 +302,8 @@
       "id": "5f1a2b30-0009-4c00-9a01-soc0000000009",
       "keywords": [
         "ssh-2.0-libssh",
-        "ssh-2.0-go",
-        "hydra",
+        "(hydra)",
+        "thc-hydra",
         "medusa/",
         "patator"
       ],
@@ -340,7 +341,7 @@
         "nmap nse",
         "nmap scripting engine",
         "port 127,0,0,1",
-        "masscan"
+        "masscan/1."
       ],
       "kind": "match",
       "legacy_names": {
@@ -409,7 +410,7 @@
             "gobuster",
             "wpscan",
             "masscan",
-            "hydra",
+            "(hydra)",
             "feroxbuster",
             "ffuf"
           ]

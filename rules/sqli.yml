@@ -24,7 +24,14 @@ detection:
     - "'--"
     - "WAITFOR DELAY"
     - "; DROP TABLE"
-    - "sleep("
+    # Operator-qualified, for the same reason as system( above: bare
+    # "sleep(" matched an API reference anchor, /docs/api/reference#sleep(ms).
+    # A time-based injection arrives attached to a boolean or a statement
+    # separator.
+    - "or sleep("
+    - "and sleep("
+    - ";sleep("
+    - "||sleep("
     - "benchmark("
   condition: keywords
 falsepositives:

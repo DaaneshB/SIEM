@@ -325,3 +325,80 @@ def test_the_emit_path_produces_a_backtestable_corpus(rules, tmp_path):
     assert {"Web Shell Upload or Invocation",
             "Public Application Exploitation",
             "Brute Force Indicator"} <= fired
+
+
+# --- vector quality -------------------------------------------------------
+#
+# A positive vector that contains its own rule's keyword as a literal
+# substring tests that a substring matcher finds a substring. 51 of 56
+# vectors were in that state when this was first measured, which is why
+# `soc-sigma test` could report 56 green assertions while the rule set
+# scored 18.6% false positives on traffic it had not been tuned against.
+
+def _all_rules():
+    """The shipped rule set, from the repository's own rules directory."""
+    from pathlib import Path
+    from soc_core.detect.sigma import load_rules as _load
+    return _load(Path(__file__).resolve().parents[1] / "rules")
+
+
+def _tautology_ratio():
+    """Fraction of positive vectors that literally contain a rule keyword."""
+    rules = _all_rules()
+    total = tautological = 0
+    offenders = []
+    for rule in rules:
+        keywords = [k.casefold() for k in (getattr(rule, "keywords", None) or [])]
+        if not keywords:
+            continue  # field-bound rules are matched differently
+        for vector in rule.custom.get("tests", {}).get("positive", []):
+            total += 1
+            low = vector.casefold()
+            if any(k in low for k in keywords):
+                tautological += 1
+                offenders.append((rule.title, vector))
+    return total, tautological, offenders
+
+
+def test_the_positive_vectors_are_not_all_tautological():
+    """Caps how much of the positive suite can be self-echoing.
+
+    Not zero, deliberately: for a literal-matching engine, *some* vectors
+    that contain the literal are the correct test of the compiled output,
+    and demanding zero would push the suite into contrivance. What is not
+    acceptable is a suite that is almost entirely self-echoing, because such
+    a suite stays green through any amount of false-positive damage.
+
+    The budget ratchets down as encoded, obfuscated and split-parameter
+    vectors are added. Lower it when the number drops; never raise it.
+    """
+    total, tautological, offenders = _tautology_ratio()
+    assert total > 0, "no keyword-rule positive vectors found"
+    ratio = tautological / total
+    assert ratio <= 0.90, (
+        f"{tautological}/{total} = {ratio:.0%} of positive vectors merely echo "
+        f"their own rule's keyword; budget is 90%. Add vectors that exercise "
+        f"normalisation (encoding, case, parameter splitting) rather than the "
+        f"matcher.\nExamples: {offenders[:3]}"
+    )
+
+
+def test_every_keyword_rule_has_at_least_one_non_tautological_positive():
+    """Per-rule, not just in aggregate.
+
+    An aggregate budget can be met while individual rules are tested
+    entirely by echo. Each rule needs at least one vector that reaches it
+    through normalisation rather than by containing the literal.
+    """
+    thin = []
+    for rule in _all_rules():
+        keywords = [k.casefold() for k in (getattr(rule, "keywords", None) or [])]
+        positives = rule.custom.get("tests", {}).get("positive", [])
+        if not keywords or not positives:
+            continue
+        if all(any(k in v.casefold() for k in keywords) for v in positives):
+            thin.append(rule.title)
+    assert not thin, (
+        "every positive vector for these rules contains the keyword verbatim, "
+        "so nothing tests normalisation: " + ", ".join(sorted(thin))
+    )

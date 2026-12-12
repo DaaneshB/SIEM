@@ -2,14 +2,32 @@ title: Brute Force Indicator
 id: 5f1a2b30-0009-4c00-9a01-soc0000000009
 status: stable
 description: >
-  Automated authentication attempts, detected by *rate* rather than by client
-  identifier. A single request from libssh is not an attack; eight in a minute
-  is. The keyword list below still identifies candidate clients, and the
-  threshold block is what turns a candidate into a finding.
+  Repeated authentication attempts from a client that identifies itself as a
+  brute-force tool. Eight such events from one source address in sixty
+  seconds.
 
-  Week 3 shipped this as `experimental` precisely because it matched client
-  libraries and called that brute force. It is now a threshold rule evaluated
-  over the store, which is the only place the required state exists.
+  KNOWN LIMITATION, stated plainly because an earlier version of this
+  description did not. This rule previously claimed to detect by *rate
+  rather than client identifier*. It does not, and cannot as written: the
+  threshold is scoped to `attack_class: brute_force`, and that class is
+  populated only by the keyword list below (tool identifiers) or by the
+  honeypot mapper seeing more than one credential pair in a session. An
+  attacker running plain `ssh` in a loop, or any tool with a custom
+  user-agent, produces no in-scope events, so the threshold has nothing to
+  count. The rate logic is real and it works -- but it escalates
+  tool-identified candidates, it does not discover unidentified ones.
+
+  What the honest version needs: the threshold scope must accept a set of
+  attack classes rather than one, so `credential_access` (single-pair
+  honeypot sessions, which is what an unidentified brute force looks like)
+  is counted alongside `brute_force`. That is a change to
+  `soc_core/detect/threshold.py` and `EventStore.threshold_candidates`,
+  both of which currently take a single optional class. Until then this
+  rule is what it is, and the description says so.
+
+  Week 3 shipped this as `experimental` because it matched client libraries
+  and called that brute force. The threshold made it better. It did not make
+  it what the old description claimed.
 references:
   - https://attack.mitre.org/techniques/T1110/
 author: DaaneshB
@@ -18,9 +36,15 @@ logsource:
   category: webserver
 detection:
   keywords:
+    # Tool names are matched in their *user-agent* form, with the separator
+    # the tool actually emits. A bare tool name is a vendor word that real
+    # products use: "hydra" alone matched /hydra/oauth2/auth, which is Ory
+    # Hydra -- a widely deployed production OAuth2 server whose documented
+    # endpoint prefix that is. Measured at 92 false positives on 1,800
+    # held-out requests, the single largest source in the whole rule set.
     - "SSH-2.0-libssh"
-    - "SSH-2.0-Go"
-    - "hydra"
+    - "(Hydra)"
+    - "THC-Hydra"
     - "medusa/"
     - "patator"
   condition: keywords
@@ -29,6 +53,10 @@ falsepositives:
     jobs, config-management agents. The threshold reduces this substantially
     compared to flagging the client library alone, but a busy deploy pipeline
     can still cross 8 in 60s.
+  - The Go x/crypto/ssh client identifier was removed from the keyword list.
+    Terraform, CI runners and backup agents all present it, so it flagged the
+    library rather than the behaviour -- exactly the Week 3 mistake this rule
+    was rewritten to stop making.
 level: medium
 tags:
   - attack.t1110
@@ -47,11 +75,20 @@ x-soc-platform:
     "SSH-2.0-libssh": "SSH Brute Force Indicator"
   tests:
     positive:
+      # Reaches the rule through normalize_request() rather than by
+      # containing the keyword, so it exercises the decoder and not
+      # the substring matcher. See the tautology guard in
+      # tests/test_detect.py.
+      - "GET /login HTTP/1.1 User-Agent: Mozilla/5.0+%28Hydra%29"
       - "SSH-2.0-libssh-0.9.6"
-      - "GET /login HTTP/1.1 User-Agent: hydra"
+      - "GET /login HTTP/1.1 User-Agent: Mozilla/5.0 (Hydra)"
       - "POST /login HTTP/1.1 User-Agent: medusa/2.2"
     negative:
       - "SSH-2.0-OpenSSH_9.6"
       - "GET /login HTTP/1.1"
       - "GET /index.html HTTP/1.1"
       - "POST /api/session HTTP/1.1"
+      # Ory Hydra, a production OAuth2 server. Its documented endpoint
+      # prefix is /hydra/ and it must never read as a brute-force tool.
+      - "GET /hydra/oauth2/auth?client_id=web&response_type=code HTTP/1.1"
+      - "POST /hydra/oauth2/token HTTP/1.1"
