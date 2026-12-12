@@ -85,15 +85,39 @@ def real_binaries() -> list[Path]:
     `path.exists()`, which meant that on Windows the loop body never ran: the
     test passed by testing nothing, and reported itself as green. A skip that
     announces itself is fine; a silent pass over an empty list is not.
+
+    Two further portability bugs, both found by running this suite on Linux
+    against the Windows working copy:
+
+    * A Windows path literal is not an absolute path on POSIX. `Path(r"C:\\
+      Windows\\...")` is a *relative* path whose single component happens to
+      contain backslashes, resolved against the current directory -- so the
+      Windows entries were being probed on Linux, inside the repository.
+      They are now only considered on the platform they exist on.
+    * `Path.exists()` is not exception-free before 3.12: it propagates
+      anything that is not ENOENT. Probing that bogus relative path across
+      the mount raised PermissionError and failed the test outright. Every
+      probe is now guarded, so an unreadable candidate is skipped rather
+      than fatal.
     """
     candidates = [Path(sys.executable)]
-    for extra in ("/bin/sh", "/usr/bin/git",
-                  r"C:\Windows\System32\kernel32.dll",
-                  r"C:\Windows\System32\cmd.exe"):
+    extras = ((r"C:\Windows\System32\kernel32.dll", r"C:\Windows\System32\cmd.exe")
+              if os.name == "nt" else ("/bin/sh", "/usr/bin/git"))
+    for extra in extras:
         path = Path(extra)
-        if path.exists():
-            candidates.append(path)
-    found = [p for p in candidates if p.is_file()]
+        try:
+            if path.is_file():
+                candidates.append(path)
+        except OSError:
+            continue  # unreadable or unstattable is "not available", not a failure
+
+    found = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                found.append(path)
+        except OSError:
+            continue
     assert found, "no binary available to test against"
     return found
 
