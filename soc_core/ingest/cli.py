@@ -1,6 +1,7 @@
 """soc-ingest -- the collector.
 
     soc-ingest listen                              # live push from both sensors
+    soc-ingest pull --host hp --path /var/log/honeypot.ndjson
     soc-ingest backfill --source ips    --path ips_events.log
     soc-ingest backfill --source labctl --path access.log --target juice-shop
     soc-ingest tail     --source labctl --path access.log
@@ -197,6 +198,58 @@ def cmd_listen(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pull(args: argparse.Namespace) -> int:
+    """Fetch honeypot observations over SSH and ingest them.
+
+    The home side initiates. The honeypot holds no credential that reaches
+    anything here, and cannot open a connection inward -- which is the whole
+    reason this is a pull rather than the tidier-looking push.
+    """
+    from soc_core.ingest.pull import PullState, fetch_lines
+    from soc_core.mappers import honeypot as honeypot_mapper
+
+    from soc_core.ingest.pull import DEFAULT_STATE_PATH
+    state = PullState(args.state or DEFAULT_STATE_PATH)
+    result, lines = fetch_lines(
+        args.host, args.path, state,
+        identity=args.identity, port=args.ssh_port)
+
+    if result.error:
+        print(f"error: {result.error}", file=sys.stderr)
+        return 1
+
+    if result.rotated:
+        print("  remote log rotated or truncated -- restarted from the top")
+
+    if not lines:
+        print(f"{args.host}: nothing new ({result.offset} bytes consumed so far)")
+        state.save()
+        return 0
+
+    events = []
+    unparsed = 0
+    for line in lines:
+        event = honeypot_mapper.map_line(line)
+        if event is None:
+            unparsed += 1
+        else:
+            events.append(event)
+
+    with EventStore(args.db) as store:
+        outcome = store.insert_many(events)
+
+    # The offset only advances after a successful write. A crash between
+    # fetch and insert re-fetches rather than skipping, and the uid makes
+    # the re-fetch idempotent.
+    state.save()
+
+    print(f"{args.host}: {result.lines} line(s), {outcome.inserted} new, "
+          f"{outcome.already_present} already present -> {args.db}")
+    if unparsed:
+        print(f"  note: {unparsed} line(s) did not parse and were skipped")
+    return 0
+
+
 def cmd_health(args: argparse.Namespace) -> int:
     """Is each sensor alive, and is it failing at anything?"""
     with EventStore(args.db) as store:
@@ -323,6 +376,22 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--interval", type=float, default=2.0,
                         help="seconds between progress lines (default 2)")
     listen.set_defaults(func=cmd_listen)
+
+    pull = subparsers.add_parser(
+        "pull", help="fetch honeypot observations over SSH and ingest them")
+    pull.add_argument("--host", required=True,
+                      help="ssh destination, e.g. root@198.51.100.10")
+    pull.add_argument("--path", default="/var/log/honeypot/honeypot.ndjson",
+                      help="remote NDJSON log")
+    pull.add_argument("--identity", default=None,
+                      help="ssh private key (default: your agent/config)")
+    pull.add_argument("--ssh-port", type=int, default=22,
+                      help="ssh port on the honeypot; note the deploy script "
+                           "moves sshd off 22 so the honeypot can listen there")
+    pull.add_argument("--state", default=None,
+                      help="where byte offsets are kept "
+                           "(default: $SOC_PULL_STATE or ~/.soc-pull-state.json)")
+    pull.set_defaults(func=cmd_pull)
 
     stats = subparsers.add_parser("stats", help="summarise the store")
     stats.add_argument("--json", action="store_true")
