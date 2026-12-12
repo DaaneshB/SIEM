@@ -226,3 +226,34 @@ def test_a_sensor_dropping_packets_is_not_healthy(tmp_path):
     assert health["ips"]["packet_drops"] == 1
     assert health["ips"]["status"] == "degraded", (
         "a sensor dropping packets reported as healthy")
+
+
+def test_an_event_without_a_uid_gets_a_deterministic_one(tmp_path):
+    """The fallback used to be `f"noraw-{time}-{id(event)}"` -- a memory
+    address. The same event mapped twice got two different primary keys, so
+    re-ingesting a log duplicated all of it.
+
+    Nothing reached it while every producer remembered to set metadata.uid.
+    The honeypot mapper did not, and the fallback turned a missing field
+    into silent duplication rather than an error. `id()` is also reused
+    after collection, so two different events could collide as easily as one
+    could split.
+    """
+    from soc_core.store.sqlite_store import _extract
+
+    def event():
+        return {
+            "class_uid": 2004, "type_uid": 200401, "activity_id": 1,
+            "severity_id": 3, "time": 1796000000000,
+            "metadata": {"log_provider": "test"},
+            "src_endpoint": {"ip": "198.51.100.5"},
+        }
+
+    first = _extract(event())["uid"]
+    second = _extract(event())["uid"]
+    assert first == second, "the same event produced two different ids"
+    assert "noraw" not in first
+
+    different = event()
+    different["time"] = 1796000009999
+    assert _extract(different)["uid"] != first

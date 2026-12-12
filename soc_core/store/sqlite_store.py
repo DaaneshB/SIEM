@@ -8,6 +8,7 @@ dashboard.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,6 +19,25 @@ from typing import Any, Iterable, NamedTuple, Optional
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 DEFAULT_DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
+
+
+def _fallback_uid(event: dict[str, Any]) -> str:
+    """An id for an event whose producer did not set one.
+
+    Derived from the event's content. It used to be
+    `f"noraw-{time}-{id(event)}"` -- a memory address, so the same event
+    mapped twice got two different primary keys and re-ingest duplicated
+    everything. Nothing reached it while every producer set metadata.uid;
+    the honeypot mapper did not, and the fallback turned a missing field
+    into silent duplication rather than an error.
+
+    `id()` is also reused after garbage collection, so two different events
+    could collide as readily as one event could split.
+    """
+    payload = json.dumps(event, sort_keys=True, separators=(",", ":"),
+                         default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+    return f"derived-{digest}"
 
 
 def _extract(event: dict[str, Any]) -> dict[str, Any]:
@@ -48,7 +68,7 @@ def _extract(event: dict[str, Any]) -> dict[str, Any]:
     dst_port = (event.get("dst_endpoint") or {}).get("port")
 
     return {
-        "uid": metadata.get("uid") or f"noraw-{event.get('time')}-{id(event)}",
+        "uid": metadata.get("uid") or _fallback_uid(event),
         "time_ms": event["time"],
         "class_uid": event["class_uid"],
         "type_uid": event["type_uid"],
