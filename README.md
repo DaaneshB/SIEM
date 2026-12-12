@@ -103,6 +103,12 @@ Then activate the one you want:
 dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
 uses `cargo`, not a venv.
 
+## How it works
+
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — five rendered diagrams and a
+worked example following one SQL-injection attempt from the wire, through the
+matcher, the OCSF document and the store, to the pixel on the dashboard.
+
 ## Running the whole thing
 
 Two commands from a clean checkout:

@@ -39,6 +39,12 @@ STALE_AFTER = int(os.environ.get("SOC_SENSOR_STALE_SECONDS", "300"))
 
 app = Flask(__name__, static_folder="static")
 
+# The compiled React UI, if `npm run build` has been run in dashboard-ui/.
+# Resolved once at import rather than per request: a missing bundle is a
+# deployment fact, not something that changes between two page loads.
+UI_DIR = os.path.join(app.static_folder, "ui")
+UI_BUILT = os.path.isfile(os.path.join(UI_DIR, "index.html"))
+
 
 def _store() -> EventStore:
     """A fresh connection per request.
@@ -124,7 +130,37 @@ def _filters() -> dict[str, Any]:
 
 @app.route("/")
 def index() -> Response:
+    """The React UI when it has been built, the single-file page otherwise.
+
+    Falling back rather than erroring is deliberate: the dashboard is the
+    first thing a new clone is told to start, and a 404 at the root because
+    Node was never installed would read as "the collector is broken". The
+    legacy page needs no build step and stays reachable at /legacy either
+    way, so there is always something to look at.
+    """
+    if UI_BUILT:
+        return send_from_directory(UI_DIR, "index.html")
     return send_from_directory(app.static_folder, "index.html")
+
+
+@app.route("/legacy")
+def legacy_index() -> Response:
+    """The pre-React single-file dashboard, kept reachable."""
+    return send_from_directory(app.static_folder, "index.html")
+
+
+@app.route("/assets/<path:name>")
+def ui_asset(name: str) -> Response:
+    """Hashed JS/CSS chunks emitted by Vite.
+
+    Vite writes absolute /assets/... URLs into index.html, so these cannot be
+    served from Flask's /static prefix without rewriting the build. The route
+    is narrow on purpose -- send_from_directory refuses traversal outside the
+    directory it is given, and nothing but build output lives here.
+    """
+    if not UI_BUILT:
+        return Response("UI not built", status=404, mimetype="text/plain")
+    return send_from_directory(os.path.join(UI_DIR, "assets"), name)
 
 
 @app.route("/api/events")

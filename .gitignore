@@ -86,3 +86,18 @@ Thumbs.db
 /lessons_learned.md
 /CHANGE_DOC.md
 /docs/plans/
+
+# Dashboard UI build inputs and outputs.
+#
+# node_modules is 170-odd packages and this workspace is OneDrive-synced --
+# syncing it is both pointless and slow enough to be noticed. package-lock.json
+# IS tracked, so the tree is reproducible from `npm ci`.
+#
+# The compiled bundle under soc_core/dashboard/static/ui is generated from
+# dashboard-ui/src by `npm run build`. Committing it would mean every UI
+# change showing up twice in a diff, once as source and once as minified
+# output nobody can review.
+/dashboard-ui/node_modules/
+/dashboard-ui/.vite/
+/soc_core/dashboard/static/ui/
+/.preview/

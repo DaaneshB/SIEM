@@ -1,0 +1,189 @@
+/**
+ * Sample-data fetch shim, used only by the preview build (VITE_MOCK=1).
+ *
+ * This exists so the UI can be looked at before the collector has any data
+ * in it, and so a layout regression is caught here rather than in front of
+ * the live stack. Every address below is RFC 5737 documentation space or a
+ * reserved range -- nothing real, nothing routable.
+ */
+const NOW = Date.now();
+const SOURCES = ["honeypot", "ips", "labctl"];
+const CLASSES = [
+  "brute_force", "sql_injection", "path_traversal", "scanner",
+  "network_discovery", "credential_access", "exploit_public_app", "xss",
+];
+const IPS = [
+  "192.0.2.14", "192.0.2.77", "198.51.100.23", "198.51.100.91",
+  "203.0.113.5", "203.0.113.188", "192.0.2.201", "198.51.100.4",
+];
+const PORTS = [22, 23, 80, 443, 445, 3389];
+
+function rows(n: number) {
+  return Array.from({ length: n }, (_, i) => {
+    const severity = 1 + ((i * 7) % 5);
+    return {
+      uid: `sample-${i}`,
+      time_ms: NOW - i * 45_000,
+      source: SOURCES[i % SOURCES.length],
+      src_ip: IPS[i % IPS.length],
+      dst_port: PORTS[i % PORTS.length],
+      attack_class: CLASSES[i % CLASSES.length],
+      technique_uid: ["T1110", "T1190", "T1046", "T1595"][i % 4],
+      severity_id: severity,
+      class_name: i % 3 === 0 ? "Detection Finding" : "HTTP Activity",
+      class_uid: i % 3 === 0 ? 2004 : 4002,
+      is_alert: severity >= 3,
+      action: "Denied",
+      disposition: severity >= 4 ? "Blocked" : "Logged",
+      rule_name: severity >= 3 ? `${CLASSES[i % CLASSES.length]} attempt detected` : null,
+      http_method: i % 2 ? "GET" : "POST",
+      http_path: ["/", "/admin", "/../../etc/passwd", "/login", "/wp-login.php"][i % 5],
+      http_status: [200, 404, 403, 500][i % 4],
+    };
+  });
+}
+
+const EVENTS = rows(240);
+
+const STATS = {
+  total_events: 48_213,
+  total_alerts: 3_104,
+  first_event_ms: NOW - 86_400_000,
+  last_event_ms: NOW - 12_000,
+  by_source: { honeypot: 31_002, ips: 11_890, labctl: 5_321 },
+  by_attack_class: Object.fromEntries(
+    CLASSES.map((c, i) => [c, 4200 - i * 430]),
+  ),
+  by_technique: { T1110: 9120, T1190: 4310, T1046: 2890, T1595: 1740 },
+  by_severity: { "1": 21_004, "2": 14_105, "3": 8_900, "4": 3_200, "5": 1_004 },
+  by_class: { "4002": 40_110, "2004": 8_103 },
+  top_sources: IPS.map((ip, i) => ({
+    src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44,
+  })),
+  bucket_seconds: 300,
+  timeline: Array.from({ length: 48 }, (_, i) => ({
+    bucket_ms: NOW - (47 - i) * 300_000,
+    events: 420 + Math.round(260 * Math.sin(i / 3.1)) + (i % 5) * 31,
+    alerts: 40 + Math.round(26 * Math.sin(i / 2.3)) + (i % 3) * 7,
+  })),
+  geo: {
+    available: true,
+    status: "GeoLite2-Country (sample)",
+    countries: [
+      { code: "CN", name: "China", events: 9120, alerts: 1210 },
+      { code: "RU", name: "Russia", events: 6840, alerts: 980 },
+      { code: "US", name: "United States", events: 4310, alerts: 402 },
+      { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
+      { code: "IN", name: "India", events: 2140, alerts: 190 },
+      { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
+      { code: "DE", name: "Germany", events: 1180, alerts: 98 },
+      { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
+      { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
+      { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
+      { code: "FR", name: "France", events: 410, alerts: 24 },
+      { code: "SG", name: "Singapore", events: 300, alerts: 19 },
+    ],
+    scopes: [
+      { code: "documentation", name: "Documentation (RFC 5737)", events: 5_104 },
+      { code: "loopback", name: "Loopback", events: 2_210 },
+      { code: "private", name: "Private use", events: 1_340 },
+    ],
+  },
+};
+
+const MATRIX = {
+  observed: [
+    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "brute_force", n: 9120, alerts: 1210, max_sev: 4 },
+    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "credential_access", n: 2210, alerts: 410, max_sev: 4 },
+    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "sql_injection", n: 3310, alerts: 902, max_sev: 5 },
+    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "exploit_public_app", n: 1140, alerts: 310, max_sev: 5 },
+    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "path_traversal", n: 880, alerts: 240, max_sev: 4 },
+    { tactic_uid: "TA0007", technique_uid: "T1046", attack_class: "network_discovery", n: 2890, alerts: 120, max_sev: 3 },
+    { tactic_uid: "TA0007", technique_uid: "T1595", attack_class: "scanner", n: 1740, alerts: 60, max_sev: 2 },
+    { tactic_uid: "TA0005", technique_uid: "T1027", attack_class: "obfuscation", n: 410, alerts: 90, max_sev: 3 },
+    { tactic_uid: null, technique_uid: null, attack_class: "xss", n: 320, alerts: 74, max_sev: 3 },
+  ],
+};
+
+const CORRELATIONS = [
+  { src_ip: "192.0.2.14", sensors: 3, sources: SOURCES, attack_classes: ["brute_force", "scanner", "sql_injection"], events: 4210, alerts: 610, first_ms: NOW - 72_000_000, last_ms: NOW - 40_000 },
+  { src_ip: "198.51.100.23", sensors: 2, sources: ["honeypot", "ips"], attack_classes: ["network_discovery", "credential_access"], events: 1890, alerts: 240, first_ms: NOW - 50_000_000, last_ms: NOW - 180_000 },
+  { src_ip: "203.0.113.5", sensors: 2, sources: ["ips", "labctl"], attack_classes: ["path_traversal"], events: 740, alerts: 96, first_ms: NOW - 20_000_000, last_ms: NOW - 900_000 },
+  { src_ip: "192.0.2.201", sensors: 1, sources: ["honeypot"], attack_classes: ["scanner"], events: 120, alerts: 4, first_ms: NOW - 9_000_000, last_ms: NOW - 600_000 },
+];
+
+const HEALTH = {
+  sensors: [
+    { sensor: "honeypot", status: "healthy", last_event_ms: NOW - 12_000, last_ops_ms: NOW - 30_000, silent_seconds: 12, events: 31_002, alerts: 2_104, errors: 0, block_failures: 0, packet_drops: 0, restarts: 1 },
+    { sensor: "ips", status: "degraded", last_event_ms: NOW - 190_000, last_ops_ms: NOW - 60_000, silent_seconds: 190, events: 11_890, alerts: 890, errors: 3, block_failures: 2, packet_drops: 1_204, restarts: 4 },
+    { sensor: "labctl", status: "healthy", last_event_ms: NOW - 45_000, last_ops_ms: NOW - 45_000, silent_seconds: 45, events: 5_321, alerts: 110, errors: 0, block_failures: 0, packet_drops: 0, restarts: 0 },
+    { sensor: "socd", status: "stale", last_event_ms: NOW - 9_600_000, last_ops_ms: NOW - 9_600_000, silent_seconds: 9_600, events: 402, alerts: 12, errors: 1, block_failures: 0, packet_drops: 0, restarts: 2 },
+  ],
+  recent_errors: [],
+};
+
+const FILTERS = { sources: SOURCES, attack_classes: CLASSES };
+
+export function installMocks(): void {
+  const real = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const path = new URL(url, window.location.origin);
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      });
+
+    if (path.pathname === "/api/stats") {
+      const source = path.searchParams.get("source");
+      if (source === "honeypot") {
+        return json({ ...STATS, total_events: 31_002, total_alerts: 2_104 });
+      }
+      return json(STATS);
+    }
+    if (path.pathname === "/api/events") {
+      const limit = Number(path.searchParams.get("limit") ?? 100);
+      const offset = Number(path.searchParams.get("offset") ?? 0);
+      const source = path.searchParams.get("source");
+      const minSeverity = Number(path.searchParams.get("min_severity") ?? 0);
+      const attackClass = path.searchParams.get("attack_class");
+      const srcIp = path.searchParams.get("src_ip");
+      let list = EVENTS;
+      if (source) list = list.filter((r) => r.source === source);
+      if (minSeverity) list = list.filter((r) => r.severity_id >= minSeverity);
+      if (attackClass) list = list.filter((r) => r.attack_class === attackClass);
+      if (srcIp) list = list.filter((r) => r.src_ip?.includes(srcIp));
+      return json(list.slice(offset, offset + limit));
+    }
+    if (path.pathname.startsWith("/api/event/")) {
+      const uid = decodeURIComponent(path.pathname.slice("/api/event/".length));
+      return json(EVENTS.find((r) => r.uid === uid) ?? EVENTS[0]);
+    }
+    if (path.pathname === "/api/attack-matrix") return json(MATRIX);
+    if (path.pathname === "/api/correlations") return json(CORRELATIONS);
+    if (path.pathname === "/api/health") return json(HEALTH);
+    if (path.pathname === "/api/filters") return json(FILTERS);
+    if (path.pathname === "/api/ops") return json([]);
+    return real(input as RequestInfo, init);
+  };
+
+  // A stub that emits rather than erroring: a preview with a dead stream
+  // would exercise the reconnect path instead of the feed layout.
+  class MockEventSource {
+    onmessage: ((e: MessageEvent) => void) | null = null;
+    onerror: ((e: Event) => void) | null = null;
+    private timer: number;
+    private i = EVENTS.length;
+    constructor(readonly url: string) {
+      this.timer = window.setInterval(() => {
+        const base = EVENTS[this.i % EVENTS.length];
+        this.i += 1;
+        this.onmessage?.(new MessageEvent("message", {
+          data: JSON.stringify({ ...base, uid: `live-${this.i}`, time_ms: Date.now() }),
+        }));
+      }, 1800);
+    }
+    close() { window.clearInterval(this.timer); }
+  }
+  (window as unknown as { EventSource: unknown }).EventSource = MockEventSource;
+}
