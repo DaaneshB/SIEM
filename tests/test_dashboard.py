@@ -49,6 +49,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/events", "/api/correlations",
     "/api/attack-matrix", "/api/health", "/api/ops",
+    "/healthz", "/readyz", "/metrics",
 ]
 
 
@@ -794,3 +795,433 @@ def test_the_package_ships_every_static_file_the_dashboard_needs():
     if built_ui.is_file():
         assert "dashboard/static/ui/index.html" in packaged, (
             "the built React UI is on disk but would not be packaged")
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+#
+# The property under test is not "a token exists" but "there is no
+# configuration in which this serves event data to the network without one".
+# Every route was open, on every bind, and the module docstring called that
+# "localhost only" because the default bind happened to be 127.0.0.1.
+# ---------------------------------------------------------------------------
+
+TOKEN = "s3cret-dashboard-token-do-not-log"
+
+#: Routes that must answer without a credential, forever. A liveness probe
+#: that 401s is a liveness probe a load balancer cannot use.
+OPEN_ROUTES = ["/healthz", "/readyz"]
+
+#: Everything a credential must gate. /metrics is in here on purpose: a
+#: scrape is an inventory of what the sensors have seen.
+CLOSED_ROUTES = ["/", "/api/events", "/api/stats", "/api/health", "/metrics"]
+
+
+@pytest.fixture
+def tokened(client, monkeypatch):
+    """The same client, with a token configured on the app."""
+    import soc_core.dashboard.app as app_module
+
+    monkeypatch.setattr(app_module, "AUTH_TOKEN", TOKEN)
+    return client
+
+
+@pytest.mark.parametrize("host", [
+    "0.0.0.0", "::", "192.168.1.50", "10.0.0.4", "[2001:db8::1]",
+    "dashboard.internal.example",
+])
+def test_a_reachable_bind_without_a_token_refuses_to_start(host):
+    """Not a warning, not a log line: a refusal.
+
+    The dashboard renders live attacker-controlled strings and every route
+    was readable by anyone who could reach the port. A warning's failure
+    mode is that it scrolls past and the listener stays up.
+    """
+    import soc_core.dashboard.app as app_module
+
+    with pytest.raises(app_module.InsecureBindError):
+        app_module.check_bind(host, "")
+    # With a token the same bind is fine -- the rule is about the pairing.
+    app_module.check_bind(host, TOKEN)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.5", "::1", "localhost"])
+def test_loopback_needs_no_token(host):
+    """A single-operator homelab gains nothing from a secret that only its
+    own machine could ever present, so the default is friction-free."""
+    import soc_core.dashboard.app as app_module
+
+    app_module.check_bind(host, "")
+
+
+def test_a_hostname_is_not_treated_as_loopback():
+    """`is_loopback` must not resolve names. A name that points at
+    127.0.0.1 today is a record somebody else may control tomorrow."""
+    import soc_core.dashboard.app as app_module
+
+    assert app_module.is_loopback("127.0.0.1")
+    assert not app_module.is_loopback("localhost.evil.example")
+    assert not app_module.is_loopback("0.0.0.0")
+    assert not app_module.is_loopback("")
+
+
+def test_main_does_not_open_the_listener_when_the_bind_is_refused(monkeypatch):
+    """The check has to happen before `app.run`, not after it."""
+    import soc_core.dashboard.app as app_module
+
+    ran = []
+    monkeypatch.setattr(app_module, "HOST", "0.0.0.0")
+    monkeypatch.setattr(app_module, "AUTH_TOKEN", "")
+    monkeypatch.setattr(app_module.app, "run",
+                        lambda **kwargs: ran.append(kwargs))
+
+    with pytest.raises(app_module.InsecureBindError):
+        app_module.main()
+    assert ran == [], "the listener opened despite the refusal"
+
+
+@pytest.mark.parametrize("route", CLOSED_ROUTES)
+def test_a_missing_or_wrong_token_is_rejected(tokened, route):
+    assert tokened.get(route).status_code == 401, f"{route} served with no token"
+    wrong = tokened.get(route, headers={"Authorization": "Bearer wrong"})
+    assert wrong.status_code == 401
+    # A prefix of the real token must not pass either: that is what a
+    # non-constant-time comparison would leak, one byte at a time.
+    prefix = tokened.get(route, headers={"Authorization": f"Bearer {TOKEN[:10]}"})
+    assert prefix.status_code == 401
+    assert tokened.get(
+        route, headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
+    # The other spelling, for proxies that strip Authorization.
+    assert tokened.get(route, headers={"X-Auth-Token": TOKEN}).status_code == 200
+
+
+def test_a_401_advertises_the_scheme(tokened):
+    response = tokened.get("/api/events")
+    assert response.headers.get("WWW-Authenticate", "").startswith("Bearer ")
+
+
+def test_a_token_in_the_query_string_is_not_accepted(tokened):
+    """Query strings are written to proxy access logs and browser history,
+    which is how a shared secret stops being one."""
+    assert tokened.get(f"/api/events?token={TOKEN}").status_code == 401
+
+
+@pytest.mark.parametrize("route", OPEN_ROUTES)
+def test_the_probes_stay_reachable_without_a_token(tokened, route):
+    assert tokened.get(route).status_code == 200
+
+
+def test_without_a_token_only_loopback_peers_are_served(client):
+    """Under a WSGI server the bind address is the server's, so `check_bind`
+    never sees it. The same rule is then enforced per request: no token
+    configured means loopback clients only."""
+    import soc_core.dashboard.app as app_module
+
+    assert app_module.AUTH_TOKEN == "", "this test assumes no token configured"
+    assert client.get("/api/events").status_code == 200       # loopback peer
+
+    remote = client.get("/api/events",
+                        environ_base={"REMOTE_ADDR": "203.0.113.9"})
+    assert remote.status_code == 403, (
+        "an unauthenticated non-loopback client was served event data")
+    # The probes are still answerable, so a load balancer can tell the
+    # process is alive even in this misconfiguration.
+    assert client.get("/healthz",
+                      environ_base={"REMOTE_ADDR": "203.0.113.9"}).status_code == 200
+
+
+def test_the_token_never_reaches_a_log_line_or_a_response_body(tokened):
+    """The credential must not come back out anywhere.
+
+    Three places it could: the refusal body (echoing what was presented or
+    what was expected), a log line about the rejection, and a log line about
+    the *successful* request. Captured at DEBUG, which is where a
+    well-meaning debug line would be.
+    """
+    import io
+
+    from soc_core import logging as soc_logging
+
+    buffer = io.StringIO()
+    soc_logging.configure(level="DEBUG", stream=buffer)
+    try:
+        bodies = [
+            tokened.get("/api/events").get_data(as_text=True),
+            tokened.get("/api/events",
+                        headers={"Authorization": f"Bearer {TOKEN}xx"}
+                        ).get_data(as_text=True),
+            tokened.get("/metrics",
+                        headers={"Authorization": f"Bearer {TOKEN}"}
+                        ).get_data(as_text=True),
+        ]
+    finally:
+        soc_logging.reset()
+
+    logged = buffer.getvalue()
+    assert TOKEN not in logged, f"the token was logged:\n{logged}"
+    assert f"{TOKEN}xx" not in logged, (
+        f"a presented credential was logged verbatim:\n{logged}")
+    for body in bodies:
+        assert TOKEN not in body, f"the token came back in a response body: {body}"
+    # The rejection still has to be visible to an operator, or the control
+    # is unobservable.
+    assert "rejected an unauthenticated request" in logged, logged
+
+
+# ---------------------------------------------------------------------------
+# /healthz and /readyz: distinct questions
+# ---------------------------------------------------------------------------
+
+def test_liveness_does_not_depend_on_the_store(client, monkeypatch):
+    """Conflating the two is a restart loop.
+
+    Liveness answers "kill and restart this process"; a database that is
+    briefly locked, or missing, is not something a restart fixes. Point the
+    app at an unopenable store: /healthz must still be 200 and /readyz must
+    be 503.
+    """
+    import soc_core.dashboard.app as app_module
+
+    cached = getattr(app_module._THREAD_STATE, "store", None)
+    if cached is not None:
+        cached.close()
+        del app_module._THREAD_STATE.store
+    monkeypatch.setattr(app_module, "DB_PATH", "/nonexistent-dir/nope.db")
+
+    alive = client.get("/healthz")
+    assert alive.status_code == 200, (
+        "liveness failed because the store did; that is a restart loop")
+    assert alive.get_json()["status"] == "ok"
+
+    ready = client.get("/readyz")
+    assert ready.status_code == 503, "readiness passed with no reachable store"
+    assert ready.get_json()["checks"]["store"]["ok"] is False
+
+
+def test_readiness_fails_when_the_schema_is_not_the_one_this_build_knows(
+        client, monkeypatch):
+    """A store stamped a generation this build does not understand means
+    reading columns whose meaning may have changed. Serve nothing."""
+    import soc_core.dashboard.app as app_module
+
+    assert client.get("/readyz").status_code == 200
+    monkeypatch.setattr(app_module, "SCHEMA_VERSION", 99)
+    response = client.get("/readyz")
+    assert response.status_code == 503
+    body = response.get_json()
+    assert body["checks"]["schema"]["ok"] is False
+    assert body["checks"]["schema"]["expected"] == 99
+
+
+@pytest.mark.parametrize("route", ["/healthz", "/readyz"])
+def test_the_probes_say_something_a_human_can_read(client, route):
+    """A bare status code tells the operator reading it by hand nothing."""
+    body = client.get(route).get_json()
+    assert body["status"]
+    assert len(body["detail"]) > 20, body
+
+
+def test_the_probes_leak_no_store_internals(client, monkeypatch):
+    """Both are served without a credential, so neither may carry the store
+    path, an event count, or a raw exception message."""
+    import soc_core.dashboard.app as app_module
+
+    for route in ["/healthz", "/readyz"]:
+        response = client.get(route)
+        assert response.status_code == 200, f"{route} does not answer"
+        text = response.get_data(as_text=True)
+        assert app_module.DB_PATH not in text, f"{route} exposes the store path"
+
+    cached = getattr(app_module._THREAD_STATE, "store", None)
+    if cached is not None:
+        cached.close()
+        del app_module._THREAD_STATE.store
+    monkeypatch.setattr(app_module, "DB_PATH", "/nonexistent-dir/secret-name.db")
+    text = client.get("/readyz").get_data(as_text=True)
+    assert "secret-name" not in text, (
+        f"a store path reached an unauthenticated error body: {text}")
+
+
+# ---------------------------------------------------------------------------
+# /metrics
+# ---------------------------------------------------------------------------
+
+def _parse_exposition(text: str) -> dict:
+    """Parse Prometheus text exposition, strictly enough to catch mistakes.
+
+    Returns {family: {"help": str, "type": str, "samples": [(labels, value)]}}
+    and asserts the structural rules of the format as it goes: HELP and TYPE
+    appear at most once per family and before its samples, a sample's labels
+    parse, and its value is a float.
+    """
+    import re as _re
+
+    families: dict = {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line.startswith("# HELP "):
+            name, _, help_text = line[len("# HELP "):].partition(" ")
+            entry = families.setdefault(name, {"help": None, "type": None,
+                                               "samples": []})
+            assert entry["help"] is None, f"duplicate HELP for {name}"
+            assert not entry["samples"], f"HELP after a sample for {name}"
+            entry["help"] = help_text
+            continue
+        if line.startswith("# TYPE "):
+            name, _, kind = line[len("# TYPE "):].partition(" ")
+            entry = families.setdefault(name, {"help": None, "type": None,
+                                               "samples": []})
+            assert entry["type"] is None, f"duplicate TYPE for {name}"
+            assert not entry["samples"], f"TYPE after a sample for {name}"
+            assert kind in ("counter", "gauge", "histogram", "summary",
+                            "untyped"), f"{name}: unknown type {kind!r}"
+            entry["type"] = kind
+            continue
+        assert not line.startswith("#"), f"unrecognised comment line: {line}"
+
+        match = _re.fullmatch(r'([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})? (\S+)',
+                              line)
+        assert match, f"not a valid sample line: {line!r}"
+        name, _, labelset, value = match.groups()
+        float(value)
+        labels = {}
+        if labelset:
+            for pair in _re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"',
+                                    labelset):
+                labels[pair[0]] = pair[1]
+            assert labels, f"labels did not parse: {line!r}"
+        families.setdefault(name, {"help": None, "type": None, "samples": []})
+        families[name]["samples"].append((labels, float(value)))
+    return families
+
+
+def test_metrics_is_valid_prometheus_text_exposition(client):
+    """Checked against the documented text exposition format: one HELP and
+    one TYPE per family, before its samples; parseable sample lines;
+    counters named `_total`; the 0.0.4 content type; a trailing newline."""
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == \
+        "text/plain; version=0.0.4; charset=utf-8"
+    body = response.get_data(as_text=True)
+    assert body.endswith("\n") and not body.endswith("\n\n")
+
+    families = _parse_exposition(body)
+    assert families, "no metrics exposed"
+    for name, entry in families.items():
+        assert entry["help"], f"{name} has no HELP"
+        assert entry["type"], f"{name} has no TYPE"
+        if entry["type"] == "counter":
+            assert name.endswith("_total"), (
+                f"{name} is a counter but is not named _total")
+
+
+def test_metrics_exposes_what_an_operator_alerts_on(client):
+    """Each of these is a page someone would get woken up by."""
+    families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+    required = {
+        "soc_events_ingested_total",
+        "soc_alerts_total",
+        "soc_sensor_last_seen_age_seconds",
+        "soc_store_size_bytes",
+        "soc_stream_clients",
+        "soc_stream_dropped_events_total",
+    }
+    missing = required - set(families)
+    assert not missing, f"not exposed: {sorted(missing)}"
+
+    # The numbers have to be the real ones, not placeholders.
+    stats = client.get("/api/stats").get_json()
+    assert families["soc_events_ingested_total"]["samples"][0][1] \
+        == stats["total_events"]
+    assert families["soc_alerts_total"]["samples"][0][1] == stats["total_alerts"]
+    assert families["soc_store_size_bytes"]["samples"][0][1] > 0
+
+    # Per sensor, labelled by sensor, and an age rather than a timestamp:
+    # an alert rule should not have to do clock arithmetic.
+    ages = dict((labels["sensor"], value) for labels, value
+                in families["soc_sensor_last_seen_age_seconds"]["samples"])
+    assert set(ages) == {"ips", "labctl"}, ages
+    assert all(age >= 0 for age in ages.values()), ages
+
+
+def test_metrics_uses_no_attacker_controlled_label(client):
+    """An unbounded label is a denial of service against the scraper.
+
+    `src_ip` is the obvious and wrong choice: the store exists to accumulate
+    distinct source addresses, so one label value per address is one time
+    series per address, kept by the backend forever. A scan from a /16 mints
+    65,536 of them. Per-source breakdowns belong in /api/stats, which bounds
+    them with LIMIT 10.
+    """
+    body = client.get("/metrics").get_data(as_text=True)
+    families = _parse_exposition(body)
+
+    names = {name for entry in families.values()
+             for labels, _ in entry["samples"] for name in labels}
+    assert names <= {"sensor"}, (
+        f"labels other than the operator-configured sensor name: "
+        f"{sorted(names - {'sensor'})}")
+
+    # And the values themselves: no address from the corpus may appear
+    # anywhere in the body, as a label or otherwise.
+    observed_ips = {s["src_ip"] for s in
+                    client.get("/api/stats").get_json()["top_sources"]}
+    assert observed_ips, "the sample corpus should contain source addresses"
+    for ip in observed_ips:
+        assert ip not in body, (
+            f"{ip} is exposed in /metrics; that is one time series per "
+            f"attacker-chosen address")
+
+
+def test_metric_label_values_are_escaped(client):
+    """A sensor name is operator-configured, not hostile -- but an
+    unescaped quote in a label value does not render as a weird name, it
+    makes the whole scrape unparseable."""
+    import soc_core.dashboard.app as app_module
+
+    out: list = []
+    app_module._metric(out, "soc_probe", "A probe.", "gauge", [
+        ({"sensor": 'quote"name'}, 1),
+        ({"sensor": "back\\slash"}, 2),
+        ({"sensor": "two\nlines"}, 3),
+    ])
+    families = _parse_exposition("\n".join(out) + "\n")
+    values = [labels["sensor"] for labels, _ in families["soc_probe"]["samples"]]
+    assert values == ['quote\\"name', "back\\\\slash", "two\\nlines"], values
+
+
+def test_metrics_counts_stream_clients_and_dropped_events(
+        client, sample_ips_log, monkeypatch):
+    """Both are per-process facts no store query can answer, and both are
+    things to alert on: a client count pinned at the cap means tabs nobody
+    closed, and a rising drop count means the feed is not the whole story.
+    """
+    import soc_core.dashboard.app as app_module
+
+    monkeypatch.setattr(app_module, "_stream_dropped_total", 0)
+
+    def gauge(name):
+        families = _parse_exposition(
+            client.get("/metrics").get_data(as_text=True))
+        return families[name]["samples"][0][1]
+
+    assert gauge("soc_stream_clients") == 0
+    assert gauge("soc_stream_dropped_events_total") == 0
+
+    response, stream = _open_stream(client, monkeypatch,
+                                    STREAM_BATCH=1, STREAM_MAX_BACKLOG=0)
+    try:
+        assert gauge("soc_stream_clients") == 1, (
+            "an open stream is not counted, so a leaked slot is invisible")
+        _ingest_more(6, sample_ips_log)
+        for _ in range(40):
+            if next(stream).decode().startswith("event: lag"):
+                break
+    finally:
+        response.close()
+
+    assert gauge("soc_stream_dropped_events_total") >= 1, (
+        "events were skipped to keep the feed current and nothing recorded it")
+    assert gauge("soc_stream_clients") == 0
