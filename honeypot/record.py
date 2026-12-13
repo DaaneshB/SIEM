@@ -24,11 +24,16 @@ payload does not decode as anything sensible.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Optional
+
+#: Stdlib `logging` only -- see the note in honeypot/service.py for why this
+#: package does not import `soc_core.logging`.
+_log = logging.getLogger(__name__)
 
 #: Bytes of payload kept per connection. Beyond this the read stops and the
 #: record is flagged truncated -- a scanner that opens a socket and streams
@@ -100,16 +105,44 @@ class ObservationLog:
         self.path = path
         self._lock = threading.Lock()
         self.written = 0
+        #: Writes that raised. A honeypot whose disk filled must not look
+        #: like one that saw nothing.
+        self.failed = 0
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
             os.makedirs(directory, exist_ok=True)
 
-    def write(self, observation: Observation) -> None:
+    def write(self, observation: Observation) -> bool:
+        """Append one observation. Returns False if it could not be written.
+
+        A failure is logged and swallowed rather than raised: the caller is a
+        connection worker on a box whose whole job is to keep accepting, and
+        one unwritable record must not end the listener. It must also not be
+        invisible, which is what raising from a daemon thread amounted to --
+        the exception went to `threading.excepthook`, which under systemd
+        means stderr nobody reads, while the counters kept climbing.
+
+        The log line names the path and the error type. It does not contain
+        the record: `line` here is the full observation, payload and
+        harvested credentials included, and a disk-full log is not where that
+        belongs.
+        """
         line = observation.to_json()
         with self._lock:
-            with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            try:
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError as exc:
+                self.failed += 1
+                # errno and strerror, not str(exc): both come from the OS,
+                # neither can contain anything the peer sent.
+                _log.error(
+                    "could not append a %d-byte observation to %s: "
+                    "%s (errno %s)",
+                    len(line), self.path, exc.strerror, exc.errno)
+                return False
             self.written += 1
+        return True
 
 
 def now_ms() -> int:

@@ -16,13 +16,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
+import soc_core.logging as soc_logging
 from soc_core.ingest import protocol
+from soc_core.version import __version__
 from soc_core.ingest.receiver import IngestReceiver
 from soc_core.mappers import ips as ips_mapper
 from soc_core.mappers import labctl as labctl_mapper
@@ -30,6 +33,33 @@ from soc_core.mappers import ops as ops_mapper
 from soc_core.store import EventStore
 
 SOURCES = ("ips", "labctl")
+
+_log = logging.getLogger(__name__)
+
+# --------------------------------------------------------------------------
+# print() or logging: where the line is drawn in this file, and why
+#
+# `print()` stays for everything an operator asked this process to tell them.
+# `soc-ingest stats`, `health`, `correlate` and `backfill` exist to produce
+# output; so do the progress counters of `listen` and the per-event lines of
+# `tail --verbose`. Those are the program's result. Routing them through
+# `logging` would make them vanish under SOC_LOG_LEVEL=WARNING, or arrive
+# wrapped in a timestamp and a logger name in front of a table, and `soc-
+# ingest stats --json | jq` would stop being a thing you can do. Errors that
+# end the command keep going to stderr with `print(..., file=sys.stderr)` for
+# the same reason: they are this invocation's answer.
+#
+# `logging` takes everything the long-running commands say about themselves:
+# a log file rotating under `tail`, a client connecting or being shed, a
+# record rejected, a store insert refused. Those are not the command's
+# result; they are the kind of thing someone reads three days later, from a
+# file, while working out why a sensor's events stopped -- which is exactly
+# the audience `logging` serves and `print()` does not. They also happen on
+# the receiver's threads, where there is no "the operator" to print to.
+#
+# The two short-lived commands that straddle it -- `pull` and `backfill` --
+# keep their prints: they run to completion, say what they did, and exit.
+# --------------------------------------------------------------------------
 
 
 def _map_file(source: str, path: str, target: Optional[str]) -> Iterator[dict[str, Any]]:
@@ -84,45 +114,90 @@ def cmd_tail(args: argparse.Namespace) -> int:
     dashboards follow their logs -- same behaviour on Linux, macOS and
     Windows, and it survives log rotation.
     """
+    soc_logging.configure()
+    # Operator-facing: they typed the command and are watching for this.
     print(f"tailing {args.path} as source={args.source} -> {args.db} (ctrl-c to stop)")
+    _log.info("tail started: path=%s source=%s db=%s poll=%ss from_start=%s",
+              args.path, args.source, args.db, args.poll, args.from_start)
     position: Optional[int] = None
     inserted = 0
     ops_inserted = 0
+    unreadable = False
+    unparsed = 0
 
     with EventStore(args.db) as store:
         try:
             while True:
                 try:
                     size = os.path.getsize(args.path)
-                except OSError:
+                except OSError as exc:
+                    # Logged once per outage, not once per poll: at the
+                    # default 0.5s this would be two lines a second for as
+                    # long as the file is missing.
+                    if not unreadable:
+                        unreadable = True
+                        _log.warning("cannot stat %s: %s (errno %s) -- "
+                                     "waiting for it to appear",
+                                     args.path, exc.strerror, exc.errno)
                     time.sleep(args.poll)
                     continue
+                if unreadable:
+                    unreadable = False
+                    _log.info("%s is readable again", args.path)
 
                 if position is None:
                     position = 0 if args.from_start else size
                 if size < position:      # rotated or truncated
+                    # Worth a line: every rotation is a window in which lines
+                    # written to the old file between the last poll and the
+                    # rename were never read, and nothing downstream shows
+                    # that gap. Diagnostic about this process, so it goes to
+                    # the log, not into the operator's event stream.
+                    _log.info("%s shrank from %d to %d bytes -- rotated or "
+                              "truncated, resuming from the top",
+                              args.path, position, size)
                     position = 0
 
                 if size > position:
                     with open(args.path, "r", encoding="utf-8", errors="replace") as handle:
                         handle.seek(position)
                         for line in handle:
+                            # Nested rather than an elif chain on
+                            # `store.insert(...)`. The chain sent a line that
+                            # mapped fine but was already stored on to the
+                            # ops mapper as though it had not mapped, which
+                            # made a duplicate indistinguishable from an
+                            # unmappable line -- and the count below needs to
+                            # tell those apart to be worth logging.
                             event = _map_line(args.source, line, args.target)
-                            if event is not None and store.insert(event):
-                                inserted += 1
-                                if args.verbose:
-                                    print(_format_event(event))
+                            if event is not None:
+                                if store.insert(event):
+                                    inserted += 1
+                                    # --verbose is the operator asking for
+                                    # each event by name: stdout.
+                                    if args.verbose:
+                                        print(_format_event(event))
                             elif args.source == "ips":
                                 record = ops_mapper.map_line(line)
-                                if record is not None and store.insert_ops(record):
+                                if record is None:
+                                    unparsed += 1
+                                elif store.insert_ops(record):
                                     ops_inserted += 1
                                     if args.verbose:
                                         print(_format_ops(record))
+                            else:
+                                unparsed += 1
                         position = handle.tell()
                 time.sleep(args.poll)
         except KeyboardInterrupt:
             suffix = f", {ops_inserted} ops records" if ops_inserted else ""
             print(f"\nstopped. {inserted} events ingested this run{suffix}.")
+    # The count, never the lines. An unmapped line in a web access log is
+    # frequently a request whose query string is the attack -- that is what
+    # this tool collects, and the collector's own log is not a second copy
+    # of it.
+    _log.info("tail stopped: %d event(s), %d ops record(s), "
+              "%d line(s) mapped to nothing", inserted, ops_inserted, unparsed)
     return 0
 
 
@@ -156,10 +231,16 @@ def cmd_listen(args: argparse.Namespace) -> int:
     acknowledge an event is a sensor that stops inspecting traffic when the
     SIEM restarts, which is the wrong failure.
     """
+    soc_logging.configure()
     receiver = IngestReceiver(args.db, host=args.host, port=args.port)
     try:
         port = receiver.start()
     except OSError as exc:
+        # Both: the operator needs the answer on stderr because this
+        # invocation just failed, and the log needs it because the same
+        # failure under systemd has no operator at all.
+        _log.error("cannot bind %s:%s: %s (errno %s)",
+                   args.host, args.port, exc.strerror, exc.errno)
         print(f"error: cannot listen on {args.host}:{args.port} -- {exc}",
               file=sys.stderr)
         if getattr(exc, "errno", None) in (48, 98, 10048):
@@ -167,6 +248,10 @@ def cmd_listen(args: argparse.Namespace) -> int:
                   "stop it or pass --port", file=sys.stderr)
         return 1
 
+    # The banner and the counter lines below stay on stdout: an operator ran
+    # `soc-ingest listen` to watch them. `IngestReceiver` logs the same bind
+    # at INFO for the systemd case, which is a duplicate only in the one
+    # situation where both audiences exist.
     print(f"listening on {args.host}:{port} -> {args.db}")
     print("  sensors reach this via SOC_INGEST_HOST / SOC_INGEST_PORT")
     print("  Ctrl+C to stop")
@@ -195,6 +280,13 @@ def cmd_listen(args: argparse.Namespace) -> int:
     if unaccounted:
         print(f"  WARNING: {unaccounted} received event(s) are unaccounted "
               f"for -- this should be impossible; please report it")
+        # Printed for whoever is watching and logged for whoever is not: an
+        # invariant this code claims to hold has broken, and that must not
+        # depend on a terminal having been attached to survive.
+        _log.error("%d received event(s) unaccounted for "
+                   "(received=%d stored=%d duplicate=%d rejected=%d)",
+                   unaccounted, receiver.received, receiver.stored,
+                   receiver.duplicate, receiver.rejected)
     return 0
 
 
@@ -378,6 +470,14 @@ def cmd_correlate(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="soc-ingest", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    # The package version, and beside it the wire protocol version -- which is
+    # the number an operator debugging a sensor that cannot talk to this
+    # collector actually needs. They move independently (see
+    # soc_core/version.py), so printing one without the other invites the
+    # assumption that they track each other.
+    parser.add_argument("--version", action="version",
+                        version=f"soc-ingest {__version__} "
+                                f"(ingest protocol {protocol.PROTOCOL_VERSION})")
     parser.add_argument("--db", default=os.environ.get("SOC_STORE_PATH", "soc_events.db"),
                         help="event store path (default: $SOC_STORE_PATH or soc_events.db)")
     subparsers = parser.add_subparsers(dest="command", required=True)

@@ -17,6 +17,7 @@ sensor cannot spawn threads without limit.
 """
 from __future__ import annotations
 
+import logging
 import socket
 import sqlite3
 import threading
@@ -24,12 +25,44 @@ import time
 from typing import Any, Callable, Optional
 
 from soc_core import taxonomy
+from soc_core.logging import bind, new_correlation_id, safe_kv
 from soc_core.ocsf import identity
 from soc_core.ingest import protocol
 from soc_core.ocsf.constants import ActionId, DispositionId, Severity
 from soc_core.ocsf.detection_finding import build_detection_finding
 from soc_core.ocsf.http_activity import build_http_activity
 from soc_core.store import EventStore
+
+_log = logging.getLogger(__name__)
+
+
+#: Fixed vocabulary for why a line was rejected. Keyed on the prefixes
+#: `protocol.decode` raises with, which are literals in this repository --
+#: the value substituted into those messages never is, so only the prefix
+#: match reaches the log.
+_REJECT_REASONS = (
+    ("line exceeds", "over the line-length cap"),
+    ("line is not valid UTF-8", "not UTF-8"),
+    ("empty line", "empty"),
+    ("not JSON", "not JSON"),
+    ("message is not a JSON object", "JSON but not an object"),
+    ("unknown kind", "unknown message kind"),
+)
+
+
+def _reject_reason(exc: Exception) -> str:
+    """A loggable reason for a rejection, with no content from the line.
+
+    Returns one of a closed set of strings. `str(exc)` is deliberately not
+    returned, and not returned as a fallback either: a future ProtocolError
+    message that quotes the line would otherwise start leaking it the day it
+    is added.
+    """
+    text = str(exc)
+    for prefix, reason in _REJECT_REASONS:
+        if text.startswith(prefix):
+            return reason
+    return "malformed"
 
 
 def _now_ms() -> int:
@@ -112,7 +145,18 @@ def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 class IngestReceiver:
-    """Threaded NDJSON receiver writing OCSF into the store."""
+    """Threaded NDJSON receiver writing OCSF into the store.
+
+    Everything this class emits about itself -- binds, connections,
+    rejections, shed clients, buffer caps -- goes to `logging`, never to
+    stdout. It is a library object with no terminal of its own: the only
+    process that knows whether a human is watching is the CLI that started
+    it, and that is where the `print()` calls live. See the comment above
+    `cmd_listen` in cli.py for where exactly the line is drawn.
+
+    Rejections carry a correlation id and a byte count and never the line
+    that was rejected; see `_consume`.
+    """
 
     def __init__(
         self,
@@ -146,8 +190,12 @@ class IngestReceiver:
         """Bind and listen. Returns the bound port (useful when port=0)."""
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # Localhost only. A collector that ingests attacker-controlled payloads
-        # must not accept them from the network.
+        # Localhost by default. A collector that ingests attacker-controlled
+        # payloads should not accept them from the network -- but this is the
+        # default, not an enforcement: `self.host` comes from --host or
+        # SOC_INGEST_HOST and is not validated, so `--host 0.0.0.0` binds an
+        # unauthenticated, unrate-limited JSON collector to every interface.
+        # The earlier wording here read as a guarantee.
         server.bind((self.host, self.port))
         server.listen(self.max_clients)
         server.settimeout(0.2)
@@ -155,6 +203,15 @@ class IngestReceiver:
         # Record the *bound* port: port=0 asks the OS to pick one, which is how
         # the tests avoid colliding with a collector the user is actually running.
         self.port = server.getsockname()[1]
+        _log.info("ingest receiver listening on %s:%d -> %s (max_clients=%d)",
+                  self.host, self.port, self.db_path, self.max_clients)
+        if self.host not in ("127.0.0.1", "localhost", "::1"):
+            # Not a refusal -- `bind()` honours what it was given. But an
+            # unauthenticated JSON collector reachable off-box is worth a
+            # line in the log of the box it happened on.
+            _log.warning(
+                "bound to %s, which is not loopback: this collector has no "
+                "authentication and no rate limit", self.host)
         return self.port
 
     def serve_forever(self) -> None:
@@ -163,16 +220,27 @@ class IngestReceiver:
         assert self._server is not None
         while not self._stop.is_set():
             try:
-                conn, _ = self._server.accept()
+                conn, peer = self._server.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
             self._threads = [t for t in self._threads if t.is_alive()]
+            cid = new_correlation_id()
+            log = bind(_log, cid)
             if len(self._threads) >= self.max_clients:
+                # Shedding a sensor is a loss of telemetry, so it is a
+                # warning rather than a note: whatever that client was about
+                # to send is gone, and nothing downstream will show a gap.
+                log.warning(
+                    "refused connection from %s:%s -- %d of %d client slots "
+                    "in use",
+                    peer[0], peer[1], len(self._threads), self.max_clients)
                 conn.close()
                 continue
-            thread = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            log.debug("accepted connection from %s:%s", peer[0], peer[1])
+            thread = threading.Thread(target=self._handle, args=(conn, cid),
+                                      daemon=True)
             thread.start()
             self._threads.append(thread)
 
@@ -192,6 +260,9 @@ class IngestReceiver:
         the normal operational case.
         """
         self._stop.set()
+        _log.info("ingest receiver stopping: %d received, %d stored, "
+                  "%d duplicate, %d rejected",
+                  self.received, self.stored, self.duplicate, self.rejected)
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=timeout)
             self._accept_thread = None
@@ -223,11 +294,13 @@ class IngestReceiver:
 
     # -- per-connection ----------------------------------------------------
 
-    def _handle(self, conn: socket.socket) -> None:
+    def _handle(self, conn: socket.socket, cid: Optional[str] = None) -> None:
         # One store handle per connection: SQLite connections are not
         # thread-safe to share, and opening per connection is cheap.
+        log = bind(_log, cid or new_correlation_id())
         store = EventStore(self.db_path)
         buffer = b""
+        lines = 0
         try:
             conn.settimeout(1.0)
             while not self._stop.is_set():
@@ -245,25 +318,46 @@ class IngestReceiver:
                 # buffer without bound. Drop the connection instead.
                 if len(buffer) > protocol.MAX_LINE_BYTES * 2:
                     self.rejected += 1
+                    # The byte count, not the bytes. A client that sends
+                    # 128 KB without a newline is sending something we have
+                    # decided not to keep; echoing it into the log would keep
+                    # it after all, in the one place nobody thinks to audit.
+                    log.warning(
+                        "dropped client after %d buffered bytes with no "
+                        "newline (cap %d)",
+                        len(buffer), protocol.MAX_LINE_BYTES * 2)
                     break
 
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
-                    self._consume(line, store)
+                    self._consume(line, store, log)
+                    lines += 1
         finally:
+            log.debug("connection closed after %d line(s)", lines)
             store.close()
             conn.close()
 
-    def _consume(self, line: bytes, store: EventStore) -> None:
+    def _consume(self, line: bytes, store: EventStore,
+                 log: Optional[Any] = None) -> None:
+        if log is None:
+            log = _log
         if not line.strip():
             return
         self.received += 1
         try:
             message = protocol.decode(line)
-        except protocol.ProtocolError:
+        except protocol.ProtocolError as exc:
             # Malformed input from a sensor is a sensor bug, not a reason to
             # drop the connection -- skip the line and keep reading.
             self.rejected += 1
+            # Neither the line nor `str(exc)` is logged. ProtocolError
+            # messages quote what they rejected -- `unknown kind 'hunter2'`
+            # for `{"kind":"hunter2"}` -- so the exception text is as
+            # attacker-controlled as the line itself. The length and the
+            # failure mode are what a sensor-side bug is diagnosed from, and
+            # they are safe.
+            log.warning("rejected a malformed line (%d bytes): %s",
+                        len(line), _reject_reason(exc))
             return
 
         if message.get("kind") == protocol.KIND_OPS:
@@ -282,8 +376,14 @@ class IngestReceiver:
 
         try:
             event = message_to_event(message)
-        except Exception:  # noqa: BLE001 - one bad message must not kill the receiver
+        except Exception as exc:  # noqa: BLE001 - one bad message must not kill the receiver
             self.rejected += 1
+            # Type name only, and no traceback. A mapper raising
+            # `ValueError("bad path /login?pw=...")` would put the payload in
+            # the log through the exception text, which is the leak this
+            # whole audit is about.
+            log.warning("mapping failed for a %s message: %s",
+                        message.get("kind"), type(exc).__name__)
             return
         if event is None:
             return
@@ -313,12 +413,19 @@ class IngestReceiver:
         # behind it on that connection was lost with no counter moving.
         try:
             inserted = store.insert(event)
-        except (OverflowError, ValueError, sqlite3.Error):
+        except (OverflowError, ValueError, sqlite3.Error) as exc:
             self.rejected += 1
+            log.warning("store refused a %s event: %s",
+                        event.get("class_name"), type(exc).__name__)
             return
 
         if inserted:
             self.stored += 1
+            # `safe_summary` rather than the message: an ips_detection
+            # message carries the payload that fired the rule, and that is
+            # the field this line would otherwise copy into the log at DEBUG
+            # -- which is the level anyone chasing a problem turns on.
+            log.debug("stored %s", safe_kv(message))
         else:
             # Not an error, and not silence either. `insert` returns False
             # when the uid already exists, which is a genuine duplicate on a
@@ -327,6 +434,10 @@ class IngestReceiver:
             # Counted so `received - stored - duplicate - rejected` is always
             # zero and a collapse can never hide in the gap.
             self.duplicate += 1
+            # Debug, not info: a replayed backfill makes this the most
+            # common outcome there is, and an INFO line per duplicate would
+            # bury everything else.
+            log.debug("duplicate uid, event not stored")
 
         if self.on_event is not None:
             self.on_event(event)

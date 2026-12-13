@@ -7,10 +7,14 @@ behaviours -- see tests/test_parity.py.
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import threading
+import time
 
 import pytest
+
+import soc_core.logging as soc_logging
 
 from soc_core.ingest import protocol
 from soc_core.ingest.protocol import (
@@ -23,6 +27,20 @@ from soc_core.ingest.protocol import (
 from soc_core.ingest.receiver import IngestReceiver, message_to_event
 
 RULE = {"name": "SQL Injection (Union Based)", "pattern": "union select", "ports": [80]}
+
+
+@pytest.fixture(autouse=True)
+def _unconfigure_logging():
+    """`cmd_listen` and `cmd_tail` call `soc_core.logging.configure()`.
+
+    That sets `propagate = False` on the package loggers, which is what keeps
+    a host application's root logger out of our hands -- and would also
+    silence caplog for every test module that runs after this one. Undone
+    around each test so the two facts stay independent.
+    """
+    soc_logging.reset()
+    yield
+    soc_logging.reset()
 
 
 @pytest.fixture
@@ -601,3 +619,274 @@ def test_an_unbindable_value_does_not_kill_the_connection(tmp_path):
     with EventStore(db) as store:
         assert store.count() == 6
     assert receiver.rejected == 1
+
+
+# ---------------------------------------------------------------------------
+# What the receiver says about itself, and where it says it
+#
+# The receiver is a library object with no terminal: diagnostics go to
+# `logging` and nothing it emits may reach stdout. The CLI that starts it is
+# the only thing allowed to print, which is asserted in the two stdout tests
+# at the end of this section.
+# ---------------------------------------------------------------------------
+
+#: A password a scanner might actually try, distinctive enough that a
+#: substring search for it cannot match anything incidental.
+SECRET = "Tr0ub4dor-&3-xkcd-correct-horse"
+
+
+def _at_debug(caplog):
+    """Capture everything the receiver emits, down to DEBUG.
+
+    The strictest setting on purpose: a credential leak that only appears
+    with SOC_LOG_LEVEL=DEBUG is still a credential leak, and DEBUG is what
+    gets turned on when someone is chasing a problem.
+    """
+    caplog.set_level(logging.DEBUG, logger="soc_core.ingest.receiver")
+    return caplog
+
+
+def test_a_shed_client_is_logged_as_a_warning(tmp_path, caplog):
+    """Dropping a sensor at the client cap loses telemetry silently.
+
+    Nothing downstream shows the gap -- the events were never received, so no
+    counter moves and no dashboard panel changes. The log line is the only
+    trace there is, which is why it is a warning and not a debug note.
+    """
+    _at_debug(caplog)
+    with IngestReceiver(str(tmp_path / "shed.db"), port=0, max_clients=1) as rx:
+        first = socket.create_connection(("127.0.0.1", rx.port), timeout=2)
+        try:
+            first.sendall(protocol.encode(protocol.hello("ips")))
+            time.sleep(0.3)
+            second = socket.create_connection(("127.0.0.1", rx.port), timeout=2)
+            time.sleep(0.5)
+            second.close()
+        finally:
+            first.close()
+
+    shed = [r for r in caplog.records
+            if "refused connection" in r.getMessage()]
+    assert shed, f"no shed-client line in {[r.getMessage() for r in caplog.records]}"
+    assert shed[0].levelno == logging.WARNING
+    assert "client slots" in shed[0].getMessage()
+
+
+def test_a_rejected_line_is_logged_with_its_size_and_not_its_body(receiver, caplog):
+    _at_debug(caplog)
+    sock = socket.create_connection(("127.0.0.1", receiver.port), timeout=2)
+    try:
+        sock.sendall(b'{"kind":"not-a-kind"}\n')
+        time.sleep(0.5)
+    finally:
+        sock.close()
+
+    rejected = [r for r in caplog.records
+                if "rejected a malformed line" in r.getMessage()]
+    assert rejected, "a rejected line produced no log record"
+    assert rejected[0].levelno == logging.WARNING
+    message = rejected[0].getMessage()
+    assert "21 bytes" in message
+    assert "unknown message kind" in message
+    # The rejected kind is attacker-chosen text; the reason is drawn from a
+    # closed vocabulary instead.
+    assert "not-a-kind" not in message
+
+
+def test_a_credential_bearing_record_never_reaches_the_log(receiver, caplog):
+    """The regression this file is least able to notice on its own.
+
+    Several rounds of work went into keeping harvested credentials and
+    attacker payloads out of stored events. A log line is the obvious place
+    for them to come back -- a rejected record logged with its body, a
+    connection logged with its first bytes -- and nothing else in this suite
+    looks at log output at all.
+
+    Four shapes are sent down one connection: a credential inside a valid
+    payload, a credential inside a line that fails to parse, a credential as
+    the message kind itself (so it lands in a ProtocolError's text), and a
+    credential in a line too long to be a line at all.
+    """
+    _at_debug(caplog)
+    sock = socket.create_connection(("127.0.0.1", receiver.port), timeout=2)
+    try:
+        sock.sendall(protocol.encode(ips_detection_message(
+            rule=RULE, src_ip="198.51.100.9", dst_port=80,
+            payload=f"POST /login user=root&password={SECRET}",
+            time_ms=1_780_000_000_000)))
+        sock.sendall(b'{"kind":"ips_detection", "password":"' +
+                     SECRET.encode() + b'"\n')
+        sock.sendall(b'{"kind":"' + SECRET.encode() + b'"}\n')
+        sock.sendall(b'{"pw":"' + SECRET.encode() + b'"' +
+                     b"x" * (protocol.MAX_LINE_BYTES * 2 + 10))
+        assert receiver.wait_for(1)
+        time.sleep(0.5)
+    finally:
+        sock.close()
+
+    assert caplog.records, "nothing was logged at all; this test would pass vacuously"
+    for record in caplog.records:
+        assert SECRET not in record.getMessage(), (
+            f"credential leaked into a log line: {record.getMessage()!r}")
+        # The formatted form too: a credential passed as a %s argument is
+        # absent from the template and present in the output.
+        assert SECRET not in str(record.args or "")
+
+
+def test_the_receiver_prints_nothing_to_stdout(receiver, capsys, caplog):
+    """Diagnostics belong in the log. The CLI owns stdout."""
+    _at_debug(caplog)
+    sock = socket.create_connection(("127.0.0.1", receiver.port), timeout=2)
+    try:
+        sock.sendall(b"{not json}\n")
+        sock.sendall(protocol.encode(ips_detection_message(
+            rule=RULE, src_ip="1.2.3.4", dst_port=80,
+            time_ms=1_780_000_000_001)))
+        assert receiver.wait_for(1)
+    finally:
+        sock.close()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert any("rejected a malformed line" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_listen_keeps_its_progress_counters_on_stdout(tmp_path, monkeypatch, capsys):
+    """The other direction of the same rule.
+
+    An operator ran `soc-ingest listen` to watch these numbers. Routing them
+    through `logging` would hide them behind SOC_LOG_LEVEL and wrap a
+    progress line in a timestamp and a logger name.
+    """
+    import threading as _threading
+    import time as _time
+
+    from soc_core.ingest import cli as ingest_cli
+
+    stop = _threading.Event()
+    real_sleep = _time.sleep
+
+    def fake_sleep(_seconds):
+        if stop.is_set():
+            raise KeyboardInterrupt
+        real_sleep(0.01)
+
+    monkeypatch.setattr(ingest_cli.time, "sleep", fake_sleep)
+    result: dict[str, int] = {}
+
+    def run():
+        result["code"] = ingest_cli.main(
+            ["--db", str(tmp_path / "listen.db"), "listen", "--port", "0",
+             "--interval", "0.05"])
+
+    thread = _threading.Thread(target=run, daemon=True)
+    thread.start()
+    real_sleep(0.6)
+    stop.set()
+    thread.join(timeout=10)
+
+    out = capsys.readouterr().out
+    assert "listening on" in out
+    assert "stopped:" in out
+    assert result.get("code") == 0
+
+
+# ---------------------------------------------------------------------------
+# `tail`: the same split, in the other long-running command
+# ---------------------------------------------------------------------------
+
+ACCESS_LINE = (
+    '198.51.100.23 - - [03/Jul/2026:12:00:03 +0000] '
+    '"GET /rest/products/search?q=1\' or 1=1-- HTTP/1.1" 500 244 "-" '
+    '"sqlmap/1.7.2#stable"'
+)
+
+
+def test_tail_logs_a_rotation_and_keeps_the_event_stream_on_stdout(
+        tmp_path, monkeypatch, capsys, caplog):
+    """A rotation is a gap in collection and nothing downstream shows it.
+
+    Lines written to the old file between the last poll and the rename are
+    never read; the only trace available is this log line. It is a diagnostic
+    about the tail process, so it must not appear in the operator's
+    `--verbose` event stream, which is what stdout is for here.
+    """
+    log_path = tmp_path / "access.log"
+    log_path.write_text(ACCESS_LINE + "\n", encoding="utf-8")
+
+    from soc_core.ingest import cli as ingest_cli
+
+    # caplog's handler is attached to the package logger rather than root,
+    # because cmd_tail calls configure(), which sets propagate = False -- the
+    # property test_logging.py asserts. Attaching here is how a host
+    # application would consume these records too.
+    package_logger = logging.getLogger("soc_core")
+    package_logger.addHandler(caplog.handler)
+    caplog.set_level(logging.DEBUG)
+
+    calls = {"n": 0}
+
+    def fake_sleep(_seconds):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # Rotation: the file is replaced by a shorter one.
+            log_path.write_text("", encoding="utf-8")
+        if calls["n"] >= 5:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(ingest_cli.time, "sleep", fake_sleep)
+    try:
+        code = ingest_cli.main([
+            "--db", str(tmp_path / "tail.db"), "tail",
+            "--source", "labctl", "--path", str(log_path),
+            "--from-start", "--verbose", "--poll", "0.01"])
+    finally:
+        package_logger.removeHandler(caplog.handler)
+
+    assert code == 0
+    rotations = [r for r in caplog.records
+                 if "rotated or truncated" in r.getMessage()]
+    assert rotations, "a rotation produced no log record"
+    assert rotations[0].levelno == logging.INFO
+
+    out = capsys.readouterr().out
+    assert "tailing" in out, "the operator's banner must stay on stdout"
+    assert "HTTP Activity" in out, "--verbose events must stay on stdout"
+    assert "rotated or truncated" not in out, (
+        "a diagnostic reached the operator's event stream")
+
+
+def test_the_client_logs_a_reconnect_and_prints_nothing(tmp_path, caplog, capsys):
+    """A sensor reconnecting is the fact behind "events stopped at 03:40".
+
+    It is also the only place the sensor side has to say anything at all: the
+    client runs on the IPS packet path, where a log line per message would
+    cost more than the inspection it interrupts. Connects are logged at INFO
+    because they are rare; failures to connect at DEBUG because they are not.
+    """
+    caplog.set_level(logging.DEBUG, logger="soc_core.ingest.protocol")
+
+    with IngestClient("ips", host="127.0.0.1", port=1) as client:
+        assert client.send(ips_detection_message(
+            rule=RULE, src_ip="1.2.3.4", dst_port=80)) is False
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING], (
+        "a collector that is merely absent must not produce warnings on the "
+        "packet path")
+    assert any("cannot reach collector" in r.getMessage()
+               for r in caplog.records)
+
+    caplog.clear()
+    with IngestReceiver(str(tmp_path / "client.db"), port=0) as rx:
+        with IngestClient("ips", host="127.0.0.1", port=rx.port) as client:
+            assert client.send(ips_detection_message(
+                rule=RULE, src_ip="1.2.3.4", dst_port=80,
+                time_ms=1_780_000_000_002)) is True
+            assert rx.wait_for(1)
+
+    connects = [r for r in caplog.records
+                if "connected to collector" in r.getMessage()]
+    assert len(connects) == 1
+    assert connects[0].levelno == logging.INFO
+    assert capsys.readouterr().out == ""

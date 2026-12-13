@@ -19,6 +19,8 @@ seconds; the lesson transferred.
 """
 from __future__ import annotations
 
+import logging
+import secrets
 import socket
 import threading
 import time
@@ -32,6 +34,14 @@ from honeypot.record import (
     ObservationLog,
     now_ms,
 )
+
+#: Plain `logging.getLogger`, and no import of `soc_core.logging`, on
+#: purpose. deploy/honeypot-vps.sh copies `honeypot/` and `deploy/` to the
+#: VPS and nothing else, so an import of `soc_core` from this package would
+#: be an ImportError on the only machine this code is meant to run on.
+#: Module loggers need no configuration to exist; `honeypot/__main__.py`
+#: does the configuring, and uses `soc_core.logging` when it is importable.
+_log = logging.getLogger(__name__)
 
 #: Seconds spent counting bytes we have already decided not to keep. A
 #: client that streams indefinitely must cost a bounded amount of time.
@@ -71,6 +81,9 @@ class Listener:
         self.accepted = 0
         self.refused = 0
         self.recorded = 0
+        #: Observations the log refused to write. Counted separately from
+        #: `recorded` so the two cannot be confused with each other.
+        self.lost = 0
 
         self._server: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -92,6 +105,8 @@ class Listener:
     def start(self) -> int:
         port = self.bind()
         self.port = port
+        _log.info("listener up: %s on %s:%d (max_concurrent=%d)",
+                  self.service, self.host, port, self.max_concurrent)
         self._thread = threading.Thread(
             target=self._serve, name=f"honeypot-{self.service}-{port}",
             daemon=True)
@@ -130,6 +145,9 @@ class Listener:
             if over_capacity:
                 # Still worth a record: a flood is itself the observation.
                 self.refused += 1
+                _log.warning(
+                    "%s:%d at the concurrency cap (%d), closed %s immediately",
+                    self.service, self.port, self.max_concurrent, addr[0])
                 try:
                     conn.close()
                 except OSError:
@@ -141,6 +159,12 @@ class Listener:
 
     def _handle(self, conn: socket.socket, addr) -> None:
         started = time.monotonic()
+        # A connection id, so the lines this connection produces -- a handler
+        # error and a failed write are two separate lines -- can be joined
+        # under a port scan that has fifty connections open at once. Short
+        # because it only has to separate what is alive at the same moment.
+        cid = secrets.token_hex(4)
+        log = logging.LoggerAdapter(_log, {"cid": cid})
         observation = Observation(
             service=self.service, src_ip=addr[0], src_port=addr[1],
             dst_port=self.port, time_ms=now_ms())
@@ -212,6 +236,14 @@ class Listener:
             # take the listener down with it. Everything it touched was
             # attacker-controlled.
             observation.detail["handler_error"] = type(exc).__name__
+            # Type name, no `str(exc)` and no traceback. A handler that
+            # raises `UnicodeDecodeError` or a ValueError quoting the bytes
+            # it choked on would otherwise put an attacker-chosen payload
+            # into the log, which is the one file nobody re-reads for
+            # secrets. The payload is already in the observation record,
+            # which is bounded, reviewed and shipped deliberately.
+            log.warning("%s handler raised %s on a connection from %s",
+                        self.service, type(exc).__name__, addr[0])
         finally:
             try:
                 conn.close()
@@ -236,8 +268,21 @@ class Listener:
         observation.duration_ms = int((time.monotonic() - started) * 1000)
         observation.payload = buffer.decode("utf-8", errors="replace")
         observation.payload_hex = buffer.hex()
-        self.log.write(observation)
-        self.recorded += 1
+        # `recorded` now means written, which is what the name says and what
+        # `__main__`'s status line reports. It used to be incremented
+        # unconditionally, and `write()` used to raise on a full or
+        # unwritable disk -- so a honeypot whose log had stopped being
+        # written reported a rising observation count and said nothing.
+        if self.log.write(observation):
+            self.recorded += 1
+            log.debug("recorded %s connection from %s:%d (%d bytes, "
+                      "truncated=%s)",
+                      self.service, addr[0], addr[1],
+                      observation.bytes_received, observation.truncated)
+        else:
+            self.lost += 1
+            log.error("observation from %s not written to %s -- it is lost",
+                      addr[0], self.log.path)
 
 
 class Honeypot:
@@ -267,7 +312,14 @@ class Honeypot:
                 # Ports below 1024 need privilege. Report and carry on -- a
                 # honeypot that refuses to run because one port is taken is
                 # worse than one listening on five of six.
-                print(f"  port {listener.port} ({listener.service}): {exc}")
+                #
+                # Logged, not printed: this is the service telling us about
+                # itself, and under systemd (how it actually runs) there is
+                # no terminal reading stdout. `__main__` still prints the
+                # ports that did come up, because an operator running it by
+                # hand asked for that.
+                _log.error("port %d (%s) could not bind: %s",
+                           listener.port, listener.service, exc)
         return started
 
     def stop(self) -> None:
@@ -279,5 +331,6 @@ class Honeypot:
             "accepted": sum(l.accepted for l in self.listeners),
             "recorded": sum(l.recorded for l in self.listeners),
             "refused": sum(l.refused for l in self.listeners),
+            "lost": sum(l.lost for l in self.listeners),
             "written": self.log.written,
         }

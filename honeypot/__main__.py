@@ -12,11 +12,37 @@ about is the mistake this whole design exists to avoid.
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import signal
 import sys
 import time
 
 from honeypot.service import DEFAULT_PORTS, Honeypot
+
+
+def _configure_logging() -> None:
+    """Set up logging for the listener threads.
+
+    Prefers `soc_core.logging`, so the honeypot and the collector produce the
+    same shape of line and honour the same two environment variables. Falls
+    back to the stdlib when `soc_core` is not importable, which is the normal
+    case in production: deploy/honeypot-vps.sh copies `honeypot/` and
+    `deploy/` to the VPS and nothing else, by design -- the honeypot box gets
+    no part of the SIEM. The fallback is kept deliberately equivalent in the
+    two things that matter, the level variable and the stream.
+    """
+    try:
+        from soc_core.logging import configure
+    except ImportError:
+        level = os.environ.get("SOC_LOG_LEVEL", "INFO").upper()
+        logging.basicConfig(
+            level=getattr(logging, level, logging.INFO),
+            format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S%z",
+            stream=sys.stderr)
+    else:
+        configure()
 
 
 def _parse_ports(spec: str) -> list[tuple[int, str]]:
@@ -57,7 +83,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--status-interval", type=float, default=300.0,
                         help="seconds between status lines (0 to disable)")
     args = parser.parse_args(argv)
+    _configure_logging()
 
+    # Where the line is drawn, in this file and the collector's: what the
+    # operator asked to see goes to stdout with `print()`; what the service
+    # says about itself goes to `logging`. The banner below, the port list
+    # and the status line are the first -- someone typed `python -m
+    # honeypot` and is reading the result. A port that failed to bind, a
+    # connection refused at the cap, a record that could not be written are
+    # the second, and are emitted by honeypot/service.py, which has no
+    # terminal to print to and under systemd no reader for one either.
     honeypot = Honeypot(args.log, host=args.host)
     for port, service in _parse_ports(args.ports):
         honeypot.add(port, service)
@@ -99,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nstopped: {totals['recorded']} observation(s) recorded, "
           f"{totals['refused']} refused at the concurrency cap, "
           f"of {totals['accepted']} accepted")
+    if totals["lost"]:
+        # Also logged at ERROR when it happens. Repeated here because the
+        # operator watching this run should not have to read the log to find
+        # out that the observations were not kept.
+        print(f"  WARNING: {totals['lost']} observation(s) could not be "
+              f"written to {args.log} and are lost", file=sys.stderr)
     return 0
 
 
