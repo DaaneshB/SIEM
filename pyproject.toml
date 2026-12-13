@@ -26,7 +26,12 @@ soc-sigma = "soc_core.detect.cli:main"
 include = ["soc_core*"]
 
 [tool.setuptools.package-data]
-soc_core = ["store/*.sql", "dashboard/static/*"]
+# Recursive. `dashboard/static/*` does not cross a directory separator, so
+# neither the vendored Chart.js under static/vendor/ nor the built React
+# bundle under static/ui/ was packaged. A `pip install` therefore shipped a
+# dashboard with UI_BUILT false -- falling back to the legacy page, which
+# then 404s its own chart library and renders every panel blank.
+soc_core = ["store/*.sql", "dashboard/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

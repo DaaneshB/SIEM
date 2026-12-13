@@ -101,3 +101,7 @@ Thumbs.db
 /dashboard-ui/.vite/
 /soc_core/dashboard/static/ui/
 /.preview/
+
+# coverage.py output
+.coverage
+htmlcov/

@@ -11,7 +11,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SOC Platform &mdash; unified view</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<!-- Chart.js is vendored, not loaded from a CDN.
+     The previous version of this line carried an `integrity` hash written
+     from memory rather than computed. That is worse than no hash: a wrong
+     one blocks the script, and `refresh()` calls drawTimeline() before the
+     feed, health, matrix and top-sources render, so the whole chain
+     rejects and the page goes blank with no error an operator would see.
+
+     Self-hosting removes the question. It also removes a third-party
+     script from a console that renders live attacker-controlled strings,
+     and lets the dashboard work with no egress at all -- which matters for
+     something meant to run next to a honeypot.
+
+     dist/chart.umd.js from chart.js@4.4.1 (MIT), npm tarball
+     sha512-C74QN1bxwV1v2PEujhmKjOZ7iUM4w6BWs23Md/6aOZZSlwMzeCIDGuZay++rBgChYru7/+QFeoQW0fQoP534Dg==
+     local sha384 sha384-dug+JxfBvklEQdJ4AYuBBAIScUz0bVN73xpy273gcAwHjb3qI0fXmuYNaNfdyYJG -->
+<script src="/static/vendor/chart.umd.js"></script>
 <style>
   :root{
     --bg:#0d1117; --panel:#161b22; --panel2:#1c2230; --line:#30363d;
@@ -30,6 +45,8 @@
   .conn a{color:var(--acc);text-decoration:none;border:1px solid var(--line);
           border-radius:5px;padding:2px 7px}
   .conn a:hover{border-color:var(--acc)}
+  .lag:not(:empty){color:var(--warn);border:1px solid rgba(210,153,34,.35);
+        border-radius:5px;padding:2px 7px}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--bad)}
   .dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
 
@@ -136,6 +153,10 @@
   </div>
   <div class="conn">
     <span id="sensor-links"></span>
+    <!-- How far behind the stream is, as reported by the server. The stream
+         delivers a bounded batch per poll; when ingest outruns it the lag
+         has to be on screen rather than silent. -->
+    <span class="lag" id="lag"></span>
     <span class="dot" id="dot"></span><span id="conn-t">connecting</span>
   </div>
 </header>
@@ -204,6 +225,9 @@
 const $ = s => document.querySelector(s);
 const MAX_FEED = 250;
 let charts = {}, feedRows = [];
+// Highest "skipped" count the stream has reported, and when that last
+// triggered a full refresh. See the `lag` handler in connect().
+let lagSeen = 0, lagRefreshedAt = 0;
 
 // ---- filters ---------------------------------------------------------------
 function filters(){
@@ -232,8 +256,93 @@ function matchesFilters(e){
 }
 
 // ---- rendering helpers -----------------------------------------------------
-const fmtTime = ms => new Date(ms).toISOString().slice(11,19);
-const esc = s => String(s ?? '').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
+// BEGIN-PURE-RENDER-HELPERS
+// Everything between these two markers is pure -- no DOM, no fetch -- so
+// tests/test_dashboard.py extracts this block and executes it under node
+// instead of pattern-matching the source. Keep it that way: a source grep
+// passed against a no-op escaper once already.
+//
+// Every value that reaches this section is attacker-controlled by
+// definition -- a payload, a user-agent, a path, a count on a row an
+// attacker caused to exist -- so these functions are the whole boundary
+// between the store and the DOM.
+
+// Escapes the five characters that can break out of HTML text or an
+// attribute value. The apostrophe matters: this page interpolates into
+// double-quoted attributes today, but the four per-sensor dashboards this
+// one replaced all escaped it, and dropping it made the newest renderer the
+// weakest. One single-quoted attribute, added later by someone who did not
+// check, turns that from latent into live.
+const esc = s => String(s ?? '').replace(/[<>&"']/g, c => ({
+  '<':'&lt;', '>':'&gt;', '&':'&amp;', '"':'&quot;', "'":'&#39;'
+}[c]));
+
+// A count. Several call sites interpolated these raw -- `${s.events}`,
+// `${r.alerts}`, the stat cards -- on the grounds that they come from the
+// store's integer columns. Nothing in the pipeline enforces that type, and
+// the distance between "latent" and "live" is one schema change. Anything
+// that is not a finite number renders as '-' rather than as itself.
+const num = v => {
+  const n = Number(v);
+  return Number.isFinite(n) ? String(n) : '-';
+};
+
+// The severity class name, chosen from the five that exist in the
+// stylesheet rather than built from the value. This used to be
+// `class="sev-${e.severity_id}"`: an uninspected value inside a quoted
+// attribute, which is an injection point whatever the value's provenance.
+// An out-of-range id yields no class, not a broken one.
+const sevClass = v => {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? 'sev-' + n : '';
+};
+
+// A URL for an href. HTML-entity escaping does not stop `javascript:` or
+// `data:` -- those survive esc() intact and still execute on click -- so the
+// scheme is checked against an allowlist and anything else renders as an
+// inert '#'. Backslashes and whitespace are refused outright: browsers
+// normalise `/\host` to `//host`, and a newline inside a scheme is ignored
+// by the URL parser but not by a naive regex.
+const safeUrl = u => {
+  const raw = String(u ?? '').trim();
+  if(/[\\\s]/.test(raw)) return '#';
+  if(/^https?:\/\/[^\s]+$/i.test(raw)) return esc(raw);
+  if(raw === '/' || /^\/[^\/\\]/.test(raw)) return esc(raw);
+  return '#';
+};
+
+// An epoch-millisecond timestamp as an ISO string, or null.
+//
+// Date#toISOString throws RangeError for any time outside +-8.64e15 ms, and
+// this was `new Date(ms).toISOString()` with no guard. One stored record
+// with a time outside that range -- the OCSF validator checks only that
+// `time` is an int, so such a record maps, validates and stores cleanly --
+// made this throw on every call. renderFeed() is driven by both refresh()
+// and every SSE push, so the feed table froze at whatever it last rendered,
+// with nothing on screen saying why. A bad timestamp now costs one dash in
+// one cell.
+const isoOf = ms => {
+  // A missing timestamp is not midnight 1970. Number(null) is 0, and
+  // rendering an absent time as a real-looking one is the same class of
+  // dishonesty as the frozen table.
+  if(ms === null || ms === undefined || ms === '') return null;
+  const n = Number(ms);
+  if(!Number.isFinite(n) || Math.abs(n) > 8.64e15) return null;
+  const d = new Date(n);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+};
+
+const fmtTime = ms => { const iso = isoOf(ms); return iso === null ? '-' : iso.slice(11,19); };
+
+// Labels shorten as buckets widen: HH:MM is meaningless on a 1-second bucket
+// and noise on a 1-day one.
+function timeLabel(ms, bucketSeconds){
+  const d = isoOf(ms);
+  if(d === null) return '-';
+  if(bucketSeconds < 60)    return d.slice(11,19);
+  if(bucketSeconds < 86400) return d.slice(11,16);
+  return d.slice(0,10);
+}
 
 function feedRow(e){
   const outcome = e.disposition === 'Blocked'
@@ -243,7 +352,7 @@ function feedRow(e){
   return `<tr data-uid="${esc(e.uid)}">
     <td class="mono-dim">${fmtTime(e.time)}</td>
     <td><span class="tag src-${esc(e.source)}">${esc(e.source)}</span></td>
-    <td class="sev-${e.severity_id}">${esc(e.severity)}</td>
+    <td class="${sevClass(e.severity_id)}">${esc(e.severity)}</td>
     <td>${esc(e.src_ip||'-')}</td>
     <td>${esc(e.attack_class||'-')}</td>
     <td class="mono-dim">${esc(e.technique||'-')}</td>
@@ -251,6 +360,16 @@ function feedRow(e){
     <td class="mono-dim" title="${esc(detail)}">${esc(detail)}</td>
   </tr>`;
 }
+
+// How far behind the live stream says it is, as the one line of text the
+// header shows for it. Server-reported, not inferred here.
+function lagLabel(behind, dropped){
+  const b = Number(behind) || 0, d = Number(dropped) || 0;
+  if(d > 0) return `behind ${num(b)} · skipped ${num(d)}`;
+  if(b > 0) return `behind ${num(b)}`;
+  return '';
+}
+// END-PURE-RENDER-HELPERS
 
 function renderFeed(){
   $('#feed').innerHTML = feedRows.map(feedRow).join('');
@@ -278,19 +397,10 @@ function upsertChart(id, cfg){
 
 function bucketLabel(seconds){
   if(!seconds) return '';
-  if(seconds < 60)   return `(${seconds}s buckets)`;
-  if(seconds < 3600) return `(${seconds/60}m buckets)`;
-  if(seconds < 86400)return `(${seconds/3600}h buckets)`;
-  return `(${seconds/86400}d buckets)`;
-}
-
-// Labels shorten as buckets widen: HH:MM is meaningless on a 1-second bucket
-// and noise on a 1-day one.
-function timeLabel(ms, bucketSeconds){
-  const d = new Date(ms).toISOString();
-  if(bucketSeconds < 60)    return d.slice(11,19);
-  if(bucketSeconds < 86400) return d.slice(11,16);
-  return d.slice(0,10);
+  if(seconds < 60)   return `(${num(seconds)}s buckets)`;
+  if(seconds < 3600) return `(${num(seconds/60)}m buckets)`;
+  if(seconds < 86400)return `(${num(seconds/3600)}h buckets)`;
+  return `(${num(seconds/86400)}d buckets)`;
 }
 
 function drawTimeline(tl, bucketSeconds){
@@ -353,7 +463,7 @@ function drawMatrix(payload){
         const n = counts[c.uid] || 0;
         const cls = n ? (c.sev >= 5 ? 'tech hit crit' : 'tech hit') : 'tech miss';
         return `<div class="${cls}" title="${esc(c.classes.join(', '))}">
-          <span class="ct">${n}</span>
+          <span class="ct">${num(n)}</span>
           <span class="id">${esc(c.uid)}</span>
           <span class="nm">${esc(c.name)}</span>
         </div>`;
@@ -365,18 +475,19 @@ function drawMatrix(payload){
 function drawHealth(h){
   if(!h.sensors.length){ $('#health').innerHTML = '<div class="empty">no sensors have reported yet</div>'; return; }
   $('#health').innerHTML = h.sensors.map(s => {
-    const silent = s.silent_seconds == null ? '&mdash;'
-      : s.silent_seconds < 90 ? `${s.silent_seconds}s ago`
-      : s.silent_seconds < 5400 ? `${Math.round(s.silent_seconds/60)}m ago`
-      : `${Math.round(s.silent_seconds/3600)}h ago`;
+    const quiet = s.silent_seconds == null ? NaN : Number(s.silent_seconds);
+    const silent = !Number.isFinite(quiet) ? '&mdash;'
+      : quiet < 90 ? `${num(quiet)}s ago`
+      : quiet < 5400 ? `${num(Math.round(quiet/60))}m ago`
+      : `${num(Math.round(quiet/3600))}h ago`;
     return `<div class="sensor">
       <div class="top"><span class="name">${esc(s.sensor)}</span>
         <span class="st ${esc(s.status)}">${esc(s.status)}</span>
         <span class="kv" style="margin-left:auto">${silent}</span></div>
-      <div class="kv"><b>${s.events}</b> events &middot; <b>${s.alerts}</b> alerts
-        &middot; <b>${s.errors||0}</b> errors</div>
-      <div class="kv"><b>${s.block_failures||0}</b> block failures
-        &middot; <b>${s.restarts||0}</b> restarts</div>
+      <div class="kv"><b>${num(s.events)}</b> events &middot; <b>${num(s.alerts)}</b> alerts
+        &middot; <b>${num(s.errors||0)}</b> errors</div>
+      <div class="kv"><b>${num(s.block_failures||0)}</b> block failures
+        &middot; <b>${num(s.restarts||0)}</b> restarts</div>
     </div>`;
   }).join('');
 
@@ -401,7 +512,7 @@ function drawCorrelations(rows){
       <div><span class="ip">${esc(r.src_ip)}</span>
         ${r.sources.map(s=>`<span class="tag src-${esc(s)}">${esc(s)}</span>`).join(' ')}</div>
       <div class="meta">${fmtTime(r.first_ms)}&ndash;${fmtTime(r.last_ms)} &middot;
-        ${r.events} events &middot; ${r.alerts} alerts &middot;
+        ${num(r.events)} events &middot; ${num(r.alerts)} alerts &middot;
         ${esc(r.attack_classes.join(', ') || '-')}</div>
     </div>`).join('');
 }
@@ -425,7 +536,8 @@ async function refresh(){
     ['attack classes', Object.keys(stats.by_attack_class).filter(k=>k!=='(benign)').length, ''],
     ['techniques', Object.keys(stats.by_technique).filter(k=>k!=='(none)').length, 'sev-2'],
     ['correlated ips', corr.length, corr.length ? 'sev-4' : 'mono-dim'],
-  ].map(([l,n,c]) => `<div class="card"><div class="n ${c}">${n}</div><div class="l">${l}</div></div>`).join('');
+  // `c` is a literal from the list just above; `l` and `n` are not.
+  ].map(([l,n,c]) => `<div class="card"><div class="n ${c}">${num(n)}</div><div class="l">${esc(l)}</div></div>`).join('');
 
   $('#bucket-label').textContent = bucketLabel(stats.bucket_seconds);
   drawTimeline(stats.timeline, stats.bucket_seconds || 60);
@@ -434,8 +546,8 @@ async function refresh(){
   drawDoughnut('c-source', stats.by_source, l => SOURCE_COLORS[l] || '#8b949e');
 
   $('#top-src').innerHTML = stats.top_sources.map(s => `<tr>
-    <td>${esc(s.src_ip)}</td><td>${s.events}</td>
-    <td class="${s.alerts ? 'sev-4' : 'mono-dim'}">${s.alerts||0}</td></tr>`).join('');
+    <td>${esc(s.src_ip)}</td><td>${num(s.events)}</td>
+    <td class="${s.alerts ? 'sev-4' : 'mono-dim'}">${num(s.alerts||0)}</td></tr>`).join('');
 
   drawCorrelations(corr);
   drawMatrix(matrix);
@@ -455,9 +567,15 @@ async function loadFilterOptions(){
   // Link out to each sensor's own console. The Week 2 decision was to keep all
   // three dashboards; three dashboards you cannot navigate between is not
   // really three dashboards.
+  //
+  // The href goes through safeUrl(), not esc(): entity-escaping a
+  // `javascript:` or `data:` URL leaves it working. These URLs come from the
+  // server's environment, which is not the same as being trustworthy -- the
+  // environment of a process that also reads attacker-controlled input is
+  // exactly the thing a scheme allowlist is cheap insurance against.
   const links = f.sensor_dashboards || {};
   $('#sensor-links').innerHTML = Object.entries(links)
-    .map(([name, url]) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(name)} console ↗</a>`)
+    .map(([name, url]) => `<a href="${safeUrl(url)}" target="_blank" rel="noopener">${esc(name)} console ↗</a>`)
     .join(' ');
 }
 
@@ -474,10 +592,39 @@ $('#feed').addEventListener('click', async ev => {
 });
 
 // ---- stream ----------------------------------------------------------------
+// The stream is a bounded-batch sampler, not a guaranteed delivery channel:
+// the server sends at most STREAM_BATCH events per poll and, past a backlog
+// it cannot work off, skips forward so the feed stays current instead of
+// drifting further behind. Both numbers arrive on a `lag` event, and both go
+// on screen -- a feed that is minutes behind while the dot says "live" is
+// the failure this replaced.
+//
+// The server also closes the stream on its own lifetime cap. EventSource
+// reconnects by itself, so a `bye` needs no handling beyond the error path
+// already here.
 function connect(){
   const es = new EventSource('/api/stream');
   es.addEventListener('hello', () => {
     $('#dot').classList.add('on'); $('#conn-t').textContent = 'live';
+  });
+  es.addEventListener('lag', m => {
+    let d = {};
+    try { d = JSON.parse(m.data); } catch(_) { d = {}; }
+    const label = lagLabel(d.behind, d.dropped);
+    $('#lag').textContent = label;
+    $('#lag').title = label
+      ? 'the live stream is not keeping up with ingest; the counts and charts '
+        + 'above are refreshed from the store and remain complete'
+      : '';
+    // Events the stream skipped are still in the store, so a refresh is the
+    // repair. Throttled: under sustained lag this event arrives every poll,
+    // and a chart redraw per poll is what makes a live dashboard unusable.
+    const dropped = Number(d.dropped) || 0;
+    if(dropped > lagSeen && Date.now() - lagRefreshedAt > 5000){
+      lagSeen = dropped; lagRefreshedAt = Date.now(); refresh();
+    } else if(dropped > lagSeen){
+      lagSeen = dropped;
+    }
   });
   es.onmessage = m => pushEvent(JSON.parse(m.data));
   es.onerror = () => {
