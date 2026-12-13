@@ -205,14 +205,19 @@ def cmd_pull(args: argparse.Namespace) -> int:
     anything here, and cannot open a connection inward -- which is the whole
     reason this is a pull rather than the tidier-looking push.
     """
-    from soc_core.ingest.pull import PullState, fetch_lines
+    from soc_core.ingest import pull as pull_mod
+    from soc_core.ingest.pull import DEFAULT_STATE_PATH, PullState, fetch_lines
     from soc_core.mappers import honeypot as honeypot_mapper
 
-    from soc_core.ingest.pull import DEFAULT_STATE_PATH
     state = PullState(args.state or DEFAULT_STATE_PATH)
     result, lines = fetch_lines(
         args.host, args.path, state,
         identity=args.identity, port=args.ssh_port)
+
+    # Printed before the error check, because a degraded pull is worth
+    # knowing about whether or not it also failed.
+    for warning in result.warnings:
+        print(f"  WARNING: {warning}", file=sys.stderr)
 
     if result.error:
         print(f"error: {result.error}", file=sys.stderr)
@@ -220,6 +225,19 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
     if result.rotated:
         print("  remote log rotated or truncated -- restarted from the top")
+
+    # The skip had no reader at all: `fetch` computed it, `PullResult`
+    # carried it, and nothing printed it. A run whose backlog exceeded the
+    # fetch cap dropped everything before the most recent window -- a month
+    # of observations, in the case this is here for -- and exited 0 with no
+    # mention of it. On stderr and worded as a loss, because it is one:
+    # those bytes are not fetched on a later run, they are gone.
+    if result.skipped_bytes:
+        print(f"  WARNING: {result.skipped_bytes} byte(s) of backlog were "
+              f"skipped and will NOT be collected -- the unread log exceeded "
+              f"the {pull_mod.MAX_FETCH_BYTES} byte per-run fetch cap, so "
+              f"only the most recent window was read. Pull more often, or "
+              f"raise the cap, to stop losing observations.", file=sys.stderr)
 
     if not lines:
         print(f"{args.host}: nothing new ({result.offset} bytes consumed so far)")
@@ -229,7 +247,25 @@ def cmd_pull(args: argparse.Namespace) -> int:
     events = []
     unparsed = 0
     for line in lines:
-        event = honeypot_mapper.map_line(line)
+        # Every line is caught, not just the ones the mapper expects to
+        # reject.
+        #
+        # `map_line` guards `json.loads` and nothing else, so any mapper
+        # exception escaped this loop, `state.save()` below never ran, the
+        # offset never advanced, and the next pull re-fetched the same bytes
+        # and raised again -- a permanent wedge from one log line, taking
+        # every good record in the same batch with it.
+        #
+        # Hardening the mapper is worth doing and is not sufficient: this
+        # file is written by a host the pull transport's own threat model
+        # assumes is compromised, so the collector cannot depend on the
+        # sensor emitting shapes it anticipated. The boundary belongs here,
+        # where one bad record costs one record.
+        try:
+            event = honeypot_mapper.map_line(line)
+        except Exception:  # noqa: BLE001 - a sensor must not wedge its collector
+            unparsed += 1
+            continue
         if event is None:
             unparsed += 1
         else:
