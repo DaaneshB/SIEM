@@ -1,0 +1,42 @@
+# Build context: a whitelist, not a blocklist.
+#
+# A blocklist here is wrong by default. This workspace contains two sibling
+# repositories (IPS/, CLI_lab/), a Rust target/ directory, a node_modules
+# tree, OneDrive sync artefacts and -- the one that matters -- event stores
+# and captured attack logs. A context built by exclusion grows whatever
+# lands in the directory next; by inclusion it grows only when someone edits
+# this file.
+#
+# Anything not re-included below never reaches the daemon, which also keeps
+# the context small: the whole repository is ~500 MB with socd/target and
+# node_modules, and the real build context is a few megabytes.
+*
+
+!pyproject.toml
+!LICENSE
+!soc_core/
+!dashboard-ui/
+
+# Excluded again, inside the two directories that are included.
+
+# The compiled UI bundle. Deliberately NOT sent: it is gitignored, so a
+# clean clone does not have one, and an image that silently picked up
+# whatever happened to be in a developer's working tree would be
+# unreproducible in exactly the way that is hardest to notice -- it would
+# work on the machine that built it. The image builds the bundle itself in
+# the `ui` stage from dashboard-ui/src.
+soc_core/dashboard/static/ui/
+
+# Build inputs, not runtime, and 170-odd packages besides. `npm ci` in the
+# builder stage installs them from package-lock.json inside the image.
+dashboard-ui/node_modules/
+dashboard-ui/.vite/
+
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+
+# Never, under any circumstance: these hold real captured traffic.
+**/*.db
+**/*.db-wal
+**/*.db-shm

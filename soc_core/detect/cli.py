@@ -25,6 +25,7 @@ from soc_core.detect.evaluate import matches
 from soc_core.detect.sigma import RULES_DIR, SigmaError, load_rules
 from soc_core.detect.threshold import hit_to_finding, is_threshold_rule, run_thresholds
 from soc_core.detect.validate import coverage, cross_check, run_tests, validate_rules
+from soc_core.version import __version__
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
@@ -390,6 +391,12 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="soc-sigma", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    # Compiled rule artefacts are checked into the sensors' repositories, so
+    # the question "which build emitted this rules.json" gets asked -- this
+    # flag is the answer. The rule pack carries its own format version
+    # (`rulepack_version`), which is not this number.
+    parser.add_argument("--version", action="version",
+                        version=f"soc-sigma {__version__}")
     parser.add_argument("--rules", default=None, help=f"rules directory (default: {RULES_DIR})")
     sub = parser.add_subparsers(dest="command", required=True)
 

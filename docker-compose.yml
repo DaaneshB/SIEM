@@ -1,0 +1,136 @@
+# The collector and the dashboard, sharing one event store.
+#
+#   SOC_DASHBOARD_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") \
+#     docker compose up --build
+#
+# Then the API is at http://127.0.0.1:5100 with an Authorization header, and
+# the sensors push to 127.0.0.1:5140. Read "Why the token is mandatory here"
+# below before expecting a browser to work.
+#
+# Two things are deliberately absent from this file.
+#
+# **The IPS is not containerised.** It is an inline sensor: it reads frames
+# off a host interface in promiscuous mode (CAP_NET_RAW, and Npcap on
+# Windows) and writes firewall rules on the host (CAP_NET_ADMIN plus access
+# to the host's netfilter tables). Putting it in a container means
+# `network_mode: host` and `cap_add: [NET_RAW, NET_ADMIN]`, which is the
+# container sharing the host's network namespace and holding two of the
+# capabilities that make the host's network namespace worth protecting --
+# the isolation would be a label on a process with the same reach it had
+# before, and it would still not work on Windows, where this is developed.
+# Run it on the host, under the systemd unit, as the RUNBOOK says.
+#
+# **The honeypot is not containerised either.** It is deployed by
+# `deploy/honeypot-vps.sh` to a disposable remote host, and the pull
+# transport's threat model assumes that host is compromised -- it holds no
+# credential that reaches anything here and cannot open a connection inward.
+# A honeypot sharing a host, a volume or a bridge network with the collector
+# that reads it would invert that: an attacker who got out of the honeypot
+# would be on the machine holding the event store. The collector pulls from
+# it over SSH (`soc-ingest pull`), which works fine against a VPS from a
+# container on this network, and is the only coupling there should be.
+
+services:
+
+  # The collector goes up first, because the sensors push fire-and-forget: an
+  # event sent before the socket is bound is gone, with no error anywhere.
+  # `depends_on` below enforces the same order the bring-up scripts do.
+  collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: soc-platform:dev
+    # Not :latest and not a version number. The version lives in
+    # soc_core/version.py; tag a real build from it rather than retyping it
+    # here, where nothing would ever check it:
+    #   docker build -t soc-platform:$(python -c "import soc_core.version as v; print(v.__version__)") .
+    command:
+      - soc-ingest
+      - listen
+      # 0.0.0.0 *inside the container* is the container's own namespace, not
+      # the host's. What decides reachability is the published port below,
+      # which is bound to loopback. The default (127.0.0.1) would make the
+      # listener unreachable from the host and from the other service.
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "5140"
+    ports:
+      # Loopback only. This port ingests attacker-controlled payloads from
+      # unauthenticated senders; it is not something to publish on 0.0.0.0
+      # because a compose default did it for you.
+      - "127.0.0.1:5140:5140"
+    volumes:
+      - soc-store:/var/lib/soc
+    healthcheck:
+      # The image's own healthcheck probes the dashboard's /healthz, which
+      # this service does not serve -- so it is replaced rather than
+      # inherited. The collector speaks NDJSON over TCP and has no health
+      # endpoint; a successful connect is what can be checked without
+      # injecting a fake event into the store to prove liveness.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket,sys; s=socket.create_connection(('127.0.0.1',5140),3); s.close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    restart: unless-stopped
+
+  dashboard:
+    image: soc-platform:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      collector:
+        condition: service_healthy
+    environment:
+      # Why the token is mandatory here, and why compose refuses to start
+      # without one:
+      #
+      # The dashboard requires a token for any bind that is not loopback, and
+      # under a WSGI server -- which cannot report its bind address to the
+      # app -- it enforces the same rule per request: with no token
+      # configured, a request whose peer is not a loopback address is
+      # refused with 403. A request arriving from the host through a
+      # published port has the bridge gateway (172.x.x.x) as its peer, not
+      # 127.0.0.1. So without a token this container would start, pass its
+      # healthcheck (the probe runs *inside* the container, where the peer
+      # really is loopback) and 403 every request from the host. Requiring
+      # the token is not belt-and-braces; it is the only configuration in
+      # which this service answers anybody.
+      #
+      # The consequence, stated in app.py and not softened here: a browser
+      # cannot attach that header to its own fetch calls, and EventSource
+      # cannot send headers at all, so the React UI and /api/stream do not
+      # work from a browser against this container. What works is `curl -H`,
+      # or a reverse proxy that terminates TLS and injects the header. For a
+      # browser console with no token, run `soc-dashboard` on the host
+      # against the same store -- that is the loopback case the default
+      # exists for, and it is genuinely simpler than making a container
+      # pretend to be loopback.
+      SOC_DASHBOARD_TOKEN: ${SOC_DASHBOARD_TOKEN:?set SOC_DASHBOARD_TOKEN -- a dashboard published off loopback refuses to serve without one; see the comment in docker-compose.yml}
+      SOC_DASHBOARD_PORT: "5100"
+    ports:
+      - "127.0.0.1:5100:5100"
+    volumes:
+      # Read-write, and not a mistake. Every HTTP route is a GET and nothing
+      # here mutates an event, but the store is a SQLite database in WAL
+      # mode: reading it means creating and updating -wal and -shm files
+      # beside it, and the first open of a store whose schema is missing
+      # writes the schema. A `:ro` mount would make this service fail on a
+      # fresh volume and on any store the collector has open. The read-only
+      # property is enforced in the HTTP surface, which is where it was
+      # claimed, not in the filesystem.
+      - soc-store:/var/lib/soc
+    restart: unless-stopped
+
+volumes:
+  # Named, so `docker compose down` keeps it and `docker compose down -v`
+  # is the explicit way to throw the events away. The store is the only
+  # state either service has; everything else in both containers is
+  # reconstructible from a build.
+  soc-store:
