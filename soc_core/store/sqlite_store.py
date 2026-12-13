@@ -10,15 +10,74 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional
 
+_log = logging.getLogger(__name__)
+
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 DEFAULT_DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
+
+#: Schema generation recorded in `PRAGMA user_version`. Bump it when
+#: schema.sql changes in a way an existing database cannot pick up from
+#: `CREATE ... IF NOT EXISTS` alone, and add the catch-up statements to
+#: _MIGRATIONS under the new number.
+SCHEMA_VERSION = 1
+
+#: version -> statements that bring a database at (version - 1) up to it.
+#:
+#: Empty today, and the empty dict is the point: before this there was no
+#: versioning at all -- no `user_version`, no migration script -- and the
+#: whole strategy was replaying `CREATE TABLE/INDEX IF NOT EXISTS` on every
+#: open. That is additive-only: a new *table* or *index* is picked up, and a
+#: new *column* on an existing table is silently skipped, because the
+#: CREATE TABLE is a no-op once the table exists. So a column added to
+#: schema.sql would exist on a fresh database and not on anyone's existing
+#: one, with every read of it returning NULL and nothing erroring.
+#:
+#: An ALTER TABLE therefore belongs here and not in schema.sql. Each entry's
+#: statements run only on a database already past the fresh-install path
+#: (see _apply_schema), so they are never run against the schema.sql
+#: baseline that already contains their effect.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+
+#: Names of every table and index schema.sql creates, parsed from the file
+#: rather than restated, so the two cannot drift. Used as a cheap presence
+#: probe: if one is missing the schema is replayed, which keeps the
+#: "an existing store picks up a new index the next time it is opened"
+#: property that the index set was shipped with.
+def _declared_schema_objects(sql: str) -> frozenset[str]:
+    """Object names in `sql`, ignoring anything inside a `--` comment.
+
+    Comments are stripped first because the prose in schema.sql discusses
+    the very syntax being matched. As the file stands, the sentence
+    "additive: CREATE TABLE IF / NOT EXISTS is a no-op" happens to wrap
+    across two lines and `\s` does not match the `-` of the comment
+    marker, so the regex finds nothing. Rejoin that one line -- a reflow,
+    a reworded comment -- and it matches a phantom object named `is`,
+    which can never be present, so the probe reports "not current" on
+    every open and the full write transaction comes back silently. That is
+    the exact cost this probe was built to remove, reintroduced by editing
+    a comment.
+    """
+    uncommented = re.sub(r"--[^\n]*", "", sql)
+    return frozenset(
+        re.findall(
+            r"CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)",
+            uncommented,
+            re.IGNORECASE,
+        )
+    )
+
+
+_SCHEMA_OBJECTS = _declared_schema_objects(
+    _SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
 def _fallback_uid(event: dict[str, Any]) -> str:
@@ -172,6 +231,10 @@ def _build_where(
     return where, params
 
 
+class SchemaVersionError(RuntimeError):
+    """The database was written by a newer build than this one."""
+
+
 class EventStore:
     """A queryable store of OCSF events.
 
@@ -180,14 +243,107 @@ class EventStore:
     which is exactly the Week 2 topology.
     """
 
-    def __init__(self, path: str = DEFAULT_DB_PATH) -> None:
+    def __init__(self, path: str = DEFAULT_DB_PATH,
+                 apply_schema: bool = True) -> None:
+        """Open the store.
+
+        Args:
+            apply_schema: when False the schema is never written, not even
+                if it is missing or out of date. For a consumer that only
+                reads and must not take a write lock -- the schema is then
+                somebody else's job and a missing table surfaces as the
+                query failing, which is honest. With the default, True, the
+                schema is still only written when the probe below says it
+                has to be.
+
+        Opening used to replay the whole of schema.sql inside a write
+        transaction every single time, measured at 2.53 ms against 0.013 ms
+        for a bare `sqlite3.connect`, and under WAL that write serialises
+        against the ingest writer. Now the common case is two PRAGMA reads
+        and one small SELECT on `sqlite_master`; the replay happens when the
+        probe finds a version mismatch or a missing object.
+        """
         self.path = path
         self._conn = sqlite3.connect(path, timeout=10)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self.schema_applied = False
+        if apply_schema and not self._schema_is_current():
+            self._apply_schema()
+            self.schema_applied = True
+
+    # -- schema ------------------------------------------------------------
+
+    def schema_version(self) -> int:
+        """The generation recorded in the file. 0 means never stamped."""
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def _schema_objects_present(self) -> frozenset[str]:
+        return frozenset(
+            row[0] for row in self._conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
+            )
+        )
+
+    def _schema_is_current(self) -> bool:
+        """Two reads, no transaction: is there anything to write?
+
+        Both halves are needed. `user_version` alone would stop an existing
+        database from picking up a newly added index, which is exactly how
+        the dashboard index set reached deployed stores. The object probe
+        alone cannot see a change that does not add an object -- a new
+        column on an existing table -- which is what the version number is
+        for.
+        """
+        found = self.schema_version()
+        if found > SCHEMA_VERSION:
+            # A store written by a newer build. Treating this as "needs
+            # writing" stamped it *backwards* and logged the downgrade as
+            # an upgrade: harmless while _MIGRATIONS is empty, and exactly
+            # the corruption versioning exists to prevent the moment it is
+            # not -- the old binary re-stamps to 1, the new one then re-runs
+            # migrations 2..N against an already-migrated database.
+            raise SchemaVersionError(
+                f"{self.path} was written by a newer version of this "
+                f"software (schema version {found}, this build understands "
+                f"{SCHEMA_VERSION}). Refusing to touch it: writing would "
+                f"stamp it backwards and the next upgrade would re-run "
+                f"migrations that have already been applied.")
+        if found != SCHEMA_VERSION:
+            return False
+        return _SCHEMA_OBJECTS <= self._schema_objects_present()
+
+    def _apply_schema(self) -> None:
+        """Write the schema and stamp the version.
+
+        A database with no `events` table is a fresh install: schema.sql is
+        the current baseline, so it is created and stamped straight at
+        SCHEMA_VERSION with no migration run -- running an ALTER TABLE that
+        adds a column schema.sql already contains would fail.
+
+        Anything else is an upgrade. An unversioned database (user_version
+        0, which is every store written before this existed) is treated as
+        version 1, because that is precisely what it is: the schema.sql
+        baseline as of the generation where versioning was introduced,
+        replayed additively on every open. So it is stamped 1 and only
+        migrations above 1 apply to it.
+        """
+        existing = self._schema_objects_present()
+        fresh = "events" not in existing
+        from_version = SCHEMA_VERSION if fresh else (self.schema_version() or 1)
+
         self._conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+        for version in sorted(_MIGRATIONS):
+            if version > from_version:
+                for statement in _MIGRATIONS[version]:
+                    self._conn.execute(statement)
+        self._conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
         self._conn.commit()
+        if not fresh and from_version != SCHEMA_VERSION:
+            _log.info("store %s upgraded from schema version %s to %s",
+                      self.path, from_version, SCHEMA_VERSION)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -243,6 +399,45 @@ class EventStore:
             collisions=collisions,
             read=seen,
         )
+
+    # -- query planner statistics -----------------------------------------
+
+    def analyze(self) -> None:
+        """Rebuild query planner statistics (`sqlite_stat1`) for this store.
+
+        Not called from anywhere in the platform, and that is a measured
+        decision rather than an oversight -- there is one number below for
+        every claim here.
+
+        The problem it was reached for is real: with no statistics the
+        planner declined the covering index the schema is built around.
+        Measured at 50,000 events, for the query behind the shipping
+        brute_force threshold rule, ANALYZE moved it from
+        `idx_events_attack_time` plus `USE TEMP B-TREE FOR ORDER BY` at
+        7.06 ms to `COVERING INDEX idx_events_correlate` at 3.12 ms (best
+        of 7).
+
+        But statistics are global, and the same run made two *filtered*
+        dashboard aggregates worse, because the planner started preferring
+        a full scan of a narrow grouping index over a selective search plus
+        a sort -- and that scan is not covering, so it reads the 887-byte
+        document:
+
+            stats(attack_class=...) by_source   4.79 ms -> 20.04 ms
+            stats(attack_class=...) by_class    4.45 ms ->  9.31 ms
+            whole filtered stats()             28.86 ms -> 40.15 ms
+            dashboard refresh set             104.74 ms -> 117.70 ms
+
+        So ANALYZE was a net loss, and the threshold query got its covering
+        plan a different way: an explicit `INDEXED BY` in
+        threshold_candidates, which affects that one query and nothing
+        else. It is kept as a method because an operator with a different
+        store shape may want to try it, and because the measurement above
+        should be reproducible rather than taken on trust. ANALYZE itself
+        measured 64 ms on that store.
+        """
+        self._conn.execute("ANALYZE")
+        self._conn.commit()
 
     # -- reads -------------------------------------------------------------
 
@@ -560,23 +755,110 @@ class EventStore:
 
         return sorted(sensors.values(), key=lambda s: s["sensor"])
 
+    #: Default history a threshold evaluation is shown, in seconds. The
+    #: caller slides a window of `window_seconds` -- 60 for every rule that
+    #: ships -- so everything older than this can only contribute a breach
+    #: that was already reported on an earlier run. A day is three orders of
+    #: magnitude more than the widest shipped window, which leaves room for
+    #: a much longer rule without touching this.
+    DEFAULT_THRESHOLD_LOOKBACK_SECONDS = 86_400
+
+    #: Hard ceiling on timestamps held in memory at once. The lookback is
+    #: the real bound; this is the guard for the case the lookback does not
+    #: cover -- the sensor advertises 10,000 packets/second, which is 864
+    #: million events in a day, and a Python int in a list costs about 40
+    #: bytes. Reaching it is logged, because a silently truncated detection
+    #: input is a detection gap.
+    DEFAULT_THRESHOLD_MAX_ROWS = 500_000
+
+    #: Index the grouping query is written against, per groupable field.
+    #:
+    #: Only `src_ip` has an entry, and only because it is the one case where
+    #: an index covers the whole query and the planner was measured getting
+    #: it wrong. The schema's `idx_events_correlate` is
+    #: (src_ip, time_ms, source, is_alert, attack_class), which contains
+    #: every column this query selects, filters on and orders by. Left to
+    #: itself the planner takes `idx_events_attack_time` instead and adds
+    #: `USE TEMP B-TREE FOR ORDER BY` -- a non-covering index plus a sort,
+    #: so it reads the 887-byte OCSF document the covering indexes exist to
+    #: avoid. At 50,000 events, for the shipping brute_force rule's query
+    #: (best of 5, no planner statistics present):
+    #:
+    #:     without the hint  6.93 ms  SEARCH idx_events_attack_time
+    #:                                + USE TEMP B-TREE FOR ORDER BY
+    #:     with the hint     3.65 ms  SEARCH COVERING INDEX
+    #:                                idx_events_correlate
+    #:
+    #: The other three fields are deliberately absent: no index covers
+    #: (field, time_ms) plus the filters for them, and hinting one measured
+    #: *worse* than leaving the planner alone -- `source` with an
+    #: attack_class filter went 6.75 ms to 23.32 ms. A hint is only ever
+    #: right where it has been measured.
+    _THRESHOLD_INDEX = {"src_ip": " INDEXED BY idx_events_correlate"}
+
+    def _threshold_sql(self, field: str, clauses: list[str]) -> str:
+        """The grouping query, in one place so the plan can be asserted on
+        exactly the SQL that runs rather than on a copy of it."""
+        hint = self._THRESHOLD_INDEX.get(field, "")
+        return (
+            f"SELECT {field} AS grp, time_ms FROM events{hint} "
+            f"WHERE {' AND '.join(clauses)} ORDER BY grp, time_ms"
+        )
+
     def threshold_candidates(
         self,
         *,
         field: str = "src_ip",
         attack_class: Optional[str] = None,
         source: Optional[str] = None,
+        lookback_seconds: Optional[int] = None,
+        max_rows: Optional[int] = None,
     ) -> dict[str, list[int]]:
         """Group timestamps by a column, for sliding-window threshold rules.
 
         Returns raw timestamps rather than counts because the window slides:
         a bucketed count would miss 7 events at :59 plus 7 at :01, which is 14
-        inside one minute and two quiet buckets to a GROUP BY.
+        inside one minute and two quiet buckets to a GROUP BY. That is why
+        the bound below is a *time window* and not a bucketed aggregate --
+        inside the window every individual timestamp is still returned, so
+        the caller's two-pointer scan sees the same events it always did.
 
-        The groupable columns are all indexed, so this stays one indexed scan.
+        Bounded in two ways, because it used to be bounded in neither and
+        re-scanned all history on every evaluation:
+
+          * `lookback_seconds` (default a day) restricts the scan to the
+            most recent slice of **event time**, anchored on the newest
+            event in scope rather than on the wall clock. That is what keeps
+            the evaluator's own promise that a backfill of yesterday's logs
+            produces the same answer as having watched them live. An event
+            older than the lookback can only contribute to a breach that
+            ended before the window opened, and that breach was already
+            reported by the run that could see it. Anchoring on the newest
+            event does mean one event with an absurd future timestamp would
+            move the window past all the real ones; that is why
+            `soc_core.ocsf.base` bounds `time` instead of storing whatever
+            a sensor claims. The pair is pinned together by
+            test_store.py's clamped-timestamp test.
+          * `max_rows` caps what is materialised, and reaching it is logged
+            with the filters that reached it. The rows kept are the ones the
+            scan reaches first, which is index order, so hitting the cap
+            drops whole groups -- a gap, hence the warning rather than a
+            silent success.
+
+        The plan is measured, not assumed -- see `_THRESHOLD_INDEX` for the
+        index hint and the numbers, and
+        `test_the_threshold_query_uses_the_covering_index` for the
+        assertion. `ORDER BY grp, time_ms` is retained even though the
+        caller sorts again, because it is the ordering the hinted index
+        already has, so it costs nothing and removing it would let a sort
+        back in.
         """
         if field not in {"src_ip", "attack_class", "technique_uid", "source"}:
             raise ValueError(f"not a groupable column: {field}")
+        if lookback_seconds is None:
+            lookback_seconds = self.DEFAULT_THRESHOLD_LOOKBACK_SECONDS
+        if max_rows is None:
+            max_rows = self.DEFAULT_THRESHOLD_MAX_ROWS
 
         # Correlation findings are excluded from their own inputs.
         #
@@ -595,13 +877,51 @@ class EventStore:
             clauses.append("source = :source")
             params["source"] = source
 
-        sql = (
-            f"SELECT {field} AS grp, time_ms FROM events "
-            f"WHERE {' AND '.join(clauses)} ORDER BY grp, time_ms"
-        )
+        if lookback_seconds is not None:
+            anchor = self._conn.execute(
+                f"SELECT MAX(time_ms) AS hi FROM events "
+                f"WHERE {' AND '.join(clauses)}", params
+            ).fetchone()["hi"]
+            if anchor is None:
+                return {}
+            # A future-dated event must not drag the window forward.
+            #
+            # The anchor is the newest *event* time, deliberately, so that
+            # replaying yesterday's logs answers the same as watching them
+            # live. But it also meant a single record claiming a future
+            # time moved the window past every real event and emptied the
+            # detection's input -- 25 brute force events plus one record
+            # dated 2100 and the rule found nothing, with no warning.
+            #
+            # The OCSF validator clamps an unbelievable future time, which
+            # bounds how far it can reach; this does not rely on that.
+            # Those two bounds were written in the same change and were
+            # numerically identical, so the clamp landed exactly at the far
+            # edge of the window and the protection was zero. A constant
+            # chosen to be smaller than another constant is not a
+            # guarantee, so the anchor is capped here as well.
+            now_ms = int(time.time() * 1000)
+            if anchor > now_ms:
+                anchor = now_ms
+            clauses.append("time_ms >= :since_ms")
+            params["since_ms"] = anchor - lookback_seconds * 1000
+
+        sql = self._threshold_sql(field, clauses)
         grouped: dict[str, list[int]] = {}
-        for row in self._conn.execute(sql, params):
+        read = 0
+        cursor = self._conn.execute(sql, params)
+        for row in cursor:
+            if read >= max_rows:
+                _log.warning(
+                    "threshold_candidates hit the %s-row cap "
+                    "(field=%s attack_class=%s source=%s lookback_seconds=%s); "
+                    "groups past this point in index order were not evaluated",
+                    max_rows, field, attack_class, source, lookback_seconds,
+                )
+                cursor.close()
+                break
             grouped.setdefault(row["grp"], []).append(row["time_ms"])
+            read += 1
         return grouped
 
     def attack_matrix(self) -> list[dict[str, Any]]:

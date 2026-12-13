@@ -79,9 +79,17 @@ CREATE INDEX IF NOT EXISTS idx_events_alert_time  ON events (is_alert, time_ms D
 -- numbers are in docs/plans/T5_plan.md.
 --
 -- These are added to this file rather than to a migration script because
--- EventStore runs the whole schema with IF NOT EXISTS on every open, so an
--- existing database picks them up the next time it is opened. The one-time
--- build cost on a large existing store is paid at that open.
+-- every statement here is idempotent and EventStore replays the file when a
+-- named object is missing, so an existing database picks a new index up the
+-- next time it is opened. The one-time build cost on a large existing store
+-- is paid at that open.
+--
+-- Note what that does *not* cover. The replay is additive: CREATE TABLE IF
+-- NOT EXISTS is a no-op once the table exists, so adding a column to the
+-- `events` definition below would give a fresh database the column and
+-- leave every existing one without it, with reads returning NULL and
+-- nothing erroring. A column change goes in _MIGRATIONS in
+-- sqlite_store.py, against a bumped SCHEMA_VERSION, as well as here.
 CREATE INDEX IF NOT EXISTS idx_events_source_alert ON events (source, time_ms, is_alert);
 CREATE INDEX IF NOT EXISTS idx_events_class        ON events (class_uid);
 CREATE INDEX IF NOT EXISTS idx_events_attack_matrix
