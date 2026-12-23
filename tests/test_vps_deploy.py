@@ -41,6 +41,15 @@ def test_no_setting_opens_a_way_out_for_the_sensors():
     assert 'restrict,command="/usr/local/sbin/soc-logread"' in SCRIPT
 
 
+def test_ipsd_reads_the_plain_http_on_443():
+    """No rule is compiled for 443, and our listener does not speak TLS there."""
+    assert re.search(r"^Environment=IPS_EXTRA_PORTS=443:80$", SCRIPT, re.M)
+    rules = ROOT / "IPS" / "Configurations" / "rules.json"
+    if rules.exists():
+        ports = {p for r in json.loads(rules.read_text(encoding="utf-8")) for p in r["ports"]}
+        assert 443 not in ports
+
+
 def test_cowrie_is_pinned_by_hash():
     lock = (DEPLOY / "cowrie" / "requirements.lock").read_text(encoding="utf-8")
     pins = re.findall(r"^[a-z][\w.-]*==\S+ \\\n    --hash=sha256:[0-9a-f]{64}", lock, re.M)
@@ -165,3 +174,79 @@ def test_a_sensor_that_is_switched_off_is_not_reported_as_broken():
         {"name": "cowrie", "removed": [{"inode": 3, "size": 10}], "removed_more_bytes": 0}]})
     assert vps.map_line(line) == []
     assert vps.removed_files(line) == [("cowrie", 3, 10)]
+
+
+@posix
+@pytest.mark.parametrize("code,ok,level", [(0, True, "INFO"), (1, True, "WARNING"),
+                                           (2, False, "ERROR"), (124, False, "ERROR")])
+def test_ipsd_is_judged_by_its_own_status(tmp_path, monkeypatch, code, ok, level):
+    """It has no port to try. Losing packets is reported but not restarted:
+    a restart would only lose more."""
+    health = load_health()
+    config = tmp_path / "health.json"
+    config.write_text(json.dumps({"sensors": [{
+        "name": "ipsd", "unit": "ipsd.service", "ports": [], "log_dir": str(tmp_path),
+        "rotated": "none", "status": ["ipsd", "status"]}]}))
+    calls = []
+
+    def run(*argv):
+        calls.append(argv)
+        out = {"is-active": "active\n"}.get(argv[1], "Health: as told\n")
+        return subprocess.CompletedProcess(argv, code if argv[0] == "ipsd" else 0, out, "")
+
+    monkeypatch.setattr(health, "run", run)
+    monkeypatch.setattr(health, "CONFIG", str(config))
+    monkeypatch.setattr(health, "OUT", str(tmp_path / "health.ndjson"))
+    monkeypatch.setattr(health, "STATE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(sys, "argv", ["soc-health"])
+    for _ in range(3):
+        health.main()
+    lines = (tmp_path / "health.ndjson").read_text().splitlines()
+    entry = json.loads(lines[-1])["sensors"][0]
+    assert entry["ok"] is ok and entry["restarted"] is not ok
+    records = vps.map_line(lines[-1])
+    assert records[0]["source"] == "ips" and records[0]["level"] == level
+    assert ("as told" in records[0]["message"]) == (code != 0)
+
+
+@posix
+def test_a_full_disk_is_no_reason_to_restart_ipsd(tmp_path, monkeypatch):
+    health = load_health()
+    config = tmp_path / "health.json"
+    config.write_text(json.dumps({"sensors": [{
+        "name": "ipsd", "unit": "ipsd.service", "ports": [], "log_dir": str(tmp_path),
+        "rotated": "none", "status": ["ipsd", "status"]}]}))
+    restarts = []
+
+    def run(*argv):
+        if argv[:2] == ("systemctl", "restart"):
+            restarts.append(argv)
+        return subprocess.CompletedProcess(argv, 2 if argv[0] == "ipsd" else 0, "active\n", "")
+
+    monkeypatch.setattr(health, "run", run)
+    monkeypatch.setattr(health, "disk_share", lambda path: 1.0)
+    for name, value in (("CONFIG", config), ("OUT", tmp_path / "o"), ("STATE", tmp_path / "s")):
+        monkeypatch.setattr(health, name, str(value))
+    monkeypatch.setattr(sys, "argv", ["soc-health"])
+    for _ in range(4):
+        health.main()
+    assert not restarts
+
+
+def test_a_check_that_got_no_answer_says_so():
+    line = json.dumps({"time_ms": 1, "sensors": [{
+        "name": "ipsd", "active": True, "ports": [], "report": {"code": 124, "text": ""}}]})
+    assert vps.map_line(line)[0]["message"] == "no answer (code 124)"
+
+
+def test_the_first_alerts_of_a_burst_reach_every_count_rule():
+    """ipsd writes 10 lines for one source and rule before it folds the rest,
+    so no rule that counts alerts may need more than that."""
+    gate = ROOT / "IPS" / "ipsd" / "src" / "alertgate.rs"
+    if not gate.exists():
+        pytest.skip("the IPS repository is not checked out beside this one")
+    burst = int(re.search(r"BURST: u32 = (\d+)", gate.read_text(encoding="utf-8")).group(1))
+    needs = [int(n) for path in (ROOT / "rules").glob("*.yml") for n in
+             re.findall(r"^    count: (\d+)$", path.read_text(encoding="utf-8"), re.M)]
+    assert needs and max(needs) <= burst
+

@@ -219,12 +219,48 @@ def test_experimental_rules_compile_alert_only_and_stable_ones_may_block(rules):
     entries = json.loads(render_ips_json(rules)[0])
     status = {r.id: r.status for r in rules}
     explicit = {r.id: r.custom.get("action") for r in rules}
+    by_pattern = {r.id: r.pattern_actions for r in rules}
     for entry in entries:
-        want = explicit[entry["rule_id"]] or (
+        want = by_pattern[entry["rule_id"]].get(entry["pattern"]) or explicit[entry["rule_id"]] or (
             "alert" if status[entry["rule_id"]] == "experimental" else "block")
         assert entry["action"] == want, entry["name"]
     assert any(e["action"] == "alert" for e in entries)
     assert any(e["action"] == "block" for e in entries)
+
+
+def test_ips_rules_stay_off_ports_whose_traffic_is_encrypted(rules):
+    """On 443 a keyword can only match ciphertext, by accident. A normal
+    upload to an HTTPS port used to get its sender blocked that way."""
+    entries = json.loads(render_ips_json(rules)[0])
+    for entry in entries:
+        assert not set(entry["ports"]) & {443, 636, 8443}, entry["name"]
+        if 22 in entry["ports"]:
+            assert entry["pattern"].startswith("SSH-"), entry["name"]
+    assert any(22 in e["ports"] for e in entries), "the SSH banner is clear text"
+    # The rules themselves keep the ports: the SIEM sees decrypted requests.
+    assert any(443 in r.ports for r in rules)
+
+
+def test_patterns_that_occur_by_chance_never_block(rules):
+    entries = json.loads(render_ips_json(rules)[0])
+    for entry in entries:
+        if len(entry["pattern"]) <= 3:
+            assert entry["action"] == "alert", entry["pattern"]
+
+
+@pytest.mark.parametrize("actions", [{"dup": "drop"}, {"not a keyword": "alert"}])
+def test_a_bad_pattern_action_is_a_validation_problem(actions):
+    from soc_core.detect.validate import validate_rules
+    rule = parse_rule(_minimal(detection={"keywords": ["dup"], "condition": "keywords"},
+                               **{"x-soc-platform": {"ports": [80], "pattern_actions": actions}}))
+    assert [p for p in validate_rules([rule]) if p.kind == "action"]
+
+
+def test_a_rule_on_encrypted_ports_only_is_reported_not_dropped():
+    rule = parse_rule(_minimal(detection={"keywords": ["dup"], "condition": "keywords"},
+                               **{"x-soc-platform": {"ports": [443]}}))
+    entries, skipped = compile_ips([rule])
+    assert entries == [] and any("encrypted" in note for note in skipped)
 
 
 def test_an_invalid_action_is_a_validation_problem(rules):

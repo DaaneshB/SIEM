@@ -316,10 +316,9 @@ then rejected by all 95 signatures. The alias says whose signatures apply.
 Aliasing to a port no signature covers refuses to start rather than
 capturing traffic that could never match.
 
-DVWA needs nothing — **8080 and 8443 already have signature coverage.**
-Worth stating because the startup banner used to print a hardcoded list of
-nine ports that omitted both, so the configuration it described had not been
-true for some time.
+DVWA needs nothing — **8080 already has signature coverage.** 443 and 8443
+have none, because what is on the wire there is normally encrypted. If a
+target speaks plain HTTP on one of them, add it: `IPS_EXTRA_PORTS=8443:80`.
 
 ## 6. Live packet capture — needs Npcap **and Administrator**
 
@@ -604,7 +603,7 @@ codes comparable over time.
 | Status | Meaning | Do |
 |---|---|---|
 | `healthy` | checked in the last 15 minutes, traffic arriving | |
-| `degraded` | records were lost or unreadable in the last day, or the last run was cut short | `soc-ingest health` says which |
+| `degraded` | records were lost or unreadable in the last day, or the last run was cut short; for `ips`, packets, alerts or blocks lost in the last day | `soc-ingest health` says which |
 | `quiet` | the VPS check passes, no traffic for 12 hours | look for a provider firewall |
 | `down` | the VPS check failed; the detail names the port | it restarts itself after 3 failures; then `journalctl -u <unit>` |
 | `down` (collector) | this PC stops the collection: disk, store, key or state file | the detail says which |
@@ -629,11 +628,10 @@ On the VPS: `soc-selftest`, `systemctl status cowrie honeypot ipsd`,
 ### Known limit
 
 Cowrie and our listener cannot open a connection or fill the system disk even
-if they are taken over. `ipsd` can still send packets if that happens: seeing
-traffic takes a right to raw sockets, which no firewall rule covers. Its
-service refuses the usual calls to send. The plain `write`
-call stays open until `ipsd` filters its own calls on that socket, which is part
-of the `ipsd` plan.
+if they are taken over. In alert mode `ipsd` cannot send either: it gives up
+the right to raw sockets once its capture is open and makes that one socket
+receive-only. In block mode it has to keep the right for the firewall tools,
+so there a taken-over `ipsd` could still send forged packets.
 
 ### What is stored about attackers
 
@@ -695,6 +693,7 @@ On the VPS (Linux), live:
 apt install libpcap0.8 iptables ipset conntrack      # build also needs libpcap-dev
 cargo build --release --features live
 sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./target/release/ipsd run
+ipsd status                # 0 working, 1 losing packets, 2 stopped or silent
 ipsd list                  # what it blocked
 ipsd unblock --all         # undo
 ```

@@ -13,7 +13,16 @@ ignores them.
 `action` comes from `x-soc-platform.action` when the rule sets one, and is
 otherwise derived from `status`: an `experimental` rule alerts and never
 blocks, anything else may block. A rule that has not earned `stable` should
-not be able to firewall an address.
+not be able to firewall an address. `x-soc-platform.pattern_actions` overrides
+that for one keyword: a three-byte pattern such as `;id` is worth an alert, but
+turns up by chance in any binary upload, so it must not count towards a block.
+
+`ports` leaves out what a packet sensor cannot read. The rule keeps its full
+list (the SIEM sees the decrypted request of a server on 443), but on the wire
+those ports normally carry ciphertext, where a keyword only matches by
+accident. Where one speaks plain HTTP, as our honeypot does on 443, the sensor
+is told so: IPS_EXTRA_PORTS=443:80. Port
+22 is encrypted after the version line, so only `SSH-` patterns keep it.
 
 One entry per *pattern*, not per rule, because that is what the Aho-Corasick
 automaton consumes -- `PatternMatcher` adds each rule's single pattern as one
@@ -50,9 +59,23 @@ def _generated_name(rule: SigmaRule, pattern: str, index: int) -> str:
 ACTIONS = ("block", "alert")
 
 
-def rule_action(rule: SigmaRule) -> str:
-    """The response the IPS may take on this rule's matches."""
-    explicit = rule.custom.get("action")
+#: Ports whose payload is ciphertext. Somebody serving plain text on one of
+#: them can say so with IPS_EXTRA_PORTS (for example `8443:80`).
+ENCRYPTED_PORTS = frozenset({443, 636, 8443})
+SSH_PORT = 22
+
+
+def wire_ports(rule: SigmaRule, pattern: str) -> list[int]:
+    """The rule's ports where this pattern can appear in clear text."""
+    return sorted(
+        port for port in set(rule.ports) - ENCRYPTED_PORTS
+        if port != SSH_PORT or pattern.startswith("SSH-")
+    )
+
+
+def rule_action(rule: SigmaRule, pattern: str | None = None) -> str:
+    """The response the IPS may take on a match of this pattern."""
+    explicit = rule.pattern_actions.get(pattern, rule.custom.get("action"))
     if explicit is not None:
         if explicit not in ACTIONS:
             raise ValueError(f"{rule.title}: x-soc-platform.action must be one of "
@@ -98,6 +121,13 @@ def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[
 
         legacy = rule.legacy_rule_names
         for index, pattern in enumerate(rule.keywords):
+            ports = wire_ports(rule, pattern)
+            if not ports:
+                skipped.append(
+                    f"{rule.title}: pattern {pattern!r} only names ports whose traffic is "
+                    f"encrypted ({sorted(rule.ports)}); a packet sensor cannot see it there"
+                )
+                continue
             if pattern in seen_patterns:
                 # Two rules claiming one literal would make the automaton's
                 # hit ambiguous -- first-match wins and the second rule is
@@ -111,8 +141,8 @@ def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[
             entries.append({
                 "name": legacy.get(pattern) or _generated_name(rule, pattern, index),
                 "pattern": pattern,
-                "ports": sorted(rule.ports),
-                "action": rule_action(rule),
+                "ports": ports,
+                "action": rule_action(rule, pattern),
                 "severity": rule.level,
                 "rule_id": rule.id,
             })

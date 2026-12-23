@@ -80,6 +80,12 @@ def _sensor(entry: Any, time_ms: int) -> Iterator[dict[str, Any]]:
         if isinstance(port, dict) and port.get("ok") is not True:
             detail = str(port.get("detail"))[:60]
             problems.append(f"port {_int(port.get('port'))}: {detail}")
+    # ipsd's own answer (`ipsd status`): anything but 0 is worth reading.
+    report = entry.get("report") if isinstance(entry.get("report"), dict) else {}
+    code = report.get("code")
+    if report and code != 0:
+        problems.append(str(report.get("text") or f"no answer (code {_int(code)})")[:200]
+                        .replace("\n", " "))
     if entry.get("active") is not True:
         problems = ["service not running"]
     if disk is not None and disk >= DISK_WARNING:
@@ -92,12 +98,14 @@ def _sensor(entry: Any, time_ms: int) -> Iterator[dict[str, Any]]:
 
     counts = ", ".join(f"{k} {_int(entry[k])}" for k in ("accepted", "recorded", "refused")
                        if k in entry)
-    message = "; ".join(problems) or "all ports answered"
+    message = "; ".join(problems) or ("its own report is good" if report else "all ports answered")
     if counts:
         message += f" ({counts})"
     if disk is not None:
         message += f" [disk {disk:.0%}]"
-    yield record(source, "ERROR" if problems else "INFO", "check", message, time_ms)
+    # Code 1 alone: it works, and has lost something. Degraded, not down.
+    level = "INFO" if not problems else "WARNING" if code == 1 and len(problems) == 1 else "ERROR"
+    yield record(source, level, "check", message, time_ms)
     if entry.get("restarted") is True:
         yield record(source, "INFO", "check_restart",
                      "restarted by the health check after 3 failures", time_ms)

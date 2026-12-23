@@ -1,6 +1,7 @@
 """Store tests. The idempotency test is the important one."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -561,6 +562,34 @@ def test_a_sensor_dropping_packets_is_not_healthy(tmp_path):
     assert health["ips"]["packet_drops"] == 1
     assert health["ips"]["status"] == "degraded", (
         "a sensor dropping packets reported as healthy")
+
+
+@pytest.mark.parametrize("kind,level,age_hours,status", [
+    ("packet_drop", "WARNING", 1, "degraded"),
+    ("packet_drop", "WARNING", 25, "healthy"),
+    ("block_failure", "ERROR", 1, "degraded"),
+    ("block_failure", "ERROR", 25, "healthy"),
+    ("health", "WARNING", 1, "degraded"),
+    ("health", "WARNING", 25, "healthy"),
+    ("check", "WARNING", 0, "degraded"),
+    ("check", "ERROR", 0, "down"),
+])
+def test_losses_degrade_a_sensor_and_wear_off(tmp_path, kind, level, age_hours, status):
+    """`down` means it does not work. A sensor that lost a packet does, and
+    one that lost a packet last week has nothing wrong with it now."""
+    now_ms = int(time.time() * 1000)
+    row = {"source": "ips", "src_ip": None, "ingested_at_ms": now_ms, "raw": ""}
+    with EventStore(str(tmp_path / "health.db")) as store:
+        # Something recent, so neither `stale` nor `quiet` gets in the way.
+        store.insert_ops_many([
+            {**row, "uid": "a", "time_ms": now_ms - 60_000, "level": "INFO",
+             "kind": "health", "message": "Health: ok"},
+            {**row, "uid": "b", "time_ms": now_ms - age_hours * 3_600_000, "level": level,
+             "kind": kind, "message": "lost 1"}])
+        health = {h["sensor"]: h for h in store.sensor_health()}
+    assert health["ips"]["status"] == status
+    if status == "degraded":
+        assert health["ips"]["detail"] == "lost 1", "it has to say why"
 
 
 def test_an_event_without_a_uid_gets_a_deterministic_one(tmp_path):

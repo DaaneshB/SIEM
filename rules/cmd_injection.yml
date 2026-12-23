@@ -44,6 +44,11 @@ tags:
 x-soc-platform:
   attack_class: cmd_injection
   ports: [80, 8080, 443, 22]
+  # Three bytes turn up by chance in any binary upload. Worth a line in the
+  # log, never a step towards a block.
+  pattern_actions:
+    "|id": alert
+    ";id": alert
   legacy_rule_names:
     "$(whoami)": "RCE (Bash Injection)"
     "; rm -rf /": "Command Injection (Linux)"

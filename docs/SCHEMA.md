@@ -297,8 +297,8 @@ because it shows a reassuring zero.
 
 | Status | Meaning |
 |---|---|
-| `healthy` | reported within the window, no block failures |
-| `degraded` | reporting, but has block failures; for the collector: records lost in the last day, or a run cut short |
+| `healthy` | reported within the window, nothing lost in the last day |
+| `degraded` | reporting, but lost packets, alerts, log lines or blocks in the last day; for the collector: records lost in the last day, or a run cut short |
 | `down` | the VPS's own check of this sensor failed; for the collector: something on this computer stops it |
 | `unreachable` | the last collector run could not reach the VPS |
 | `quiet` | the VPS check passes, but no traffic for 12 hours |
@@ -380,10 +380,18 @@ which is not theoretical in a tool designed to load rules from a shared repo.
 | Key | Purpose |
 |---|---|
 | `attack_class` | taxonomy uid; validated against `soc_core.taxonomy` |
-| `ports` | capture scope for the IPS backend |
+| `ports` | capture scope for the IPS backend. 443, 636 and 8443 are left out there (encrypted on the wire), and 22 except for `SSH-` banner patterns |
+| `pattern_actions` | pattern → `alert` or `block`, for one pattern that is too short to block on |
 | `legacy_rule_names` | pattern → the name `rules.json` used before consolidation |
 | `targets` | override which backends a rule compiles to |
 | `tests.positive` / `tests.negative` | vectors, min 3 of each |
+
+### One ALERT line can stand for many packets
+
+`ipsd` writes the first 10 alerts for one source, port and set of rules, then
+one line a minute: `Detected ... from 192.0.2.9:80, 990 more since the last
+line`. That line becomes one event, so attack counts are lines, not packets.
+The number is in the event's message.
 
 ### Why legacy names are preserved for the IPS but not for labctl
 

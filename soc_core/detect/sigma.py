@@ -115,6 +115,12 @@ class SigmaRule:
         return dict(self.custom.get("legacy_rule_names", {}))
 
     @property
+    def pattern_actions(self) -> dict[str, str]:
+        """Keyword -> what the IPS may do on it, where that differs from the
+        rest of the rule."""
+        return dict(self.custom.get("pattern_actions") or {})
+
+    @property
     def tests(self) -> dict[str, list[str]]:
         raw = self.custom.get("tests", {}) or {}
         return {

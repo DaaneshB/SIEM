@@ -432,7 +432,7 @@ class EventStore:
             removed += self._conn.execute(
                 f"DELETE FROM {table} WHERE time_ms < ?", (before_ms,)).rowcount
         self._conn.execute(
-            "DELETE FROM ops_events WHERE kind IN ('heartbeat', 'info') AND time_ms < ?",
+            "DELETE FROM ops_events WHERE kind IN ('heartbeat', 'info', 'health') AND time_ms < ?",
             (int(time.time() * 1000) - KEEP_HEARTBEATS_MS,))
         self._conn.commit()
         return removed
@@ -821,6 +821,17 @@ class EventStore:
                 "SELECT source, level, MAX(time_ms) AS time_ms, message "
                 "FROM ops_events WHERE kind = 'check' GROUP BY source")
         }
+        # What each sensor missed in the last day: packets, alerts, blocks. Not
+        # only the newest line, because a sensor says it once and then reports
+        # that all is well; and not for ever, because a flood a stranger sent
+        # last month is no reason to call it degraded now.
+        losing = {
+            row["source"]: row["message"] for row in self._conn.execute(
+                "SELECT source, message, MAX(time_ms) FROM ops_events WHERE time_ms >= ? "
+                "AND (kind IN ('packet_drop', 'block_failure', 'block_timeout', "
+                "'log_write_failure') OR (kind = 'health' AND level != 'INFO')) "
+                "GROUP BY source", (day_ago,))
+        }
         pull = self._conn.execute(
             "SELECT kind, level, time_ms, message FROM ops_events "
             "WHERE kind IN ('pull_ok', 'pull_failed', 'pull_stopped') "
@@ -870,11 +881,12 @@ class EventStore:
                 # until the next good run. A hiccup that cost nothing goes
                 # away with it.
                 entry["status"] = "degraded"
-            elif entry.get("block_failures") or entry.get("packet_drops"):
+            elif entry["sensor"] in losing or (check and check["level"] == "WARNING"):
                 # A sensor dropping packets is not healthy. It is inspecting
                 # less traffic than arrives, which is a silent detection gap
                 # -- and the one signal it emits for that was previously
                 # discarded by both mappers.
+                entry["detail"] = losing.get(entry["sensor"], entry["detail"])
                 entry["status"] = "degraded"
             elif check and now_ms - (entry.get("last_event_ms") or 0) > QUIET_AFTER_MS:
                 entry["status"] = "quiet"

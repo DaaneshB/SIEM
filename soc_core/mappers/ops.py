@@ -26,8 +26,8 @@ SOURCE = "ips"
 # WARNING line fell through both -- while this module's own docstring claims
 # "the two mappers partition the log, they don't overlap."
 #
-# That mattered because WARNING has exactly one producer:
-# sniffer.py's "Packet queue full - dropping packet". A sensor shedding
+# That mattered because the one WARNING at the time was sniffer.py's "Packet
+# queue full - dropping packet" (ipsd now has others too). A sensor shedding
 # packets under load therefore reported status: healthy, which is the precise
 # failure this module's header says it exists to prevent -- "a SIEM that
 # can't detect a dead sensor is worse than no SIEM: it shows a reassuring
@@ -45,8 +45,13 @@ def _classify_kind(level: str, message: str) -> str:
     """
     lowered = message.casefold()
 
+    # ipsd's once-a-minute report. First, because it names the mode and the
+    # packets not inspected, and would pass for a startup or a loss below.
+    if lowered.startswith("health: "):
+        return "health"
+
     if level == "WARNING":
-        if "queue full" in lowered or "dropping packet" in lowered:
+        if "queue full" in lowered or "not inspected" in lowered:
             return "packet_drop"
         return "warning"
 

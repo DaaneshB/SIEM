@@ -294,13 +294,24 @@ def main():
         for port, service in sensor["ports"]:
             ok, detail = check_port(port, service) if active else (False, "service not running")
             ports.append({"port": port, "service": service, "ok": ok, "detail": detail})
-        ok = active and all(p["ok"] for p in ports)
+        # A sensor without ports says itself how it is doing. Exit code 1 is
+        # "working, but losing packets": a restart would not help.
+        status = run(*sensor["status"]) if active and sensor.get("status") else None
+        silent = status is not None and status.returncode not in (0, 1)
+        ok = active and not silent and all(p["ok"] for p in ports)
         full = any(connections(p["port"]) >= sensor.get("max_connections", 64)
                    for p in ports if not p["ok"]) if active else False
 
         failures[name] = 0 if ok else failures.get(name, 0) + 1
         restarted = False
-        if failures[name] >= FAILURES_BEFORE_RESTART and not full:
+        # ipsd cannot write its report to a full disk either, and works on.
+        pointless = full
+        if silent:
+            try:
+                pointless = disk_share(sensor["log_dir"]) > 0.98
+            except OSError:
+                pass
+        if failures[name] >= FAILURES_BEFORE_RESTART and not pointless:
             run("systemctl", "reset-failed", sensor["unit"])
             restarted = run("systemctl", "restart", sensor["unit"]).returncode == 0
             failures[name] = 0
@@ -315,6 +326,8 @@ def main():
             entry["disk_used"] = round(disk_share(sensor["log_dir"]), 3)
         except OSError:
             entry["disk_used"] = None
+        if status is not None:
+            entry["report"] = {"code": status.returncode, "text": status.stdout[:300]}
         entry.update(sensor_status(sensor))
         report["sensors"].append(entry)
 

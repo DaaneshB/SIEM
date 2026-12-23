@@ -19,10 +19,10 @@
 #
 # What holds if Cowrie or the listener is taken over: it is an ordinary user,
 # it cannot open any connection (not even to this machine), it can only fill
-# its own disk, and nothing here knows a way to your network. ipsd is the
-# exception: to see packets it needs the right to raw sockets, and packets
-# sent through one pass by the firewall. Its unit refuses the calls that send,
-# which narrows this and does not close it. The SIEM fetches the
+# its own disk, and nothing here knows a way to your network. ipsd opens a raw
+# socket to see packets. In alert mode it can only receive on it and gives up
+# the right to open another; in block mode it keeps that right, and packets
+# sent through a raw socket pass by the firewall. The SIEM fetches the
 # logs from outside, with a key that can only list and read log files.
 #
 # Settings. Those given once are kept in /etc/soc-vps/settings.
@@ -196,6 +196,14 @@ printf '[Journal]\nSystemMaxUse=500M\nForwardToSyslog=no\n' > /etc/systemd/journ
 systemctl restart systemd-journald
 timedatectl set-timezone UTC
 
+if [ "${INSTALL_IPSD}" = yes ]; then
+    # Tried now, while the old sensors still run. Installed beside and renamed
+    # in step 4: a running program cannot be overwritten.
+    install -m 0755 "${SRC}/ipsd/ipsd" /usr/local/bin/ipsd.new
+    [[ "$(/usr/local/bin/ipsd.new status --file /nonexistent 2>&1)" == "no health from ipsd"* ]] \
+        || die "${SRC}/ipsd/ipsd does not start here or is too old (no \`status\`): build it again"
+fi
+
 # ---------------------------------------------------------------------------
 say "2. the real SSH moves to ${ADMIN_SSH_PORT}"
 if ufw status | grep -q '^Status: active'; then
@@ -224,7 +232,7 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 MaxStartups 10:30:60
 CONF
-sshd -t || { undo_sshd; die "the new sshd settings are invalid; sshd was not restarted. At its next start it uses port 22"; }
+sshd -t || { undo_sshd; die "the new sshd settings are invalid; sshd was not restarted.$([ -f "${OURS}" ] || echo " At its next start it uses port 22")"; }
 effective="$(sshd -T)"
 [ "$(grep -c '^port ' <<<"${effective}")" = 1 ] && grep -qx "port ${ADMIN_SSH_PORT}" <<<"${effective}" \
     && grep -qx 'passwordauthentication no' <<<"${effective}" \
@@ -393,8 +401,6 @@ elif [ -f /etc/systemd/system/cowrie.service ]; then
 fi
 
 if [ "${INSTALL_IPSD}" = yes ]; then
-    # Installed beside and renamed: a running program cannot be overwritten.
-    install -m 0755 "${SRC}/ipsd/ipsd" /usr/local/bin/ipsd.new
     mv /usr/local/bin/ipsd.new /usr/local/bin/ipsd
     install -D -m 0644 "${SRC}/ipsd/rules.json" /etc/ipsd/rules.json
     install -m 0644 "${SRC}/ipsd/ipsd.service" /etc/systemd/system/ipsd.service
@@ -405,8 +411,8 @@ if [ "${INSTALL_IPSD}" = yes ]; then
     allow="${allow}${allow:+${peer:+,}}${peer}"
     # Only blocking needs the right to change the firewall.
     caps="CAP_NET_RAW"
-    # Only watching, it has no reason to send. (`write` on a raw socket also
-    # sends and cannot be refused here, since the log needs it.)
+    # Only watching, it has no reason to send. ipsd itself makes its capture
+    # socket receive-only (lockdown.rs); this is a second lock on the same door.
     send="SystemCallFilter=~sendto sendmsg sendmmsg"$'\n'"SystemCallErrorNumber=EPERM"
     if [ "${IPSD_MODE}" = block ]; then
         caps="CAP_NET_RAW CAP_NET_ADMIN"
@@ -426,6 +432,8 @@ Environment=IPS_MODE=${IPSD_MODE}
 Environment=IPS_CONFIRM_BLOCK=1
 Environment=IPS_FIREWALL=ipset
 Environment=IPS_ALLOWED_IPS=${allow}
+# Our listener speaks plain HTTP on 443, so here the web rules can read it.
+Environment=IPS_EXTRA_PORTS=443:80
 # Nothing here receives a push; the SIEM fetches the log.
 Environment=IPS_SIEM_EMIT=0
 Environment=IPS_LOG_FILE=/var/log/ipsd/ips_events.log
@@ -461,7 +469,8 @@ fi
 # ---------------------------------------------------------------------------
 say "5. log rotation, health check, log reader"
 # Renamed, never compressed or copied: the collector follows files by inode.
-# Every run gets its own name, so a flood can rotate many times a day. Nothing
+# Every run gets its own name, so a flood can rotate many times a day. Every 5
+# minutes, because ipsd stops writing alerts at 512 MB per file. Nothing
 # is deleted here: soc-health does that after 30 days and reports it.
 {
     for name in honeypot:honeypot.ndjson ipsd:ips_events.log; do
@@ -498,7 +507,8 @@ ROTATE
 rm -f /etc/logrotate.d/honeypot /etc/logrotate.d/ipsd
 logrotate --debug /etc/logrotate.d/soc-vps >/dev/null 2>&1 || die "logrotate rejects /etc/logrotate.d/soc-vps"
 install -d /etc/systemd/system/logrotate.timer.d
-printf '[Timer]\nOnCalendar=\nOnCalendar=hourly\nRandomizedDelaySec=0\n' > /etc/systemd/system/logrotate.timer.d/hourly.conf
+printf '[Timer]\nOnCalendar=\nOnCalendar=*:0/5\nAccuracySec=10s\nRandomizedDelaySec=0\n' > /etc/systemd/system/logrotate.timer.d/often.conf
+rm -f /etc/systemd/system/logrotate.timer.d/hourly.conf
 
 install -m 0755 "${SRC}"/deploy/vps/soc-{logread,health,selftest} /usr/local/sbin/
 install -d -o root -g socpull -m 2750 /var/log/soc-health
@@ -526,6 +536,8 @@ if cowrie == "yes":
 if ipsd == "yes":
     sensors.append({
         "name": "ipsd", "user": "ipsd", "unit": "ipsd.service", "ports": [],
+        "status": ["/usr/local/bin/ipsd", "status", "--file",
+                   "/var/log/ipsd/ips_events.log.health"],
         "log_dir": "/var/log/ipsd", "rotated": r"ips_events\.log" + stamp})
 # A sensor that is switched off leaves its logs behind, passwords included.
 # Without a unit, soc-health only lets them age, the last live one as well.

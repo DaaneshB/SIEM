@@ -64,6 +64,13 @@ def validate_rules(rules: Iterable[SigmaRule]) -> list[Problem]:
         if action is not None and action not in ("block", "alert"):
             problems.append(Problem(name, "action",
                                     f"x-soc-platform.action must be block or alert, not {action!r}"))
+        for pattern, wanted in rule.pattern_actions.items():
+            if wanted not in ("block", "alert"):
+                problems.append(Problem(name, "action",
+                                        f"pattern_actions[{pattern!r}] must be block or alert, not {wanted!r}"))
+            if pattern not in rule.keywords:
+                problems.append(Problem(name, "action",
+                                        f"pattern_actions names {pattern!r}, which is not one of the rule's keywords"))
 
         if not rule.technique_uid:
             problems.append(Problem(name, "attack", "no attack.tNNNN tag"))

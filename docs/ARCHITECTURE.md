@@ -206,7 +206,7 @@ flowchart LR
     subgraph vps["Disposable cloud VPS — nothing of yours on it"]
         LIS["our listener<br/>80 · 443 · 8080 · 445 · 3389"]
         COW["Cowrie, a fake shell<br/>22 · 23 · 2323"]
-        IPSD["ipsd, alert only<br/>all ports"]
+        IPSD["ipsd, alert only<br/>every port with a rule"]
         HC["health check<br/>every 5 minutes"]
         LOGS["one log disk per sensor"]
         RD["soc-logread<br/>list and read, nothing else"]
@@ -230,8 +230,8 @@ flowchart LR
 ```
 
 Each sensor has its own account, which can answer connections and not open
-one, and its own fixed-size disk. (`ipsd` can still send raw packets; see the
-known limit in RUNBOOK 6b.) Passwords tried at a login are stored as a keyed
+one, and its own fixed-size disk. (`ipsd` could send raw packets in block mode
+only; see the known limit in RUNBOOK 6b.) Passwords tried at a login are stored as a keyed
 code. Those inside a command are removed by pattern, which can miss one.
 
 Usernames tried, commands run and malware URLs fetched all become OCSF
@@ -257,7 +257,7 @@ payload against all 95 patterns at once. Keyword `union select` hits, port 80
 is in the rule's scope, so it returns the rule and the latency it took.
 
 ```python
-{"name": "SQL Injection (Union Based)", "pattern": "union select", "ports": [80, 443]}
+{"name": "SQL Injection (Union Based)", "pattern": "union select", "ports": [80, 3306, 5432, 8080]}
 ```
 
 ### Hop 3 — the sensor decides what to do

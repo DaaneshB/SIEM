@@ -43,7 +43,29 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - A threshold breach stays one finding when a log arrives late: the earlier
   finding is widened, and two that turn out to be one are joined.
 
+- `ipsd` counts every packet it captures by outcome, warns within 5 seconds
+  when it misses any, and writes a `Health:` line a minute. `ipsd status`
+  gives the same with an exit code, and the VPS health check asks it.
+- `ipsd` writes at most 200 alert lines a second and folds repeats into one
+  line a minute with their number, with a share that forged UDP cannot use up
+  (forged TCP can). The log stops taking alerts at 512 MB.
+- Sigma rules can set the action of one pattern (`pattern_actions`).
+
 ### Changed
+- IPS rules are no longer compiled for 443, 636 and 8443, and on 22 only the
+  SSH banner rules remain. `'--`, `|id` and `;id` alert and never block. The
+  honeypot's 443 is plain HTTP, so the deploy script adds it back there with
+  `IPS_EXTRA_PORTS=443:80`. A setting that copies from 443 or 8443, such as
+  `3000:443`, must now copy from 80.
+- **Upgrading a block-mode `ipsd`:** `ipsd.service` no longer grants
+  `CAP_NET_ADMIN` by default. Add it to both capability lines, or ipsd refuses
+  to start and systemd retries every 5 seconds; `journalctl -u ipsd` says why
+  (the VPS deploy script does it).
+- A sensor that dropped packets or failed to block is `degraded` for a day,
+  not for as long as the record is kept, and the detail says what it lost.
+- IPS: one worker by default (was 2). An unknown rule action or a bad
+  `SOC_INGEST_PORT` stops both sensors at startup instead of being ignored.
+- `ipsd` parses and matches a benign request about 6 times faster.
 - `deploy/honeypot-vps.sh` is rewritten: Ubuntu 24.04 only, checks before it
   changes anything, safe to run again, `ADMIN_CIDR` and a separate `PULL_KEY`
   required, admin SSH on 62222 (was 2222), a fixed-size disk per sensor, a
@@ -53,12 +75,16 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 
 ### Security
 - The sensor accounts cannot open a connection, loopback and DNS included.
-  ipsd has no right to change the firewall in alert mode, but its right to raw
-  sockets still lets it send packets if it is taken over (RUNBOOK §6b).
+  ipsd in alert mode gives up its network rights once the capture is open and
+  its capture socket can only receive (RUNBOOK §6b).
 - Usernames that do not look like account names are stored as a code: bots
   often send the password in that field.
 
 ### Fixed
+- `ipsd` kept running when a worker, blocker or SIEM thread died. It now stops
+  with exit code 3 and is restarted.
+- `ipsd` did not see VLAN-tagged frames or IPv6 packets with extension
+  headers, and did not say that it skips later fragments.
 - ipsd on the VPS watched the loopback interface; it now gets the public one.
 - A second run of the deploy script stopped at the port 22 check.
 - An attack lasting over a day was a new threshold finding on every run.

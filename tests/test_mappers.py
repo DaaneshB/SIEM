@@ -1,6 +1,7 @@
 """Mapper tests: real log lines from both projects in, valid OCSF out."""
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -280,3 +281,40 @@ def test_a_dropped_packet_warning_reaches_the_ops_table():
     assert record is not None, "WARNING fell through both mappers"
     assert record["kind"] == "packet_drop"
     assert record["level"] == "WARNING"
+
+
+def _ipsd(level: str, message: str) -> str:
+    return f"[2026-12-23 03:00:00.000] [{level}] {message}"
+
+
+def test_ipsd_health_and_loss_lines_get_their_own_kinds():
+    """The health line names a mode and packets not inspected. Read as a
+    startup it would count a restart every minute, and as a loss it would
+    mark a healthy sensor degraded for good."""
+    from soc_core.mappers import ops as ops_mapper
+
+    health = ("Health: {}; mode alert on eth0; rules 112 (af6c5a70cf83d440); captured 9, "
+              "inspected 4, empty 5, other 0, waiting 0; not inspected: kernel 0, queue 0, "
+              "panics 0, fragments 0, unparsed 0; alerts written 1, folded 0, untold 0; log "
+              "lines lost 0; SIEM dropped 0; blocked 0; up 60s")
+    lost = "NOT INSPECTED: 12 packet(s) (since the start: kernel 0, queue 12, panics 0)"
+    for level, message, kind in (
+            ("INFO", health.format("ok"), "health"),
+            ("WARNING", health.format("12 packet(s) not inspected"), "health"),
+            ("WARNING", lost, "packet_drop"),
+            ("ERROR", "Log file is at its limit of 512 MB; alerts are not written until it is "
+                      "rotated", "log_write_failure"),
+            ("INFO", "Mode: alert | Threshold: 5 hits in 60s | Workers: 1", "startup")):
+        record = ops_mapper.map_line(_ipsd(level, message))
+        assert record is not None and record["kind"] == kind, message
+
+
+def test_a_folded_ipsd_alert_is_a_finding_like_any_other():
+    line = _ipsd("ALERT", "Detected SQL Injection (Union Based) from 192.0.2.9:80, 990 more since "
+                          "the last line | SRC_IP: 192.0.2.9 | ATTACK: SQL Injection (Union Based)"
+                          " | PORT: 80")
+    event = ips.map_line(line)
+    assert event is not None
+    text = json.dumps(event)
+    assert "192.0.2.9" in text and "990 more" in text
+
