@@ -23,6 +23,47 @@ release in a sequence -- see [0.4.0](#040) for why that number.
 
 ## [Unreleased]
 
+Honeypot revamp: Cowrie, a collector that loses nothing quietly, and a
+deploy script tested end to end (in a systemd container, not yet on a VPS).
+
+### Added
+- Cowrie answers on 22, 23 and 2323 (`deploy/cowrie/`, pinned by hash). Its
+  log becomes events through `soc_core/mappers/cowrie.py`, with five new
+  attack classes and four rules for shell commands (`rules/shell_*.yml`).
+- `soc-ingest collect` fetches every VPS log by inode through any number of
+  rotations, works off a backlog over several runs and reports what was lost.
+  `soc-ingest check-vps` attacks every port once and looks for the records.
+- The VPS checks every sensor for a real reply every 5 minutes and restarts a
+  frozen one. Sensor health tells `down`, `unreachable` and `quiet` from
+  `stale`; the limit is 15 minutes (was 5).
+- Passwords are stored as a keyed code (`soc_core/credhash.py`), so one list
+  used from many addresses is visible without keeping any password.
+- `collect --keep-days N` deletes older events, from every source. Off unless
+  given; the compose puller uses 90 days.
+- A threshold breach stays one finding when a log arrives late: the earlier
+  finding is widened, and two that turn out to be one are joined.
+
+### Changed
+- `deploy/honeypot-vps.sh` is rewritten: Ubuntu 24.04 only, checks before it
+  changes anything, safe to run again, `ADMIN_CIDR` and a separate `PULL_KEY`
+  required, admin SSH on 62222 (was 2222), a fixed-size disk per sensor, a
+  self-test at the end.
+- The pull key can only list and read log files (`deploy/vps/soc-logread`).
+- Honeypot web events carry the port they came in on.
+
+### Security
+- The sensor accounts cannot open a connection, loopback and DNS included.
+  ipsd has no right to change the firewall in alert mode, but its right to raw
+  sockets still lets it send packets if it is taken over (RUNBOOK §6b).
+- Usernames that do not look like account names are stored as a code: bots
+  often send the password in that field.
+
+### Fixed
+- ipsd on the VPS watched the loopback interface; it now gets the public one.
+- A second run of the deploy script stopped at the port 22 check.
+- An attack lasting over a day was a new threshold finding on every run.
+- Two honeypot connections in one millisecond were stored as one.
+
 Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
 
 ### Security

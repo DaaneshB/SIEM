@@ -219,7 +219,7 @@ every SIEM query is "X, recently".
 
 ## 7. The attack taxonomy
 
-11 classes plus `unclassified`. Full table in `WEEK1_PLAN.md` §3; the
+16 classes plus `unclassified`. Full table in `WEEK1_PLAN.md` §3; the
 authoritative source is `soc_core/taxonomy.py`.
 
 Alias lookup is case- and whitespace-insensitive, so a cosmetic rule rename
@@ -298,8 +298,11 @@ because it shows a reassuring zero.
 | Status | Meaning |
 |---|---|
 | `healthy` | reported within the window, no block failures |
-| `degraded` | reporting, but has block failures |
-| `stale` | silent longer than `SOC_SENSOR_STALE_SECONDS` (default 300) |
+| `degraded` | reporting, but has block failures; for the collector: records lost in the last day, or a run cut short |
+| `down` | the VPS's own check of this sensor failed; for the collector: something on this computer stops it |
+| `unreachable` | the last collector run could not reach the VPS |
+| `quiet` | the VPS check passes, but no traffic for 12 hours |
+| `stale` | silent longer than `SOC_SENSOR_STALE_SECONDS` (default 900) |
 | `unknown` | never reported |
 
 `last_seen_ms` takes the newest of a sensor's detections *and* its ops lines.

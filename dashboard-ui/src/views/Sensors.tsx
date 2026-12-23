@@ -9,6 +9,9 @@ const TONE: Record<SensorHealth["status"], string> = {
   healthy: "bg-ok/10 text-ok",
   degraded: "bg-warn/10 text-warn",
   stale: "bg-danger/10 text-danger",
+  down: "bg-danger/10 text-danger",
+  unreachable: "bg-danger/10 text-danger",
+  quiet: "bg-warn/10 text-warn",
   unknown: "bg-faint/10 text-faint",
 };
 

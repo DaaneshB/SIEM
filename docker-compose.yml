@@ -147,8 +147,13 @@ services:
       # Checked by pull-loop.sh, not here: a `:?` here would stop the default
       # `docker compose up`, which does not start this service, too.
       SOC_PULL_HOST: ${SOC_PULL_HOST:-}
-      SOC_PULL_SSH_PORT: ${SOC_PULL_SSH_PORT:-2222}
+      SOC_PULL_SSH_PORT: ${SOC_PULL_SSH_PORT:-62222}
       SOC_PULL_INTERVAL: ${SOC_PULL_INTERVAL:-300}
+      # Events older than this are deleted, from every source in this store.
+      # 0 keeps everything.
+      SOC_KEEP_DAYS: ${SOC_KEEP_DAYS:-90}
+      # On the volume: a new key would make old and new password codes differ.
+      SOC_CREDENTIAL_KEY_FILE: /var/lib/soc/credential-hash.key
     secrets:
       - vps_key
       - vps_known_hosts
@@ -177,7 +182,7 @@ services:
 secrets:
   vps_key:
     file: ${SOC_PULL_KEY_FILE:-./.secrets/vps_key}
-  # Optional: `ssh-keyscan -p 2222 <vps>` output, checked against the
+  # Optional: `ssh-keyscan -p 62222 <vps>` output, checked against the
   # fingerprints deploy/honeypot-vps.sh printed. Empty file = trust on first use.
   vps_known_hosts:
     file: ${SOC_PULL_KNOWN_HOSTS:-./.secrets/vps_known_hosts}

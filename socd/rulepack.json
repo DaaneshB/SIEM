@@ -1,6 +1,6 @@
 {
   "attack_version": "17.1",
-  "generated_from": "19 Sigma rules",
+  "generated_from": "23 Sigma rules",
   "label_aliases": {
     "automated scanner": "scanner",
     "automated scanner payload signature": "scanner",
@@ -47,6 +47,10 @@
     "rdp scanner cookie": "network_discovery",
     "remote code execution (log4j)": "exploit_public_app",
     "remote file inclusion by host shape": "file_inclusion",
+    "shell cryptomining": "cryptomining",
+    "shell download and run": "tool_transfer",
+    "shell password change": "account_change",
+    "shell ssh key planting": "ssh_key_persistence",
     "sql injection": "sqli",
     "sql injection (boolean blind)": "sqli",
     "sql injection (comment-based)": "sqli",
@@ -591,6 +595,12 @@
     }
   ],
   "taxonomy": {
+    "account_change": {
+      "label": "Password Change",
+      "severity_id": 4,
+      "tactic_uid": "TA0003",
+      "technique_uid": "T1098"
+    },
     "brute_force": {
       "label": "Brute Force",
       "severity_id": 3,
@@ -608,6 +618,12 @@
       "severity_id": 4,
       "tactic_uid": "TA0006",
       "technique_uid": "T1552.001"
+    },
+    "cryptomining": {
+      "label": "Cryptomining",
+      "severity_id": 4,
+      "tactic_uid": "TA0040",
+      "technique_uid": "T1496"
     },
     "exploit_public_app": {
       "label": "Public Application Exploitation",
@@ -639,11 +655,29 @@
       "tactic_uid": "TA0043",
       "technique_uid": "T1595.002"
     },
+    "shell_command": {
+      "label": "Shell Command",
+      "severity_id": 3,
+      "tactic_uid": "TA0002",
+      "technique_uid": "T1059.004"
+    },
     "sqli": {
       "label": "SQL Injection",
       "severity_id": 4,
       "tactic_uid": "TA0001",
       "technique_uid": "T1190"
+    },
+    "ssh_key_persistence": {
+      "label": "SSH Key Planting",
+      "severity_id": 4,
+      "tactic_uid": "TA0003",
+      "technique_uid": "T1098.004"
+    },
+    "tool_transfer": {
+      "label": "Malware Download",
+      "severity_id": 4,
+      "tactic_uid": "TA0011",
+      "technique_uid": "T1105"
     },
     "unclassified": {
       "label": "Unclassified Detection",

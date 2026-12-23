@@ -13,6 +13,7 @@ from soc_core.detect.threshold import (
     ThresholdSpec,
     evaluate_threshold,
     hit_to_finding,
+    store_hits,
     is_threshold_rule,
     run_thresholds,
 )
@@ -369,3 +370,39 @@ def test_breaches_helper_edges():
     # Slow lead-in is not counted into the breach.
     assert _breaches([0, 900, 1800, 1801, 1802], 3, 1000) == [(4, 900, 1802)]
     assert _breaches([0, 1500, 3000, 3001, 3002], 3, 1000) == [(3, 3000, 3002)]
+
+
+def test_a_late_log_widens_a_finding_instead_of_adding_one(store, brute_force):
+    """One sensor's log can arrive after another's. Events before a reported
+    burst, or between two of them, used to leave the old findings behind."""
+    base = 1_780_000_000_000
+    ip = "198.51.100.22"
+
+    def findings():
+        store_hits(store, evaluate_threshold(store, brute_force))
+        found = store.query(source="correlation")
+        return sorted((e["start_time"] - base, e["end_time"] - base, e["count"],
+                       e["metadata"]["uid"]) for e in found)
+
+    _seed(store, ip=ip, count=10, spacing_ms=1000, start_ms=base + 100_000)
+    [(_, _, _, uid)] = findings()
+    _seed(store, ip=ip, count=10, spacing_ms=1000, start_ms=base + 300_000)
+    assert len(findings()) == 2
+    _seed(store, ip=ip, count=5, spacing_ms=10_000, start_ms=base + 50_000)
+    assert findings()[0] == (50_000, 109_000, 15, uid)
+    _seed(store, ip=ip, count=20, spacing_ms=10_000, start_ms=base + 110_000)
+    assert findings() == [(50_000, 309_000, 45, uid)]
+    assert findings() == [(50_000, 309_000, 45, uid)], "not stable"
+
+
+def test_overlapping_findings_of_an_older_version_are_not_added_up(store, brute_force):
+    base = 1_780_000_000_000
+    _seed(store, ip="198.51.100.23", count=50, spacing_ms=1000, start_ms=base)
+    [hit] = evaluate_threshold(store, brute_force)
+    store.upsert(hit_to_finding(hit))
+    hit.first_ms, hit.count, hit.finding_uid = base + 5000, 45, "older"
+    store.upsert(hit_to_finding(hit))
+    for _ in range(2):
+        store_hits(store, evaluate_threshold(store, brute_force))
+        [finding] = store.query(source="correlation")
+        assert (finding["count"], finding["start_time"]) == (50, base)

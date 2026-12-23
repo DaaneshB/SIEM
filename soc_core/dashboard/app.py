@@ -104,7 +104,7 @@ from soc_core.store.sqlite_store import SCHEMA_VERSION
 DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
 PORT = int(os.environ.get("SOC_DASHBOARD_PORT", "5100"))
 HOST = os.environ.get("SOC_DASHBOARD_HOST", "127.0.0.1")
-STALE_AFTER = int(os.environ.get("SOC_SENSOR_STALE_SECONDS", "300"))
+STALE_AFTER = int(os.environ.get("SOC_SENSOR_STALE_SECONDS", "900"))
 
 #: Shared bearer token, or "" for none. Read once at import; the tests set
 #: the module attribute directly rather than the environment.

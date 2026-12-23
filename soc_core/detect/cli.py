@@ -23,7 +23,7 @@ from soc_core.detect.compile.labctl_py import render_labctl_py
 from soc_core.detect.compile.rulepack import render_rulepack
 from soc_core.detect.evaluate import matches
 from soc_core.detect.sigma import RULES_DIR, SigmaError, load_rules
-from soc_core.detect.threshold import hit_to_finding, is_threshold_rule, run_thresholds
+from soc_core.detect.threshold import is_threshold_rule, run_thresholds, store_hits
 from soc_core.detect.validate import coverage, cross_check, run_tests, validate_rules
 from soc_core.version import __version__
 
@@ -257,7 +257,7 @@ def cmd_thresholds(args: argparse.Namespace) -> int:
     with EventStore(args.db) as store:
         hits = run_thresholds(store, rules)
         if args.write:
-            outcomes = [store.upsert(hit_to_finding(h)) for h in hits]
+            outcomes = store_hits(store, hits)
             print(f"{outcomes.count('inserted')} new and "
                   f"{outcomes.count('updated')} updated correlation finding(s) "
                   f"written to {args.db}")

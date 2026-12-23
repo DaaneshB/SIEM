@@ -1,1 +1,3 @@
 *.sh text eol=lf
+# Copied to Linux from Windows; some have no extension.
+deploy/** text eol=lf

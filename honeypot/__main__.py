@@ -12,6 +12,7 @@ about is the mistake this whole design exists to avoid.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -19,6 +20,8 @@ import sys
 import time
 
 from honeypot.service import DEFAULT_PORTS, Honeypot
+
+_log = logging.getLogger("honeypot")
 
 
 def _configure_logging() -> None:
@@ -68,6 +71,17 @@ def _parse_ports(spec: str) -> list[tuple[int, str]]:
     return out
 
 
+def _write_status(path: str, totals: dict[str, int]) -> None:
+    """Replace the status file. A failure is logged: it must not stop the
+    listeners."""
+    try:
+        with open(path + ".new", "w", encoding="utf-8") as handle:
+            json.dump(totals, handle)
+        os.replace(path + ".new", path)
+    except OSError as exc:
+        _log.error("could not write the status file: %s", exc.strerror)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="honeypot", description=__doc__,
@@ -82,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
                              "is intentional, see the module docstring)")
     parser.add_argument("--status-interval", type=float, default=300.0,
                         help="seconds between status lines (0 to disable)")
+    parser.add_argument("--status-file", default=None,
+                        help="also keep the counters in this file, as JSON, "
+                             "for the VPS health check")
     args = parser.parse_args(argv)
     _configure_logging()
 
@@ -117,9 +134,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     last = time.monotonic()
+    last_file = None
     try:
         while not stopping["now"]:
             time.sleep(0.5)
+            if args.status_file and (
+                    last_file is None or time.monotonic() - last_file >= 60):
+                last_file = time.monotonic()
+                _write_status(args.status_file, honeypot.totals())
             if args.status_interval and (
                     time.monotonic() - last >= args.status_interval):
                 last = time.monotonic()

@@ -124,7 +124,8 @@ def _sigma_rules() -> Optional[list[Any]]:
     try:
         from soc_core.detect import load_rules
 
-        _SIGMA_RULES = load_rules()
+        # Command rules read a shell command line, which no web request has.
+        _SIGMA_RULES = [r for r in load_rules() if r.custom.get("kind") != "command"]
         SIGNATURES_SOURCE = "sigma"
     except Exception:  # noqa: BLE001 - missing PyYAML or rules dir, both survivable
         _SIGMA_RULES = None

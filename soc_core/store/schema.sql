@@ -91,6 +91,8 @@ CREATE INDEX IF NOT EXISTS idx_events_alert_time  ON events (is_alert, time_ms D
 -- nothing erroring. A column change goes in _MIGRATIONS in
 -- sqlite_store.py, against a bumped SCHEMA_VERSION, as well as here.
 CREATE INDEX IF NOT EXISTS idx_events_source_alert ON events (source, time_ms, is_alert);
+-- Per-port totals: Cowrie and our own listener are one source on six ports.
+CREATE INDEX IF NOT EXISTS idx_events_source_port  ON events (source, dst_port, time_ms, is_alert);
 CREATE INDEX IF NOT EXISTS idx_events_class        ON events (class_uid);
 CREATE INDEX IF NOT EXISTS idx_events_attack_matrix
     ON events (technique_uid, tactic_uid, attack_class, is_alert, severity_id);

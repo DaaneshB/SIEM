@@ -1,0 +1,39 @@
+title: Shell Cryptomining
+id: 5f1a2b30-0023-4c00-9a01-soc0000000023
+status: experimental
+description: >
+  A shell command that starts, configures or looks for cryptocurrency mining
+  software, including bots that search for a rival miner before installing.
+references:
+  - https://attack.mitre.org/techniques/T1496/
+author: DaaneshB
+date: 2026/12/23
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  mining:
+    CommandLine|re: '(\bxmrig|\bcpuminer|\bminerd\b|\bkdevtmpfsi\b|\bkinsing\b|stratum\+(tcp|ssl)://|--donate-level|\bnanominer\b|\bt-rex\b.{0,200}-a\s|\[[Mm]{1,2}\]iner\b|\b(grep|pgrep|pkill|killall)\b[^;|&\n]{0,200}\bminer\b|(\./|/)([a-z0-9]{1,20}[-_])?miner\b)'
+  condition: mining
+falsepositives:
+  - None expected on a honeypot.
+level: high
+tags:
+  - attack.t1496
+  - attack.ta0040
+x-soc-platform:
+  attack_class: cryptomining
+  kind: command
+  targets: []
+  ports: []
+  legacy_rule_names: {}
+  tests:
+    positive:
+      - "./xmrig -o stratum+tcp://198.51.100.9:3333 -u wallet"
+      - "ps | grep '[Mm]iner'"
+      - "pkill -9 kinsing; pkill -9 kdevtmpfsi"
+    negative:
+      - "nproc"
+      - "cd examiner"
+      - "cat /proc/cpuinfo | grep name | wc -l"
+      - "free -m"

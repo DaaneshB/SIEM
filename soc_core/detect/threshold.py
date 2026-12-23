@@ -76,6 +76,10 @@ class ThresholdHit:
     window_seconds: int
     first_ms: int
     last_ms: int
+    #: The finding this breach continues, if one was reported before.
+    finding_uid: Optional[str] = None
+    #: Other reported findings that turned out to be the same breach.
+    absorbed: tuple[str, ...] = ()
 
     @property
     def span_text(self) -> str:
@@ -123,11 +127,32 @@ def _breaches(times: list[int], count: int, window_ms: int) -> list[tuple[int, i
     return out
 
 
+def _joined_count(times: list[int], known: list[tuple[int, int, int, str]],
+                  first_ms: int, last_ms: int) -> int:
+    """Events in a breach together with the findings it continues."""
+    start = min(first_ms, known[0][0])
+    end = max(last_ms, *(r[1] for r in known))
+    if start >= times[0]:
+        # All of it is in view, so count it.
+        return sum(start <= t <= end for t in times)
+    # The beginning is older than the lookback. Take the reported counts for
+    # it, once where they overlap, and add what none of them covers.
+    total, covered, largest = 0, -1, 0
+    for a, b, n, _ in known:
+        if a > covered:
+            total, largest = total + largest, 0
+        largest, covered = max(largest, n), max(covered, b)
+    return total + largest + sum(
+        first_ms <= t <= last_ms and not any(a <= t <= b for a, b, _, _ in known)
+        for t in times)
+
+
 def is_threshold_rule(rule: SigmaRule) -> bool:
     return rule.custom.get("kind") == "threshold"
 
 
-def evaluate_threshold(store: Any, rule: SigmaRule) -> list[ThresholdHit]:
+def evaluate_threshold(store: Any, rule: SigmaRule,
+                       lookback_seconds: Optional[int] = None) -> list[ThresholdHit]:
     """Find every group that breached this rule's threshold.
 
     Implemented as a sliding window over *event time*, not wall clock: a
@@ -157,13 +182,26 @@ def evaluate_threshold(store: Any, rule: SigmaRule) -> list[ThresholdHit]:
     if scope:
         raise ValueError(f"{rule.title}: unsupported threshold scope keys {sorted(scope)}")
 
-    rows = store.threshold_candidates(field=spec.field, **filters)
+    rows = store.threshold_candidates(
+        field=spec.field, lookback_seconds=lookback_seconds, **filters)
 
     hits: list[ThresholdHit] = []
     window_ms = spec.window_seconds * 1000
     for value, times in rows.items():
         times.sort()
-        for count, first_ms, last_ms in _breaches(times, spec.count, window_ms):
+        breaches = _breaches(times, spec.count, window_ms)
+        reported = (store.correlation_periods(rule.title, value, breaches[0][1])
+                    if breaches and spec.field == "src_ip" else [])
+        for count, first_ms, last_ms in breaches:
+            # The same breach can look different on the next run: longer than
+            # the lookback, so it seems to start later, or completed by a log
+            # that arrived late, so it starts earlier or joins two into one.
+            # Whatever was reported about any part of it is continued.
+            known = [r for r in reported if r[0] <= last_ms and r[1] >= first_ms]
+            if known:
+                count = max(count, _joined_count(times, known, first_ms, last_ms))
+                first_ms = min(first_ms, known[0][0])
+                last_ms = max(last_ms, *(r[1] for r in known))
             hits.append(ThresholdHit(
                 rule_title=rule.title,
                 rule_id=rule.id,
@@ -174,6 +212,8 @@ def evaluate_threshold(store: Any, rule: SigmaRule) -> list[ThresholdHit]:
                 window_seconds=spec.window_seconds,
                 first_ms=first_ms,
                 last_ms=last_ms,
+                finding_uid=known[0][3] if known else None,
+                absorbed=tuple(r[3] for r in known[1:]),
             ))
     return sorted(hits, key=lambda h: -h.count)
 
@@ -193,10 +233,8 @@ def hit_to_finding(hit: ThresholdHit) -> dict[str, Any]:
         # Keyed on where the breach began, not where it has got to: a burst
         # that is still growing is the same finding on the next run, updated
         # in place (EventStore.upsert), not a new one each time.
-        # KNOWN LIMITATION: a breach that outlasts the store's lookback, or
-        # that an earlier event reaches late, begins somewhere else on the
-        # next run and is then a second finding.
-        finding_uid=event_uid(
+        # `evaluate_threshold` looks up the finding when the beginning moved.
+        finding_uid=hit.finding_uid or event_uid(
             "threshold", f"{hit.rule_id}|{hit.value}", hit.first_ms
         ),
         title=title,
@@ -234,9 +272,22 @@ def hit_to_finding(hit: ThresholdHit) -> dict[str, Any]:
     return event
 
 
-def run_thresholds(store: Any, rules: Iterable[SigmaRule]) -> list[ThresholdHit]:
+def store_hits(store: Any, hits: Iterable[ThresholdHit]) -> list[str]:
+    """Write each breach as its one finding. Returns what happened to each:
+    "inserted", "updated" or "unchanged"."""
+    outcomes = []
+    for hit in hits:
+        outcomes.append(store.upsert(hit_to_finding(hit)))
+        store.delete_findings(hit.absorbed)
+    return outcomes
+
+
+def run_thresholds(store: Any, rules: Iterable[SigmaRule],
+                   lookback_seconds: Optional[int] = None) -> list[ThresholdHit]:
+    """Evaluate every threshold rule. `lookback_seconds` defaults to the
+    store's; a collector that just stored an old backlog passes more."""
     hits: list[ThresholdHit] = []
     for rule in rules:
         if is_threshold_rule(rule):
-            hits.extend(evaluate_threshold(store, rule))
+            hits.extend(evaluate_threshold(store, rule, lookback_seconds))
     return hits

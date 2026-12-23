@@ -55,7 +55,7 @@ export interface Correlation {
 
 export interface SensorHealth {
   sensor: string;
-  status: "healthy" | "degraded" | "stale" | "unknown";
+  status: "healthy" | "degraded" | "stale" | "unknown" | "down" | "unreachable" | "quiet";
   last_event_ms: number | null;
   last_ops_ms: number | null;
   silent_seconds: number | null;

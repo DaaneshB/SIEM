@@ -31,3 +31,13 @@ def store(tmp_path):
 
     with EventStore(str(tmp_path / "events.db")) as s:
         yield s
+
+
+@pytest.fixture(autouse=True)
+def _credential_key(tmp_path_factory, monkeypatch):
+    """Keep the password-code key out of the real home folder."""
+    from soc_core import credhash
+
+    monkeypatch.setenv("SOC_CREDENTIAL_KEY_FILE",
+                       str(tmp_path_factory.getbasetemp() / "credential-hash.key"))
+    credhash.reset_cache()

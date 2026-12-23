@@ -1,409 +1,690 @@
 #!/usr/bin/env bash
-# Build a honeypot VPS from a fresh Ubuntu/Debian image.
+# Turn a fresh Ubuntu 24.04 VPS into the honeypot. Run it again at any time to
+# change a setting or install new code; it ends in the same state.
 #
-#   scp -r honeypot deploy root@<vps>:/opt/
-#   ssh root@<vps> 'bash /opt/deploy/honeypot-vps.sh'
+# RUNBOOK.md, step 6b, has the commands to build ipsd, copy the files and run
+# this. In short, as root on the VPS:
 #
-# With the IPS in front (step 7), also copy a Linux ipsd binary and its rules:
+#   ADMIN_CIDR=198.51.100.7/32 PULL_KEY="$(cat pull_key.pub)" \
+#       bash soc/deploy/honeypot-vps.sh
 #
-#   docker build -t ipsd -f IPS/ipsd/Dockerfile IPS          # on your machine
-#   docker create --name ipsd-x ipsd && docker cp ipsd-x:/usr/local/bin/ipsd ./ipsd
-#   docker rm ipsd-x
-#   ssh root@<vps> mkdir -p /opt/ipsd
-#   scp ipsd IPS/Configurations/rules.json IPS/ipsd/deploy/ipsd.service root@<vps>:/opt/ipsd/
+# Use a DISPOSABLE box: nothing of yours on it, and rebuilt without regret.
 #
-# Rerunnable: every step is idempotent and the services are restarted at the
-# end of each run, so a redeploy picks up new code and unit changes.
+# What faces the internet, and as whom:
 #
-# Run this on a DISPOSABLE box. Nothing of yours should be on it, and you
-# should be willing to destroy and rebuild it at any moment. That is not a
-# precaution against this script being wrong -- it is the operating model.
+#   22, 23, 2323              Cowrie, user cowrie     (fake SSH and Telnet)
+#   80, 443, 8080, 445, 3389  our listener, user honeypot
+#   everything, read-only     ipsd, user ipsd         (watches, alerts)
+#   62222                     the real SSH, from ADMIN_CIDR only
 #
-# What it does, and the order matters:
+# What holds if Cowrie or the listener is taken over: it is an ordinary user,
+# it cannot open any connection (not even to this machine), it can only fill
+# its own disk, and nothing here knows a way to your network. ipsd is the
+# exception: to see packets it needs the right to raw sockets, and packets
+# sent through one pass by the firewall. Its unit refuses the calls that send,
+# which narrows this and does not close it. The SIEM fetches the
+# logs from outside, with a key that can only list and read log files.
 #
-#   1. Moves sshd to 2222 FIRST, before anything listens on 22, so your
-#      administrative access and the honeypot's SSH listener never contend.
-#      Getting this backwards locks you out of the box.
-#   2. Creates an unprivileged user to run the listeners.
-#   3. Grants that user the ability to bind ports below 1024 via an ambient
-#      capability in the unit -- not by running as root. A process reading
-#      attacker-controlled bytes on a public IP does not get to be root.
-#   4. Installs a systemd unit with the kernel-level restrictions systemd
-#      can enforce: no new privileges, a private /tmp, a read-only system,
-#      and a write path limited to the log directory.
-#   5. Rejects every NEW outbound connection the service account makes, so
-#      a compromise of the listener cannot trivially become someone else's
-#      problem. Replies to inbound connections are unaffected; the rest of
-#      the box (apt, NTP, DNS) can still reach out. See step 4b.
-#
-#   7. Installs ipsd in front of the listeners (alert mode), when a binary
-#      was copied to ${IPSD_DIR}. Its log lands under /var/log/ipsd, where
-#      `soc-ingest pull --source ips` reads it.
-#   8. Creates `socpull`, the read-only account the SIEM pulls as: in the
-#      log groups, no root, and `restrict` on its key (no forwarding, no pty).
-#
-# It does NOT install anything that reaches your home network. The honeypot
-# holds no key, no tunnel and no credential. The SIEM pulls from it.
-#
-# Settings (environment):
-#   ADMIN_CIDR     who may reach admin ssh, e.g. 198.51.100.7/32. Default:
-#                  anyone (key-only). Strongly recommended.
-#   INSTALL_IPSD   auto (default: if ${IPSD_DIR}/ipsd exists) | yes | no
-#   IPSD_MODE      alert (default) | block
-#   PULL_USER      socpull
+# Settings. Those given once are kept in /etc/soc-vps/settings.
+#   ADMIN_CIDR     required. Who may reach the real SSH, e.g.
+#                  198.51.100.7/32. "any" leaves it open to everyone.
+#   PULL_KEY       required. The public key the SIEM fetches logs with. Not
+#                  your admin key.
+#   ADMIN_SSH_PORT 62222
+#   INSTALL_COWRIE yes | no (then our own listener answers on 22 and 23)
+#   INSTALL_IPSD   yes | no
+#   IPSD_MODE      alert | block (block needs ADMIN_CIDR other than "any")
+#   DISK_GB        "honeypot:4 cowrie:8 ipsd:4". Only used when created.
+#   CPU_PERCENT    50. Limit for all sensors together, 100 is one core. Some
+#                  providers flag machines that are busy for long.
+#   EGRESS_TARGET  1.1.1.1:443. Not kept. What the self-test calls to prove
+#                  that root can reach the internet and the sensors cannot.
 set -euo pipefail
+umask 022
 
-HONEYPOT_USER="${HONEYPOT_USER:-honeypot}"
-HONEYPOT_DIR="${HONEYPOT_DIR:-/opt/honeypot}"
-LOG_DIR="${LOG_DIR:-/var/log/honeypot}"
-ADMIN_SSH_PORT="${ADMIN_SSH_PORT:-2222}"
-PORTS="${PORTS:-22:ssh,23:telnet,80:http,443:https,445:smb,3389:rdp}"
-ADMIN_CIDR="${ADMIN_CIDR:-}"
-IPSD_DIR="${IPSD_DIR:-/opt/ipsd}"
-INSTALL_IPSD="${INSTALL_IPSD:-auto}"
-IPSD_MODE="${IPSD_MODE:-alert}"
-PULL_USER="${PULL_USER:-socpull}"
-# The address this script is being run from. Allowlisted in the IPS, so a
-# block can never take out the session that deployed it.
-# Empty when there is no SSH session: a provider console, or sudo, which
-# drops SSH_CLIENT.
-DEPLOY_PEER="${SSH_CLIENT:-}"
-DEPLOY_PEER="${DEPLOY_PEER%% *}"
-
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SETTINGS=/etc/soc-vps/settings
+# Your own way in. Used before sshd moves and again in the final rules.
+allow_admin() {
+    if [ "${ADMIN_CIDR}" = any ]; then
+        ufw allow in "${ADMIN_SSH_PORT}/tcp" >/dev/null
+    else
+        ufw allow in from "${ADMIN_CIDR}" to any port "${ADMIN_SSH_PORT}" proto tcp >/dev/null
+    fi
+}
 say() { printf '\n== %s\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+# Set while the sensors are stopped.
+OFF=""
+die() { printf '\nSTOPPED: %s\n%s' "$*" "${OFF}" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+trap 'printf "STOPPED at line %s. Fix the cause and run this again.\n%s" "${LINENO}" "${OFF}" >&2' ERR
 
-listening_on() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
+# ---------------------------------------------------------------------------
+say "0. checks, before anything changes"
+[ "$(id -u)" -eq 0 ] || die "run as root"
+. /etc/os-release
+[ "${ID}:${VERSION_ID}" = "ubuntu:24.04" ] || die "needs Ubuntu 24.04, this is ${PRETTY_NAME}"
 
-say "1. moving sshd to ${ADMIN_SSH_PORT} before anything claims port 22"
-# Password auth is about to be disabled. Without a key already installed that
-# is a lockout, so refuse rather than find out from the next login attempt.
-if [ ! -s /root/.ssh/authorized_keys ]; then
-    echo "   /root/.ssh/authorized_keys is empty or missing." >&2
-    echo "   Install your public key first (ssh-copy-id root@<vps>), then rerun." >&2
-    exit 1
-fi
-# Settings go in a drop-in that sorts first, not at the end of sshd_config.
-# sshd keeps the FIRST value it reads for most keywords, and Debian/Ubuntu
-# read sshd_config.d/*.conf from an Include at the top of the file -- so a
-# cloud image's 50-cloud-init.conf saying "PasswordAuthentication yes" beat
-# the line this script used to append, silently leaving passwords enabled.
-DROPIN=/etc/ssh/sshd_config.d/00-honeypot-admin.conf
-if grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
-    SSHD_TARGET="${DROPIN}"
-    install -d -m 0755 /etc/ssh/sshd_config.d
+# Its lines only set what the environment does not.
+# shellcheck source=/dev/null
+if [ -f "${SETTINGS}" ]; then . "${SETTINGS}"; fi
+# Not set on the provider's console or under sudo.
+: "${SSH_CLIENT:=}"
+: "${ADMIN_CIDR:=}" "${PULL_KEY:=}" "${ADMIN_SSH_PORT:=62222}"
+: "${INSTALL_COWRIE:=yes}" "${INSTALL_IPSD:=yes}" "${IPSD_MODE:=alert}"
+: "${DISK_GB:=honeypot:4 cowrie:8 ipsd:4}" "${CPU_PERCENT:=50}"
+
+if [ "${INSTALL_COWRIE}" = yes ]; then
+    PORTS="80:http,443:https,8080:http,445:smb,3389:rdp"
 else
-    # Older image without the Include: the main file is the only place.
-    SSHD_TARGET=/etc/ssh/sshd_config
-fi
-if ! grep -qsE "^\s*Port\s+${ADMIN_SSH_PORT}\b" "${SSHD_TARGET}"; then
-    cp /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak.$(date +%s)"
-    # Port is cumulative, not first-wins: an explicit "Port 22" anywhere
-    # would keep sshd on 22 alongside the new port.
-    sed -i -E 's/^\s*Port\s+22\s*$//' /etc/ssh/sshd_config
-    printf '\nPort %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
-        "${ADMIN_SSH_PORT}" >> "${SSHD_TARGET}"
-fi
-sshd -t || { echo "   sshd config invalid -- NOT restarting; fix it and rerun" >&2; exit 1; }
-# Ubuntu 22.10+ starts sshd by socket activation: ssh.socket owns the
-# listening port, and restarting ssh.service alone leaves it on 22. The
-# socket unit is regenerated from sshd_config on daemon-reload.
-if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl daemon-reload
-    systemctl restart ssh.socket
-fi
-systemctl restart ssh 2>/dev/null || systemctl restart sshd
-sleep 1
-if ! listening_on "${ADMIN_SSH_PORT}"; then
-    echo "   sshd is NOT listening on ${ADMIN_SSH_PORT}. Stopping before anything" >&2
-    echo "   takes port 22 -- your current session is still your way in." >&2
-    exit 1
-fi
-if listening_on 22; then
-    echo "   something still listens on 22 (sshd?); the honeypot could not bind it." >&2
-    ss -Hltnp 'sport = :22' >&2 || true
-    exit 1
-fi
-echo "   sshd on ${ADMIN_SSH_PORT}; password auth disabled; 22 is free"
-echo "   RECONNECT ON ${ADMIN_SSH_PORT} IN A NEW WINDOW BEFORE CLOSING THIS ONE"
-
-say "2. unprivileged service account"
-id -u "${HONEYPOT_USER}" >/dev/null 2>&1 || \
-    useradd --system --no-create-home --shell /usr/sbin/nologin "${HONEYPOT_USER}"
-install -d -o "${HONEYPOT_USER}" -g "${HONEYPOT_USER}" -m 0750 "${LOG_DIR}"
-
-say "3. python"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq python3 python3-venv ufw >/dev/null
-python3 -m venv "${HONEYPOT_DIR}/.venv"
-# No file capability on a copied interpreter any more. The unit grants
-# CAP_NET_BIND_SERVICE as an ambient capability, which reaches this process
-# only. The copy it replaces was world-executable with the capability set,
-# so any local user could bind low ports with it, and it was never refreshed
-# when apt patched python.
-if [ -e "${HONEYPOT_DIR}/.venv/bin/python-honeypot" ]; then
-    rm -f "${HONEYPOT_DIR}/.venv/bin/python-honeypot"
-    echo "   removed the old capability-bearing interpreter copy"
+    PORTS="22:ssh,23:telnet,2323:telnet,80:http,443:https,8080:http,445:smb,3389:rdp"
 fi
 
-say "4. firewall: honeypot ports open, admin ssh open, nothing else in"
-ufw --force reset >/dev/null
-ufw default deny incoming >/dev/null
-ufw default allow outgoing >/dev/null
-if [ -n "${ADMIN_CIDR}" ]; then
-    # 2222 is the first port scanners try after 22.
-    ufw allow from "${ADMIN_CIDR}" to any port "${ADMIN_SSH_PORT}" proto tcp >/dev/null
-    echo "   admin ssh limited to ${ADMIN_CIDR}"
-else
-    ufw allow "${ADMIN_SSH_PORT}"/tcp >/dev/null
-    echo "   WARNING: admin ssh open to the internet (key-only). Set ADMIN_CIDR to limit it."
-fi
-for entry in ${PORTS//,/ }; do
-    ufw allow "${entry%%:*}"/tcp >/dev/null
+[ -n "${ADMIN_CIDR}" ] || die "set ADMIN_CIDR to the address you connect from, e.g. ADMIN_CIDR=${SSH_CLIENT%% *}/32 (or ADMIN_CIDR=any)"
+[[ "${ADMIN_SSH_PORT}" =~ ^[1-9][0-9]{1,4}$ && "${ADMIN_SSH_PORT}" -le 65535 && "${CPU_PERCENT}" =~ ^[0-9]{1,4}$ ]] \
+    || die "ADMIN_SSH_PORT is a port number, CPU_PERCENT a number"
+[[ " 22 23 2323 80 443 8080 445 3389 " != *" ${ADMIN_SSH_PORT} "* ]] || die "ADMIN_SSH_PORT ${ADMIN_SSH_PORT} is a honeypot port"
+[[ "${INSTALL_COWRIE}${INSTALL_IPSD}" =~ ^(yes|no)(yes|no)$ ]] || die "INSTALL_* is yes or no"
+[[ "${IPSD_MODE}" =~ ^(alert|block)$ ]] || die "IPSD_MODE is alert or block"
+# One spelling from here on, the one ufw uses, so that rules can be compared.
+ADMIN_CIDR="$(python3 - "${ADMIN_CIDR}" "${SSH_CLIENT%% *}" <<'PY'
+import ipaddress, sys
+cidr, peer = sys.argv[1:3]
+if cidr != "any":
+    try:
+        network = ipaddress.ip_network(cidr)
+    except ValueError as exc:
+        sys.exit(f"   ADMIN_CIDR: {exc}")
+    if peer and ipaddress.ip_address(peer) not in network:
+        sys.exit(f"   you are connected from {peer}, which ADMIN_CIDR={cidr} would lock out")
+    single = network.prefixlen == network.max_prefixlen
+    # Everyone, however it was spelled.
+    cidr = "any" if network.prefixlen == 0 else str(network.network_address if single else network)
+print(cidr)
+PY
+)" || die "fix ADMIN_CIDR"
+[ "${IPSD_MODE}" = alert ] || [ "${ADMIN_CIDR}" != any ] || die "IPSD_MODE=block needs a real ADMIN_CIDR"
+
+# Some images bring firewall rules of their own. They come before ufw's, so
+# one that turns port ${ADMIN_SSH_PORT} away would lock you out.
+for tool in iptables ip6tables; do
+    rules="$("${tool}" -S 2>/dev/null || true)"
+    # Rules that turn packets away, directly or in a chain of their own.
+    # ipsd's blocks, ufw's and fail2ban's chains are fine.
+    refusing=""
+    while true; do
+        # Chains may lead to chains, so again until no new one turns up.
+        found="$(sed -nE "s/^-A ([^ ]+) .*-j (DROP|REJECT${refusing:+|${refusing}})( .*)?\$/\1/p" <<<"${rules}" | grep -vE '^(ufw6?-|f2b-|INPUT$)' | sort -u | paste -sd'|' || true)"
+        [ "${found}" != "${refusing}" ] || break
+        refusing="${found}"
+    done
+    foreign="$(grep -E "^-A INPUT .*-j (DROP|REJECT${refusing:+|${refusing}})( |$)" <<<"${rules}" | grep -vE -- '--match-set|IPS Block' || true)"
+    if grep -qx -- '-P INPUT DROP' <<<"${rules}" && ! grep -q -- '-j ufw6\?-' <<<"${rules}"; then
+        die "this image's ${tool} turns away everything it has no rule for. Run '${tool} -P INPUT ACCEPT', remove the file that sets it, then run this again."
+    fi
+    [ -z "${foreign}" ] || die "this image has its own ${tool} rules, which would come before ufw's.
+Remove these, and the file they are loaded from (often /etc/iptables/rules.v4
+or rules.v6), then run this again. Only these: do not flush the whole chain.
+$(sed "s/^-A/  ${tool} -D/" <<<"${foreign}")"
 done
+# The provider's console is the way back in when your address changes, and it
+# asks for a password.
+console_password=yes
+[ "$(passwd -S root | cut -d' ' -f2)" = P ] || console_password=no
+[ "${console_password}" = yes ] || note "WARNING: root has no password, so the provider's console will not let you in. Set one with: passwd root"
+# iptables cannot see rules written for nftables directly.
+if command -v nft >/dev/null && nft list ruleset 2>/dev/null \
+    | grep -vE '^table ip6? (filter|nat|mangle|raw|security) ' | grep -E '^table ' | grep -qv ' f2b-'; then
+    note "WARNING: this image has nftables rules of its own (nft list ruleset). If they turn port ${ADMIN_SSH_PORT} away, remove them first."
+fi
 
-say "4b. egress: the service account may answer, never initiate"
-# ufw has no per-user rules, so this goes in its raw rule files. conntrack
-# state NEW means replies to an attacker's inbound connection still flow;
-# what is refused is the listener opening a connection of its own -- a
-# reverse shell, a scan, a download -- if it is ever compromised.
-# The chain is named per address family: before6.rules has no
-# ufw-before-output, and naming it there makes ip6tables-restore fail, which
-# fails `ufw enable` and stops this script under set -e.
-for pair in /etc/ufw/before.rules:ufw-before-output /etc/ufw/before6.rules:ufw6-before-output; do
-    rules="${pair%%:*}"
-    chain="${pair#*:}"
-    EGRESS_RULE="-A ${chain} -m owner --uid-owner ${HONEYPOT_USER} -m conntrack --ctstate NEW -j REJECT"
-    [ -f "${rules}" ] || continue
-    if ! grep -qF -- "--uid-owner ${HONEYPOT_USER}" "${rules}"; then
-        # Insert before the last COMMIT, which closes the *filter table.
-        tac "${rules}" | awk -v rule="${EGRESS_RULE}" \
-            '!done && /^COMMIT/ {print; print rule; print "# honeypot egress block (honeypot-vps.sh)"; done=1; next} {print}' \
-            | tac > "${rules}.new"
-        mv "${rules}.new" "${rules}"
+# Password logins get switched off, so a key must be there already.
+ssh-keygen -lf /root/.ssh/authorized_keys >/dev/null 2>&1 \
+    || die "/root/.ssh/authorized_keys has no usable key: install your admin key first"
+[[ "${PULL_KEY}" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+)\ [A-Za-z0-9+/=]+(\ [^$'\n']*)?$ ]] \
+    || die "set PULL_KEY to one public key line, made with: ssh-keygen -t ed25519 -f soc_pull"
+! grep -qF "$(cut -d' ' -f2 <<<"${PULL_KEY}")" /root/.ssh/authorized_keys \
+    || die "PULL_KEY is also an admin key of this server. Make a separate one."
+
+for f in honeypot/__main__.py deploy/vps/soc-{logread,health,selftest} deploy/cowrie/{cowrie.cfg,cowrie.service,requirements.lock}; do
+    [ -f "${SRC}/${f}" ] || die "${SRC}/${f} is missing: copy honeypot/ and deploy/ together"
+done
+if [ "${INSTALL_IPSD}" = yes ]; then
+    for f in ipsd rules.json ipsd.service; do
+        [ -f "${SRC}/ipsd/${f}" ] || die "${SRC}/ipsd/${f} is missing (see RUNBOOK step 6b), or set INSTALL_IPSD=no"
+    done
+fi
+
+# Whoever holds 22 now must be sshd, which moves, or our own sensor.
+holder="$(ss -Hltnp 'sport = :22' | grep -o '"[^"]*"' | sort -u | tr -d '"' | tr '\n' ' ' || true)"
+for name in ${holder}; do
+    case "${name}" in sshd|systemd|twistd|python3) ;; *) die "port 22 is used by ${name}" ;; esac
+done
+note "ok"
+
+install -d -m 0755 /etc/soc-vps
+for name in ADMIN_CIDR PULL_KEY ADMIN_SSH_PORT INSTALL_COWRIE INSTALL_IPSD IPSD_MODE DISK_GB CPU_PERCENT; do
+    printf '[ -n "${%s:-}" ] || %s=%q\n' "${name}" "${name}" "${!name}"
+done > "${SETTINGS}.new"
+chmod 0600 "${SETTINGS}.new"
+mv "${SETTINGS}.new" "${SETTINGS}"
+
+# ---------------------------------------------------------------------------
+say "1. packages"
+export DEBIAN_FRONTEND=noninteractive
+# A new image is still installing updates when you first log in; wait for it.
+APT=(apt-get -o DPkg::Lock::Timeout=600 -qq)
+for try in $(seq 40); do
+    # The timeout above does not cover the lock that `update` takes.
+    "${APT[@]}" update && break
+    [ "${try}" -lt 40 ] || die "apt-get update keeps failing (above)"
+    sleep 15
+done
+"${APT[@]}" install -y ufw logrotate unattended-upgrades iptables python3 python3-venv \
+    libpcap0.8t64 ipset conntrack >/dev/null
+# Security updates install themselves; the ones that need it restart the box.
+cat > /etc/apt/apt.conf.d/52soc-vps <<'CONF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "09:30";
+CONF
+install -d /etc/systemd/journald.conf.d
+# And not a second time into /var/log/syslog, which has no such limit.
+printf '[Journal]\nSystemMaxUse=500M\nForwardToSyslog=no\n' > /etc/systemd/journald.conf.d/soc-vps.conf
+systemctl restart systemd-journald
+timedatectl set-timezone UTC
+
+# ---------------------------------------------------------------------------
+say "2. the real SSH moves to ${ADMIN_SSH_PORT}"
+if ufw status | grep -q '^Status: active'; then
+    allow_admin
+fi
+grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config \
+    || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+# sshd adds up every Port line and keeps the FIRST value of everything else,
+# so ours sorts first and all other Port and ListenAddress lines go.
+OURS=/etc/ssh/sshd_config.d/00-honeypot-admin.conf
+install -d -m 0755 /etc/ssh/sshd_config.d /run/sshd
+for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    if [ -f "$f" ] && [ "$f" != "${OURS}" ]; then
+        sed -i -E 's/^(\s*(Port|ListenAddress)\s)/# moved by honeypot-vps.sh: \1/I' "$f"
     fi
 done
+[ ! -f "${OURS}" ] || cp -p "${OURS}" "${OURS}.before"
+# Settings sshd rejects must not be there at its next restart.
+# (The Port lines switched off above stay off, so without ours it is port 22.)
+undo_sshd() { rm -f "${OURS}"; [ ! -f "${OURS}.before" ] || mv "${OURS}.before" "${OURS}"; }
+cat > "${OURS}" <<CONF
+# Written by honeypot-vps.sh on every run; edits here are lost.
+Port ${ADMIN_SSH_PORT}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+MaxStartups 10:30:60
+CONF
+sshd -t || { undo_sshd; die "the new sshd settings are invalid; sshd was not restarted. At its next start it uses port 22"; }
+effective="$(sshd -T)"
+[ "$(grep -c '^port ' <<<"${effective}")" = 1 ] && grep -qx "port ${ADMIN_SSH_PORT}" <<<"${effective}" \
+    && grep -qx 'passwordauthentication no' <<<"${effective}" \
+    || { undo_sshd; die "another file in /etc/ssh overrides these settings; sshd was not restarted"; }
+rm -f "${OURS}.before"
+systemctl daemon-reload
+# Ubuntu 24.04 lets systemd hold the port. Both units, so either way works.
+if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then systemctl restart ssh.socket; fi
+systemctl restart ssh.service
+sleep 1
+ss -Hltn "sport = :${ADMIN_SSH_PORT}" | grep -q . \
+    || die "sshd is not on ${ADMIN_SSH_PORT}. Keep this session open: it is your way in."
+! ss -Hltnp 'sport = :22' | grep -qE '"(sshd|systemd)"' || die "sshd still holds port 22"
+note "ok. Open a second window on port ${ADMIN_SSH_PORT} before you close this one."
 
-ufw --force enable >/dev/null
-ufw reload >/dev/null
-ufw status numbered | sed 's/^/   /'
+# ---------------------------------------------------------------------------
+say "3. accounts and log disks"
+SENSORS=(honeypot)
+[ "${INSTALL_COWRIE}" = no ] || SENSORS+=(cowrie)
+[ "${INSTALL_IPSD}" = no ] || SENSORS+=(ipsd)
+for user in honeypot cowrie ipsd; do
+    id -u "${user}" >/dev/null 2>&1 \
+        || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "${user}"
+done
+# Root works in folders the sensors own below. A sensor that was taken over
+# must not be running while it does.
+OFF="The sensors and their health check stay off until a run completes.
+"
+# Nor may the health check, which would start it again; step 7 brings it back.
+for unit in soc-health{,-clean}.{timer,service} {honeypot,cowrie,ipsd}.service; do
+    systemctl stop "${unit}" 2>/dev/null || true
+done
+id -u socpull >/dev/null 2>&1 || useradd --system --user-group --create-home --shell /bin/sh socpull
+usermod -G honeypot,cowrie,ipsd socpull
 
-say "5. systemd unit"
+# Each sensor logs to a file system of its own, in one file of fixed size. A
+# flood, or a sensor that was taken over, can fill that and nothing else.
+install -d -m 0700 /var/lib/soc-disks
+for entry in ${DISK_GB}; do
+    name="${entry%%:*}"; size="${entry##*:}"
+    [[ " ${SENSORS[*]} " == *" ${name} "* ]] || continue
+    image="/var/lib/soc-disks/${name}.img"
+    if [ ! -f "${image}" ]; then
+        free="$(df --output=avail -BG /var/lib/soc-disks | tail -1 | tr -dc 0-9)"
+        [ "${free}" -ge $((size + 5)) ] || die "${name} needs a ${size} GB log disk and only ${free} GB are free: set DISK_GB"
+        # Allocated in full now, so the space is really there later.
+        fallocate -l "${size}G" "${image}.new"
+        mkfs.ext4 -q -F -m 0 "${image}.new"
+        mv "${image}.new" "${image}"
+    fi
+    grep -qF "${image} " /etc/fstab \
+        || echo "${image} /var/log/${name} ext4 loop,nodev,nosuid,noexec,nofail 0 2" >> /etc/fstab
+    mkdir -p "/var/log/${name}"
+    mountpoint -q "/var/log/${name}" || { systemctl daemon-reload; mount "/var/log/${name}"; }
+    chown "${name}:${name}" "/var/log/${name}"
+    chmod 0750 "/var/log/${name}"
+done
+note "$(df -h --output=target,size,used "${SENSORS[@]/#//var/log/}" | tail -n +2 | tr -s ' ' | tr '\n' ';')"
+
+# ---------------------------------------------------------------------------
+say "4. sensors"
+cat > /etc/systemd/system/sensors.slice <<CONF
+[Unit]
+Description=All honeypot sensors together
+[Slice]
+CPUQuota=${CPU_PERCENT}%
+CONF
+
+install -d /opt/soc
+rm -rf /opt/soc/honeypot.new
+cp -r "${SRC}/honeypot" /opt/soc/honeypot.new
+chown -R root:root /opt/soc/honeypot.new
+chmod -R u=rwX,go=rX /opt/soc/honeypot.new
+rm -rf /opt/soc/honeypot
+mv /opt/soc/honeypot.new /opt/soc/honeypot
+
+# Same lock-down as deploy/cowrie/cowrie.service; the reasons are there.
 cat > /etc/systemd/system/honeypot.service <<UNIT
 [Unit]
-Description=Honeypot listeners
+Description=Honeypot listeners (web, SMB, RDP)
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/var/log/honeypot
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-User=${HONEYPOT_USER}
-Group=${HONEYPOT_USER}
-WorkingDirectory=${HONEYPOT_DIR}
-# The package IS ${HONEYPOT_DIR} (scp -r honeypot /opt/), so the import root
-# is its parent. PYTHONPATH=${HONEYPOT_DIR} made "import honeypot" fail and
-# the unit crash-loop under Restart=always.
-Environment=PYTHONPATH=$(dirname "${HONEYPOT_DIR}")
-# Startup lines reach the journal when printed, not when a buffer fills.
-Environment=PYTHONUNBUFFERED=1
-ExecStart=${HONEYPOT_DIR}/.venv/bin/python3 -m honeypot \\
-    --log ${LOG_DIR}/honeypot.ndjson --ports ${PORTS}
+User=honeypot
+Group=honeypot
+Slice=sensors.slice
+WorkingDirectory=/opt/soc
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m honeypot --log /var/log/honeypot/honeypot.ndjson \\
+    --status-file /var/log/honeypot/status.json --ports ${PORTS}
 Restart=always
 RestartSec=5
-
-# The process reads attacker-controlled bytes on a public IP. Everything
-# the kernel can take away from it, it should not have.
+TimeoutStopSec=20
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=200
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
 ProtectSystem=strict
+ReadWritePaths=/var/log/honeypot
+NoExecPaths=/var/log/honeypot /dev/shm
 ProtectHome=yes
-ProtectKernelTunables=yes
+TemporaryFileSystem=/tmp:size=64M,mode=1777,noexec /var/tmp:size=64M,mode=1777,noexec
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 ProtectKernelModules=yes
+ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-RestrictRealtime=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ProtectProc=invisible
-# Group-readable logs, so the pull account (step 8) can read them.
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SocketBindDeny=any
+$(tr ',' '\n' <<<"${PORTS}" | sed 's/:.*//; s/^/SocketBindAllow=ipv4:tcp:/')
+InaccessiblePaths=-/run/dbus -/run/systemd/resolve
 UMask=0027
-ReadWritePaths=${LOG_DIR}
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-# Bounded resources: a flood must not take the box down with it.
-LimitNOFILE=8192
 MemoryMax=512M
+MemorySwapMax=0
 TasksMax=512
+LimitNOFILE=8192
 
 [Install]
 WantedBy=multi-user.target
 UNIT
 
-systemctl daemon-reload
-systemctl enable honeypot.service >/dev/null 2>&1
-# restart, not `enable --now`: on a rerun the service is already running and
-# `--now` would leave the old code and unit in place.
-systemctl restart honeypot.service
-sleep 2
-systemctl --no-pager --lines=12 status honeypot.service | sed 's/^/   /' || true
+if [ "${INSTALL_COWRIE}" = yes ]; then
+    # One folder per lock file. A half-finished install has no .complete.
+    lock="${SRC}/deploy/cowrie/requirements.lock"
+    version="$(sed -n 's/^cowrie==\([0-9.]*\).*/\1/p' "${lock}")-$(sha256sum "${lock}" | cut -c1-8)"
+    venv="/opt/cowrie/${version}"
+    if [ ! -f "${venv}/.complete" ]; then
+        note "installing Cowrie ${version}"
+        rm -rf "${venv}"
+        install -d /opt/cowrie
+        python3 -m venv "${venv}"
+        # Ready-made packages with the expected hashes, or nothing: no code
+        # runs during the install.
+        "${venv}/bin/pip" install -q --disable-pip-version-check --no-cache-dir \
+            --require-hashes --only-binary :all: -r "${lock}"
+        # The service cannot write here, so the plugin list is made now.
+        (cd / && "${venv}/bin/twistd" --help >/dev/null)
+        touch "${venv}/.complete"
+    fi
+    ln -sfn "${version}" /opt/cowrie/current
+    install -D -m 0644 "${SRC}/deploy/cowrie/cowrie.cfg" /etc/cowrie/cowrie.cfg
+    install -m 0644 "${SRC}/deploy/cowrie/cowrie.service" /etc/systemd/system/cowrie.service
+    # As cowrie, not as root: cowrie owns the folder above and could have put
+    # a link here that makes root hand over something else.
+    runuser -u cowrie -- sh -c 'umask 077; mkdir -p /var/log/cowrie/state/downloads' \
+        || die "cannot create /var/log/cowrie/state"
+elif [ -f /etc/systemd/system/cowrie.service ]; then
+    systemctl disable --now cowrie.service >/dev/null 2>&1 || true
+fi
 
-say "6. log rotation, so the disk cannot fill"
-# `create`, not `copytruncate`: the honeypot opens the log per write, so a
-# moved file is never written to again, and copytruncate loses whatever lands
-# between the copy and the truncate. `delaycompress` keeps yesterday's file at
-# honeypot.ndjson.1, uncompressed, with its old inode -- which is what lets
-# `soc-ingest pull` finish it from the stored offset after a rotation instead
-# of losing the records written since the last pull.
-#
-# `maxsize` rotates early under a flood, but logrotate only looks when it
-# runs, so the timer below runs it hourly. The service also refuses writes
-# past HONEYPOT_MAX_LOG_BYTES (1 GiB) as a last line, and says so in the
-# journal.
-cat > /etc/logrotate.d/honeypot <<ROTATE
-${LOG_DIR}/honeypot.ndjson {
-    daily
-    maxsize 200M
-    rotate 14
-    compress
-    delaycompress
-    missingok
-    notifempty
-    create 0640 ${HONEYPOT_USER} ${HONEYPOT_USER}
-    su ${HONEYPOT_USER} ${HONEYPOT_USER}
-}
-ROTATE
-mkdir -p /etc/systemd/system/logrotate.timer.d
-cat > /etc/systemd/system/logrotate.timer.d/hourly.conf <<'TIMER'
-[Timer]
-OnCalendar=
-OnCalendar=hourly
-TIMER
-systemctl daemon-reload
-systemctl restart logrotate.timer 2>/dev/null || true
-logrotate --debug /etc/logrotate.d/honeypot >/dev/null 2>&1 \
-    || echo "   warning: logrotate rejected /etc/logrotate.d/honeypot; run logrotate -d on it"
-
-say "7. ipsd in front of the listeners"
-IPSD_BIN_SRC="${IPSD_DIR}/ipsd"
-if [ "${INSTALL_IPSD}" = "no" ]; then
-    echo "   skipped (INSTALL_IPSD=no)"
-elif [ ! -f "${IPSD_BIN_SRC}" ] || [ ! -f "${IPSD_DIR}/rules.json" ]; then
-    if [ "${INSTALL_IPSD}" = "yes" ]; then
-        echo "   ${IPSD_BIN_SRC} or ${IPSD_DIR}/rules.json missing; see the header for how to build it" >&2
-        exit 1
+if [ "${INSTALL_IPSD}" = yes ]; then
+    # Installed beside and renamed: a running program cannot be overwritten.
+    install -m 0755 "${SRC}/ipsd/ipsd" /usr/local/bin/ipsd.new
+    mv /usr/local/bin/ipsd.new /usr/local/bin/ipsd
+    install -D -m 0644 "${SRC}/ipsd/rules.json" /etc/ipsd/rules.json
+    install -m 0644 "${SRC}/ipsd/ipsd.service" /etc/systemd/system/ipsd.service
+    interface="$(ip -4 -o route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)"
+    [ -n "${interface}" ] || die "no default route, so no interface for ipsd to watch"
+    allow="${ADMIN_CIDR#any}"
+    peer="${SSH_CLIENT%% *}"
+    allow="${allow}${allow:+${peer:+,}}${peer}"
+    # Only blocking needs the right to change the firewall.
+    caps="CAP_NET_RAW"
+    # Only watching, it has no reason to send. (`write` on a raw socket also
+    # sends and cannot be refused here, since the log needs it.)
+    send="SystemCallFilter=~sendto sendmsg sendmmsg"$'\n'"SystemCallErrorNumber=EPERM"
+    if [ "${IPSD_MODE}" = block ]; then
+        caps="CAP_NET_RAW CAP_NET_ADMIN"
+        send="# blocking talks to the kernel through these calls"
     fi
-    echo "   skipped: no ${IPSD_BIN_SRC}. The honeypot runs without an IPS in front."
-    echo "   See the top of this script for how to build and copy it."
-else
-    apt-get install -y -qq libpcap0.8 iptables ipset conntrack >/dev/null 2>&1 \
-        || apt-get install -y -qq libpcap0.8t64 iptables ipset conntrack >/dev/null
-    id -u ipsd >/dev/null 2>&1 || \
-        useradd --system --no-create-home --shell /usr/sbin/nologin ipsd
-    install -m 0755 "${IPSD_BIN_SRC}" /usr/local/bin/ipsd
-    install -D -m 0644 "${IPSD_DIR}/rules.json" /etc/ipsd/rules.json
-    if [ -f "${IPSD_DIR}/ipsd.service" ]; then
-        install -m 0644 "${IPSD_DIR}/ipsd.service" /etc/systemd/system/ipsd.service
-    fi
-    [ -f /etc/systemd/system/ipsd.service ] || {
-        echo "   ${IPSD_DIR}/ipsd.service missing (IPS/ipsd/deploy/ipsd.service)" >&2; exit 1; }
-    # The operator's addresses are never blockable. ipsd refuses block mode
-    # on a live interface without them.
-    ALLOW="${ADMIN_CIDR}"
-    if [ -n "${DEPLOY_PEER}" ]; then ALLOW="${ALLOW:+${ALLOW},}${DEPLOY_PEER}"; fi
-    if [ "${IPSD_MODE}" = "block" ] && [ -z "${ALLOW}" ]; then
-        echo "   IPSD_MODE=block needs ADMIN_CIDR (or running this over ssh)" >&2
-        exit 1
-    fi
-    install -d -m 0755 /etc/systemd/system/ipsd.service.d
-    cat > /etc/systemd/system/ipsd.service.d/10-honeypot.conf <<IPSDCONF
+    install -d /etc/systemd/system/ipsd.service.d
+    cat > /etc/systemd/system/ipsd.service.d/10-honeypot.conf <<CONF
+[Unit]
+RequiresMountsFor=/var/log/ipsd
+StartLimitIntervalSec=0
 [Service]
+Slice=sensors.slice
+CPUWeight=200
+Restart=always
+Environment=IPS_INTERFACE=${interface}
 Environment=IPS_MODE=${IPSD_MODE}
 Environment=IPS_CONFIRM_BLOCK=1
 Environment=IPS_FIREWALL=ipset
-Environment=IPS_ALLOWED_IPS=${ALLOW}
-# No push: nothing on this box listens for it, and the SIEM pulls instead.
+Environment=IPS_ALLOWED_IPS=${allow}
+# Nothing here receives a push; the SIEM fetches the log.
 Environment=IPS_SIEM_EMIT=0
 Environment=IPS_LOG_FILE=/var/log/ipsd/ips_events.log
-LogsDirectory=ipsd
+Environment=TZ=UTC
+AmbientCapabilities=
+AmbientCapabilities=${caps}
+CapabilityBoundingSet=
+CapabilityBoundingSet=${caps}
 LogsDirectoryMode=0750
 UMask=0027
-IPSDCONF
-    cat > /etc/logrotate.d/ipsd <<'ROTATE'
-/var/log/ipsd/ips_events.log {
+${send}
+SocketBindDeny=any
+PrivateTmp=no
+TemporaryFileSystem=/tmp:size=64M,mode=1777,noexec /var/tmp:size=64M,mode=1777,noexec
+TimeoutStopSec=20
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=200
+NoExecPaths=/var/log/ipsd /dev/shm
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+InaccessiblePaths=-/run/dbus -/run/systemd/resolve
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=128
+CONF
+elif [ -f /etc/systemd/system/ipsd.service ]; then
+    systemctl disable --now ipsd.service >/dev/null 2>&1 || true
+fi
+
+# ---------------------------------------------------------------------------
+say "5. log rotation, health check, log reader"
+# Renamed, never compressed or copied: the collector follows files by inode.
+# Every run gets its own name, so a flood can rotate many times a day. Nothing
+# is deleted here: soc-health does that after 30 days and reports it.
+{
+    for name in honeypot:honeypot.ndjson ipsd:ips_events.log; do
+        user="${name%%:*}"
+        [[ " ${SENSORS[*]} " == *" ${user} "* ]] || continue
+        cat <<ROTATE
+/var/log/${user}/${name##*:} {
+    su ${user} ${user}
     daily
     maxsize 200M
-    rotate 14
-    compress
-    delaycompress
+    rotate 10000
+    dateext
+    dateformat -%Y%m%d-%s
     missingok
     notifempty
-    create 0640 ipsd ipsd
-    su ipsd ipsd
+    create 0640 ${user} ${user}
 }
 ROTATE
-    systemctl daemon-reload
-    systemctl enable ipsd.service >/dev/null 2>&1
-    systemctl restart ipsd.service
-    sleep 2
-    systemctl --no-pager --lines=8 status ipsd.service | sed 's/^/   /' || true
-    echo "   ipsd: mode ${IPSD_MODE}, allowlist ${ALLOW:-<none>}, log /var/log/ipsd/ips_events.log"
-fi
+    done
+    cat <<'ROTATE'
+/var/log/soc-health/health.ndjson {
+    daily
+    maxsize 50M
+    rotate 10000
+    dateext
+    dateformat -%Y%m%d-%s
+    missingok
+    notifempty
+    create 0640 root socpull
+}
+ROTATE
+} > /etc/logrotate.d/soc-vps
+# Earlier versions of this script wrote these; two owners of one log clash.
+rm -f /etc/logrotate.d/honeypot /etc/logrotate.d/ipsd
+logrotate --debug /etc/logrotate.d/soc-vps >/dev/null 2>&1 || die "logrotate rejects /etc/logrotate.d/soc-vps"
+install -d /etc/systemd/system/logrotate.timer.d
+printf '[Timer]\nOnCalendar=\nOnCalendar=hourly\nRandomizedDelaySec=0\n' > /etc/systemd/system/logrotate.timer.d/hourly.conf
 
-say "8. ${PULL_USER}: the read-only account the SIEM pulls as"
-# The pull used to log in as root with an unrestricted key, to a box this
-# design assumes will be compromised. This account can read the logs and
-# nothing else: no root, no sudo, and `restrict` on its keys turns off port,
-# agent and X11 forwarding and pty allocation.
-id -u "${PULL_USER}" >/dev/null 2>&1 || \
-    useradd --system --create-home --shell /bin/sh "${PULL_USER}"
-usermod -a -G "${HONEYPOT_USER}" "${PULL_USER}"
-if id -u ipsd >/dev/null 2>&1; then usermod -a -G ipsd "${PULL_USER}"; fi
-PULL_HOME="$(getent passwd "${PULL_USER}" | cut -d: -f6)"
-install -d -o "${PULL_USER}" -g "${PULL_USER}" -m 0700 "${PULL_HOME}/.ssh"
-PULL_KEYS="${PULL_KEYS:-/root/.ssh/authorized_keys}"
-# Every plain key, re-prefixed with `restrict`. A line that already carries
-# options (from=, command=) is skipped: whoever wrote it wanted that key
-# limited, so it is not reused here.
-grep -E '^(ssh-|ecdsa-|sk-)' "${PULL_KEYS}" | sed 's/^/restrict /' \
-    > "${PULL_HOME}/.ssh/authorized_keys.new" || true
-if [ -s "${PULL_HOME}/.ssh/authorized_keys.new" ]; then
-    install -o "${PULL_USER}" -g "${PULL_USER}" -m 0600 \
-        "${PULL_HOME}/.ssh/authorized_keys.new" "${PULL_HOME}/.ssh/authorized_keys"
-else
-    echo "   WARNING: no plain key in ${PULL_KEYS}; none installed for ${PULL_USER}." >&2
-    echo "   Set PULL_KEYS to a file holding the pull key and rerun." >&2
-fi
-rm -f "${PULL_HOME}/.ssh/authorized_keys.new"
-echo "   ${PULL_USER} can read ${LOG_DIR}$(id -u ipsd >/dev/null 2>&1 && echo ' and /var/log/ipsd')"
+install -m 0755 "${SRC}"/deploy/vps/soc-{logread,health,selftest} /usr/local/sbin/
+install -d -o root -g socpull -m 2750 /var/log/soc-health
+[ -e /var/log/soc-health/health.ndjson ] || install -o root -g socpull -m 0640 /dev/null /var/log/soc-health/health.ndjson
+python3 - "${PORTS}" "${INSTALL_COWRIE}" "${INSTALL_IPSD}" "${ADMIN_SSH_PORT}" <<'PY'
+import json, os, sys
+ports, cowrie, ipsd, admin = sys.argv[1:]
+stamp = r"[.-][0-9-]+"
+sensors = [{
+    "name": "honeypot", "user": "honeypot", "unit": "honeypot.service",
+    "log_dir": "/var/log/honeypot", "rotated": r"honeypot\.ndjson" + stamp,
+    "status_file": "/var/log/honeypot/status.json",
+    "ports": [[int(p.split(":")[0]), p.split(":")[1]] for p in ports.split(",")]}]
+if cowrie == "yes":
+    logs, state = "/var/log/cowrie", "/var/log/cowrie/state"
+    sensors.append({
+        "name": "cowrie", "user": "cowrie", "unit": "cowrie.service",
+        "log_dir": logs, "rotated": r"cowrie\.json" + stamp,
+        "live": "cowrie.json", "split_above": 1 << 30,
+        "ports": [[22, "ssh"], [23, "telnet"], [2323, "telnet"]],
+        "captures": state + "/downloads",
+        "clean": [{"dir": state + "/downloads", "match": r"[^/]+", "days": 7},
+                  # Passwords that worked, in plain text.
+                  {"dir": state, "match": r"auth_random\.json", "days": 0}]})
+if ipsd == "yes":
+    sensors.append({
+        "name": "ipsd", "user": "ipsd", "unit": "ipsd.service", "ports": [],
+        "log_dir": "/var/log/ipsd", "rotated": r"ips_events\.log" + stamp})
+# A sensor that is switched off leaves its logs behind, passwords included.
+# Without a unit, soc-health only lets them age, the last live one as well.
+live = r"([.-][0-9-]+)?"
+for name, log in (("cowrie", r"cowrie\.json"), ("ipsd", r"ips_events\.log")):
+    folder = "/var/log/" + name
+    if name not in [s["name"] for s in sensors] and os.path.ismount(folder):
+        entry = {"name": name, "log_dir": folder, "rotated": log + live, "ports": []}
+        if name == "cowrie":
+            entry["clean"] = [
+                {"dir": folder + "/state/downloads", "match": r"[^/]+", "days": 7},
+                {"dir": folder + "/state", "match": r"auth_random\.json", "days": 0}]
+        sensors.append(entry)
+with open("/etc/soc-vps/health.json", "w", encoding="utf-8") as handle:
+    json.dump({"sensors": sensors, "admin_port": int(admin), "pull_user": "socpull"},
+              handle, indent=1)
+PY
+for job in "soc-health::*:0/5" "soc-health-clean:--clean:*-*-* 03:10"; do
+    IFS=: read -r unit flag when <<<"${job}"
+    cat > "/etc/systemd/system/${unit}.service" <<UNIT
+[Unit]
+Description=Honeypot health check ${flag}
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/soc-health ${flag}
+UMask=0027
+TimeoutStartSec=240
+UNIT
+    cat > "/etc/systemd/system/${unit}.timer" <<UNIT
+[Unit]
+Description=Honeypot health check ${flag}
+[Timer]
+OnCalendar=${when}
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+done
 
+# The SIEM's key: one fixed command, no shell, no forwarding, no terminal.
+# Root owns the file, so the account cannot widen its own key.
+install -d -o root -g socpull -m 0750 /home/socpull/.ssh
+printf 'restrict,command="/usr/local/sbin/soc-logread" %s\n' "${PULL_KEY}" > /home/socpull/.ssh/authorized_keys.new
+chown root:socpull /home/socpull/.ssh/authorized_keys.new
+chmod 0640 /home/socpull/.ssh/authorized_keys.new
+mv /home/socpull/.ssh/authorized_keys.new /home/socpull/.ssh/authorized_keys
+
+# ---------------------------------------------------------------------------
+say "6. firewall"
+# ufw cannot write rules per account, so those go into the files it loads
+# first. The block is replaced as a whole on every run.
+python3 - "${INSTALL_COWRIE}" <<'PY'
+import re, sys
+BEGIN, END = "# BEGIN honeypot-vps.sh", "# END honeypot-vps.sh"
+for path, chain, mask in (("/etc/ufw/before.rules", "ufw-before", 32),
+                          ("/etc/ufw/before6.rules", "ufw6-before", 64)):
+    text = open(path, encoding="utf-8").read()
+    text = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n", "", text, flags=re.S)
+    # What versions of this script before the block wrote.
+    text = re.sub(r"^.*(--uid-owner honeypot|honeypot egress block).*\n", "", text, flags=re.M)
+    rules = [BEGIN,
+             "# The sensors may answer and never call: not the internet, not this",
+             "# machine. Ahead of the rule that allows everything on loopback."]
+    rules += [f"-A {chain}-output -m owner --uid-owner {user} "
+              "-m conntrack ! --ctstate ESTABLISHED -j REJECT"
+              for user in ("honeypot", "cowrie", "ipsd", "socpull")]
+    if sys.argv[1] == "yes":
+        rules += ["# Cowrie has no limit per address of its own.",
+                  f"-A {chain}-input -p tcp --syn -m multiport --dports 22,23,2323 "
+                  f"-m connlimit --connlimit-above 8 --connlimit-mask {mask} "
+                  "-j REJECT --reject-with tcp-reset"]
+    rules.append(END)
+    marker = "# End required lines\n"
+    if text.count(marker) != 1:
+        sys.exit(f"   {path} is not the file Ubuntu ships")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text.replace(marker, marker + "\n" + "\n".join(rules) + "\n"))
+PY
+ufw default deny incoming >/dev/null
+ufw default deny outgoing >/dev/null
+ufw default deny routed >/dev/null
+# Your own way in comes first and is never missing in between.
+allow_admin
+from="${ADMIN_CIDR/#any/Anywhere}"
+# The first firewall this box loads knows nothing of the SSH session you are
+# in, and would cut it off. Have the kernel follow it before that.
+follow() {
+    for tool in iptables ip6tables; do
+        for chain in INPUT OUTPUT; do
+            "${tool}" "$1" "${chain}" -m conntrack --ctstate ESTABLISHED -j ACCEPT 2>/dev/null || true
+        done
+    done
+}
+follow -I
+for _ in 1 2 3; do printf '   .\n'; sleep 1; done
+ufw --force enable >/dev/null
+follow -D
+# Everything else goes: rules the image came with, or from other settings.
+# (Not `ufw reset`, which would also restore the file edited above.) From the
+# last to the first, so the numbers stay right.
+ufw status numbered | tac | sed -n 's/^\[ *\([0-9]*\)\] */\1 /p' | tr -s ' ' > /run/soc-ufw-rules
+while read -r number rule; do
+    case "${rule} " in
+        "${ADMIN_SSH_PORT}/tcp ALLOW IN ${from} "* | "${ADMIN_SSH_PORT}/tcp (v6) ALLOW IN ${from} "*) ;;
+        *) ufw --force delete "${number}" </dev/null >/dev/null ;;
+    esac
+done < /run/soc-ufw-rules
+rm -f /run/soc-ufw-rules
+ufw status | tr -s ' ' | grep -qF "${ADMIN_SSH_PORT}/tcp ALLOW ${from} " \
+    || ufw status | tr -s ' ' | grep -qF "${ADMIN_SSH_PORT}/tcp ALLOW IN ${from} " \
+    || { ufw allow in "${ADMIN_SSH_PORT}/tcp" >/dev/null
+         die "the rule for your own access is missing. SSH was opened to every address so you are not locked out; report this"; }
+bait="$(tr ',' '\n' <<<"${PORTS}" | cut -d: -f1)"
+[ "${INSTALL_COWRIE}" = no ] || bait="22 23 2323 ${bait}"
+for port in ${bait}; do ufw allow in "${port}/tcp" >/dev/null; done
+# What the system itself needs: names, time, updates, its address.
+for rule in 53 123/udp 80/tcp 443/tcp 67/udp 547/udp; do ufw allow out "${rule}" >/dev/null; done
+ufw reload >/dev/null
+iptables -C ufw-before-output -m owner --uid-owner cowrie -m conntrack ! --ctstate ESTABLISHED -j REJECT 2>/dev/null \
+    || die "the firewall did not load the rules for the sensor accounts"
+ufw status | sed 's/^/   /'
+
+# ---------------------------------------------------------------------------
+say "7. start and test"
+systemctl daemon-reload
+systemctl restart logrotate.timer
+for user in "${SENSORS[@]}"; do
+    systemctl enable "${user}.service" >/dev/null 2>&1
+    systemctl restart "${user}.service"
+done
+systemctl enable --now soc-health.timer soc-health-clean.timer >/dev/null 2>&1
+note "waiting for the ports"
+for _ in $(seq 30); do
+    ready=yes
+    for port in ${bait}; do ss -Hltn "sport = :${port}" | grep -q . || ready=no; done
+    [ "${ready}" = no ] || break
+    sleep 1
+done
+sleep 2
+OFF=""
+systemctl start soc-health.service || die "the health check does not run: journalctl -u soc-health"
+/usr/local/sbin/soc-selftest || die "the self-test found problems (above). Do not leave the box running like this."
+
+[ "${console_password}" = yes ] || cat <<'WARN'
+
+WARNING: root has no password, so you cannot log in on the provider's console.
+That is your only way back when your address changes. Run `passwd root` now;
+SSH still refuses passwords.
+WARN
 cat <<DONE
 
-Done.
+Done. The honeypot is live.
 
-  admin ssh      port ${ADMIN_SSH_PORT}   <- reconnect here before closing this session
-  observations   ${LOG_DIR}/honeypot.ndjson
-  service        systemctl status honeypot
+  your access     ssh -p ${ADMIN_SSH_PORT} root@<vps>   (try it before closing this window)
+  fetch the logs  soc-ingest collect --host socpull@<vps> --identity <pull key>
+  test it all     soc-ingest check-vps --host socpull@<vps> --identity <pull key>
 
-Pull from your SIEM at home, as ${PULL_USER} (never root):
+Connection dropped before this text? Run the script again.
 
-  soc-ingest pull --host ${PULL_USER}@<this-vps> --ssh-port ${ADMIN_SSH_PORT} \\
-      --path ${LOG_DIR}/honeypot.ndjson
-  soc-ingest pull --host ${PULL_USER}@<this-vps> --ssh-port ${ADMIN_SSH_PORT} \\
-      --source ips
-
-Pin this host key before the first pull (the pull trusts on first use):
-
-$(for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$k" 2>/dev/null; done | sed 's/^/  /')
-
-The honeypot holds no credential to your network and cannot connect inward.
-Keep it that way: do not add a key here, do not mount anything, do not run
-the SIEM on this box.
+This server's SSH fingerprints, to compare on the first connection:
+$(for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$k"; done | sed 's/^/  /')
 DONE

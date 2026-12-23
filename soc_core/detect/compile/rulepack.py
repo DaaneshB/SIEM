@@ -85,6 +85,10 @@ def compile_rulepack(rules: Iterable[SigmaRule]) -> tuple[dict[str, Any], list[s
     notes: list[str] = []
 
     for rule in rules:
+        if rule.custom.get("kind") == "command":
+            notes.append(f"{rule.title}: honeypot shell command rule -- runs in "
+                         f"soc_core.mappers.cowrie, socd never sees shell commands")
+            continue
         cls = taxonomy.get(rule.attack_class)
         selections, unsupported = _field_selections(rule)
         # A gap socd cannot close, accepted and recorded in the rule itself

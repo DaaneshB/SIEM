@@ -183,6 +183,18 @@ _OPS_INSERT = (
 )
 
 
+#: A working sensor on a public address sees traffic many times a day. This
+#: long without any suggests a firewall in front of it.
+QUIET_AFTER_MS = 12 * 3600 * 1000
+
+
+#: Where deploy/cowrie/cowrie.cfg listens.
+COWRIE_PORTS = (22, 23, 2323)
+
+#: ipsd writes a status line every ten seconds; only the recent ones matter.
+KEEP_HEARTBEATS_MS = 2 * 86_400_000
+
+
 class IngestResult(NamedTuple):
     """Outcome of a bulk ingest. See EventStore.insert_many()."""
 
@@ -365,6 +377,18 @@ class EventStore:
     def close(self) -> None:
         self._conn.close()
 
+    def used_bytes(self) -> int:
+        """Bytes of the file that hold data. Space freed by `prune` stays in
+        the file and is used again, so it does not count."""
+        def pragma(name: str) -> int:
+            return int(self._conn.execute(f"PRAGMA {name}").fetchone()[0])
+        return (pragma("page_count") - pragma("freelist_count")) * pragma("page_size")
+
+    def sync_every_commit(self) -> None:
+        """Make each commit survive a power cut, not only a crash. For a
+        writer that records elsewhere how far it has got."""
+        self._conn.execute("PRAGMA synchronous=FULL")
+
     # -- writes ------------------------------------------------------------
 
     def insert(self, event: dict[str, Any]) -> bool:
@@ -388,6 +412,30 @@ class EventStore:
         if not existed:
             return "inserted"
         return "updated" if cursor.rowcount > 0 else "unchanged"
+
+    def upsert_many(self, events: Iterable[dict[str, Any]]) -> int:
+        """`upsert` for a batch, in one transaction. Returns how many were new."""
+        new = 0
+        cursor = self._conn.cursor()
+        for event in events:
+            row = _extract(event)
+            new += cursor.execute("SELECT 1 FROM events WHERE uid = ?",
+                                  (row["uid"],)).fetchone() is None
+            cursor.execute(_UPSERT, row)
+        self._conn.commit()
+        return new
+
+    def prune(self, before_ms: int) -> int:
+        """Delete everything older than `before_ms`. Returns the row count."""
+        removed = 0
+        for table in ("events", "ops_events"):
+            removed += self._conn.execute(
+                f"DELETE FROM {table} WHERE time_ms < ?", (before_ms,)).rowcount
+        self._conn.execute(
+            "DELETE FROM ops_events WHERE kind IN ('heartbeat', 'info') AND time_ms < ?",
+            (int(time.time() * 1000) - KEEP_HEARTBEATS_MS,))
+        self._conn.commit()
+        return removed
 
     def insert_many(self, events: Iterable[dict[str, Any]]) -> "IngestResult":
         """Bulk insert, reporting *why* each skipped event was skipped.
@@ -711,6 +759,12 @@ class EventStore:
         emits no findings at all, so judging liveness on findings alone would
         report every idle sensor as dead. Conversely a sensor that only emits
         errors is not healthy just because it is talking.
+
+        Sensors on the VPS are also checked from the VPS itself every five
+        minutes (kind `check`), and the collector records every run. That
+        separates "the sensor is broken" (`down`) from "we cannot reach the
+        VPS" (`unreachable`) and from "it works and nobody has called"
+        (`quiet`), which all used to read as `stale`.
         """
         now_ms = int(time.time() * 1000)
         sensors: dict[str, dict[str, Any]] = {}
@@ -756,7 +810,39 @@ class EventStore:
                 restarts=row["restarts"] or 0,
             )
 
+        # Newest check of each sensor, and the newest result of the collector.
+        day_ago = now_ms - 86_400_000
+        trouble = self._conn.execute(
+            "SELECT message FROM ops_events WHERE kind = 'pull_loss' "
+            "AND time_ms >= ? ORDER BY time_ms DESC LIMIT 1",
+            (day_ago,)).fetchone()
+        checks = {
+            row["source"]: row for row in self._conn.execute(
+                "SELECT source, level, MAX(time_ms) AS time_ms, message "
+                "FROM ops_events WHERE kind = 'check' GROUP BY source")
+        }
+        pull = self._conn.execute(
+            "SELECT kind, level, time_ms, message FROM ops_events "
+            "WHERE kind IN ('pull_ok', 'pull_failed', 'pull_stopped') "
+            "ORDER BY time_ms DESC LIMIT 1").fetchone()
+        pull_failed = pull is not None and pull["kind"] == "pull_failed"
+
+        if "cowrie" in checks:
+            # Cowrie's events are honeypot events, so its row is the share of
+            # them that came in on its ports.
+            row = self._conn.execute(
+                "SELECT MAX(time_ms) AS last_ms, COUNT(*) AS n, "
+                "SUM(is_alert) AS alerts FROM events "
+                f"WHERE source = 'honeypot' AND dst_port IN {COWRIE_PORTS}").fetchone()
+            sensors["cowrie"].update(last_event_ms=row["last_ms"], events=row["n"],
+                                     alerts=row["alerts"] or 0)
+
         for entry in sensors.values():
+            check = checks.get(entry["sensor"])
+            entry["detail"] = check["message"] if check else None
+            if entry["sensor"] == "collector" and pull is not None:
+                good = pull["kind"] == "pull_ok" and pull["level"] == "INFO"
+                entry["detail"] = (trouble if trouble and good else pull)["message"]
             last_seen = max(
                 (t for t in (entry.get("last_event_ms"), entry.get("last_ops_ms")) if t),
                 default=None,
@@ -767,14 +853,31 @@ class EventStore:
             )
             if last_seen is None:
                 entry["status"] = "unknown"
-            elif (now_ms - last_seen) > stale_after_seconds * 1000:
+            elif pull_failed and (check or entry["sensor"] == "collector"):
+                entry["status"] = "unreachable"
+            elif now_ms - (check["time_ms"] if check else last_seen) > stale_after_seconds * 1000:
+                # Where the VPS checks a sensor, an old check says nothing
+                # any more, whatever else has arrived since.
                 entry["status"] = "stale"
+            elif check and check["level"] == "ERROR":
+                entry["status"] = "down"
+            elif (entry["sensor"] == "collector" and pull is not None
+                  and pull["kind"] == "pull_stopped"):
+                entry["status"] = "down"
+            elif entry["sensor"] == "collector" and (
+                    trouble is not None or (pull and pull["level"] != "INFO")):
+                # Lost or unreadable records stay visible for a day, not just
+                # until the next good run. A hiccup that cost nothing goes
+                # away with it.
+                entry["status"] = "degraded"
             elif entry.get("block_failures") or entry.get("packet_drops"):
                 # A sensor dropping packets is not healthy. It is inspecting
                 # less traffic than arrives, which is a silent detection gap
                 # -- and the one signal it emits for that was previously
                 # discarded by both mappers.
                 entry["status"] = "degraded"
+            elif check and now_ms - (entry.get("last_event_ms") or 0) > QUIET_AFTER_MS:
+                entry["status"] = "quiet"
             else:
                 entry["status"] = "healthy"
 
@@ -829,6 +932,26 @@ class EventStore:
             f"SELECT {field} AS grp, time_ms FROM events{hint} "
             f"WHERE {' AND '.join(clauses)} ORDER BY grp, time_ms"
         )
+
+    def correlation_periods(self, rule_name: str, src_ip: str,
+                            since_ms: int) -> list[tuple[int, int, int, str]]:
+        """(start, end, count, uid) of this rule's findings about `src_ip`
+        that end at `since_ms` or later, the earliest first."""
+        rows = self._conn.execute(
+            "SELECT ocsf FROM events INDEXED BY idx_events_src_time "
+            "WHERE src_ip = ? AND time_ms >= ? AND source = 'correlation' "
+            "AND rule_name = ?", (src_ip, since_ms, rule_name))
+        found = [json.loads(row["ocsf"]) for row in rows]
+        return sorted((e["start_time"], e["end_time"], e["count"], e["metadata"]["uid"])
+                      for e in found if isinstance(e.get("start_time"), int))
+
+    def delete_findings(self, uids: Iterable[str]) -> None:
+        """Remove findings that turned out to be part of another one. Only
+        derived rows: a sensor's event is never deleted this way."""
+        self._conn.executemany(
+            "DELETE FROM events WHERE uid = ? AND source = 'correlation'",
+            [(uid,) for uid in uids])
+        self._conn.commit()
 
     def threshold_candidates(
         self,

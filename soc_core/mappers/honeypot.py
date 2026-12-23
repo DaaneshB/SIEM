@@ -26,11 +26,12 @@ Classification follows the data, not the port:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from typing import Any, Iterator, Optional
 
-from soc_core import taxonomy
+from soc_core import credhash, taxonomy
 from soc_core.ocsf import base as ocsf_base
 from soc_core.ocsf import identity
 from soc_core.ocsf.constants import ActionId, DispositionId, Severity
@@ -64,6 +65,17 @@ def _scalar(value: Any, limit: int = MAX_FIELD_CHARS) -> Optional[str]:
     if isinstance(value, str):
         return value[:limit]
     return str(value)[:limit]
+
+
+def _ip(value: Any) -> Optional[str]:
+    """An address or nothing: the field is printed and grouped by."""
+    # An IPv6 address may end in `%` and any text at all.
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
 
 
 def _port(value: Any) -> Optional[int]:
@@ -143,7 +155,7 @@ def _http_event(record: dict[str, Any], raw: str) -> Optional[dict[str, Any]]:
     # and the *stored* event kept the password -- in url.path, in
     # observables, and in the uid input. Redacting at the boundary means
     # there is no second copy to forget.
-    src_ip = _scalar(record.get("src_ip"))
+    src_ip = _ip(record.get("src_ip"))
     raw_referrer = _scalar(detail.get("referer")) or ""
     raw_user_agent = _scalar(detail.get("user-agent")) or ""
     raw_request_line = _scalar(detail.get("request_line"), MAX_PAYLOAD_CHARS) or ""
@@ -219,8 +231,13 @@ def _http_event(record: dict[str, Any], raw: str) -> Optional[dict[str, Any]]:
         method=method, path=uid_path, status_code=404,
         user_agent=_scalar(detail.get("user-agent")) or "",
         response_size=0, referrer=_scalar(detail.get("referer")) or "",
-        target=SOURCE,
+        # Two connections in one millisecond differ only in their ports.
+        target=f"{SOURCE}:{record.get('dst_port')}:{record.get('src_port')}",
     )
+    port = _port(record.get("dst_port"))
+    if port:
+        # 80, 443 and 8080 are three doors; the event should say which.
+        event.setdefault("dst_endpoint", {})["port"] = port
     return event
 
 
@@ -246,7 +263,7 @@ def _http_event(record: dict[str, Any], raw: str) -> Optional[dict[str, Any]]:
 _SECRET_WORDS = (
     r"passwords?", r"passwd", r"passphrase", r"pass", r"pwd", r"pw",
     r"secret", r"tokens?", r"api[-_]?keys?", r"authorization", r"auth",
-    r"credentials?",
+    r"credentials?", r"psd",
 )
 
 #: Characters that can appear in a parameter or header name around the
@@ -300,6 +317,10 @@ def _redaction(match: "re.Match[str]") -> str:
     return f"{prefix}({len(value)} chars redacted)"
 
 
+#: `scheme://user:password@host`, which open-proxy scans put in the path.
+_URL_LOGIN_RE = re.compile(r"(://[^\s/:@]{0,64}:)[^\s/@]{1,256}@")
+
+
 def _redact_query_secrets(text: Any) -> str:
     """Replace the value of any secret-looking query parameter with a length.
 
@@ -323,6 +344,7 @@ def _redact_query_secrets(text: Any) -> str:
     """
     if not isinstance(text, str):
         return "" if text is None else str(text)
+    text = _URL_LOGIN_RE.sub(r"\1(redacted)@", text)
     return _SECRET_PARAM_RE.sub(_redaction, text)
 
 
@@ -398,16 +420,29 @@ def _describe_credential(entry: Any) -> str:
     # Only a scalar is rendered. A dict or list in the user slot is
     # described by shape, never by value: a password hidden one level down
     # (`[{"pw": "secret"}, "x"]`) was being str()-ed out in full.
-    if user is None:
-        name = "(unparseable)"
-    elif isinstance(user, (dict, list, tuple, set)):
-        name = f"(unparseable {type(user).__name__})"
-    else:
-        name = str(user)[:128]
+    #
+    # Bots mix up the two slots, so a name that does not look like an account
+    # name is stored as a keyed code (see soc_core.credhash).
+    name = "(unparseable)" if user is None else credhash.username(user)
     if password is None or password == "":
         return f"{name}(no password)"
     # len() of a non-string raised TypeError. Measure the text form.
     return f"{name}({len(str(password))} chars)"
+
+
+def _password_code(entry: Any) -> Optional[str]:
+    """The keyed code of an attempt's password, or None if there is none."""
+    if isinstance(entry, (list, tuple)):
+        if len(entry) == 1:
+            return _password_code(entry[0])
+        password = entry[1] if len(entry) >= 2 else None
+    elif isinstance(entry, dict):
+        password = entry.get("password", entry.get("pass"))
+    else:
+        return None
+    if password in (None, "") or isinstance(password, (dict, list)):
+        return None
+    return credhash.code(password)
 
 
 def _detection_event(record: dict[str, Any], raw: str) -> dict[str, Any]:
@@ -471,13 +506,13 @@ def _detection_event(record: dict[str, Any], raw: str) -> dict[str, Any]:
         # bytes themselves.
         payload = _redact_payload(record.get("payload", ""))
 
-    src_ip = _scalar(record.get("src_ip"))
+    src_ip = _ip(record.get("src_ip"))
     dst_port = _port(record.get("dst_port"))
     phase = _scalar(detail.get("phase"))
     finding_uid = identity.detection_uid(
         source=SOURCE, rule_name=title, src_ip=src_ip,
         dst_port=dst_port, time_ms=record["time_ms"],
-        payload=payload)
+        payload=f"{record.get('src_port')}|{payload}")
     event = build_detection_finding(
         time_ms=record["time_ms"],
         finding_uid=finding_uid,
@@ -518,7 +553,7 @@ def map_record(record: dict[str, Any], raw: str = "") -> Optional[dict[str, Any]
     # reached a slice, and `time_ms` as a string reached the OCSF builder.
     # Each raised a different exception out of the mapper.
     service = record.get("service")
-    if not isinstance(service, str):
+    if not isinstance(service, str) or len(service) > 32:
         return None
     time_ms = record.get("time_ms")
     if not isinstance(time_ms, int) or isinstance(time_ms, bool):
@@ -548,7 +583,7 @@ def _annotate(event: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     if record.get("truncated"):
         enrichments.append({
             "name": "payload_truncated",
-            "value": str(record.get("bytes_received", 0)),
+            "value": _scalar(record.get("bytes_received"), 20) or "0",
             "provider": SOURCE,
         })
     credentials = record.get("credentials")
@@ -566,6 +601,14 @@ def _annotate(event: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
             "value": str(len(credentials)),
             "provider": SOURCE,
         })
+        codes = [c for c in map(_password_code, credentials[:5]) if c]
+        if codes:
+            # Same password, same code: shows one list used by many bots.
+            enrichments.append({
+                "name": "password_code",
+                "value": ", ".join(codes),
+                "provider": SOURCE,
+            })
         # Usernames are the fingerprint. Password *values* never reach the
         # event at all -- see the payload construction above, which renders
         # a length instead. They remain in the honeypot's own NDJSON log on

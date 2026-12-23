@@ -24,7 +24,7 @@ flowchart LR
         direction TB
         IPS["<b>IPS</b><br/>signature IPS<br/>scapy capture, Aho-Corasick"]
         LAB["<b>CLI_lab</b><br/>labctl<br/>Docker vulnerable targets"]
-        HP["<b>Honeypot</b><br/>internet-facing VPS<br/><i>planned</i>"]
+        HP["<b>Honeypot</b><br/>internet-facing VPS"]
     end
 
     subgraph collect["soc_core — collector"]
@@ -191,7 +191,7 @@ flowchart TB
 
 ---
 
-## 5. The honeypot path (planned)
+## 5. The honeypot path
 
 Nothing inbound reaches the home network. The SIEM reaches out; the honeypot
 holds no credential to anything of yours. That asymmetry is the whole design
@@ -204,28 +204,37 @@ flowchart LR
     end
 
     subgraph vps["Disposable cloud VPS — nothing of yours on it"]
-        LIS["low-interaction listeners<br/>22 · 23 · 80 · 443 · 445 · 3389"]
-        COW["Cowrie<br/>emulated shell<br/><i>phase 2</i>"]
-        HLOG["honeypot.log<br/>NDJSON"]
+        LIS["our listener<br/>80 · 443 · 8080 · 445 · 3389"]
+        COW["Cowrie, a fake shell<br/>22 · 23 · 2323"]
+        IPSD["ipsd, alert only<br/>all ports"]
+        HC["health check<br/>every 5 minutes"]
+        LOGS["one log disk per sensor"]
+        RD["soc-logread<br/>list and read, nothing else"]
     end
 
-    subgraph home["Home — initiates every connection"]
-        PULL["scheduled pull<br/>over SSH"]
-        MAPH["mappers.honeypot"]
-        GEO["GeoLite2 lookup<br/>offline, country level"]
-        DBH[("events")]
+    subgraph home["Home, starts every connection"]
+        PULL["soc-ingest collect<br/>over SSH"]
+        MAPH["mappers: honeypot, cowrie, ips, vps"]
+        DBH[("events · sensor health")]
     end
 
-    ATT --> LIS --> HLOG
-    ATT --> COW --> HLOG
-    PULL -- "ssh: fetch new lines" --> HLOG
-    PULL --> MAPH --> GEO --> DBH
+    ATT --> LIS --> LOGS
+    ATT --> COW --> LOGS
+    ATT -. watched by .-> IPSD --> LOGS
+    HC --> LOGS
+    PULL -- "files by inode" --> RD --> LOGS
+    PULL --> MAPH --> DBH
 
     classDef danger fill:#fdeeee,stroke:#c96a6a,color:#5c1a1a
     class ATT danger
 ```
 
-Credentials tried, commands run and malware URLs fetched all become OCSF
+Each sensor has its own account, which can answer connections and not open
+one, and its own fixed-size disk. (`ipsd` can still send raw packets; see the
+known limit in RUNBOOK 6b.) Passwords tried at a login are stored as a keyed
+code. Those inside a command are removed by pattern, which can miss one.
+
+Usernames tried, commands run and malware URLs fetched all become OCSF
 events with the same attack taxonomy as everything else, so one query spans
 the lab range and the real internet.
 
@@ -330,5 +339,5 @@ choropleth, and increments the correlation count.
 | Ingest | `soc_core/ingest/`, `soc_core/mappers/`, `soc_core/ocsf/` |
 | Detection | `rules/`, `soc_core/detect/` |
 | Response | `IPS/Handling/post_detection.py`, `IPS/Configurations/config.py` |
-| Honeypot | *planned* |
+| Honeypot | built, tested in a container, not yet on a VPS |
 | Store and queries | `soc_core/store/` |

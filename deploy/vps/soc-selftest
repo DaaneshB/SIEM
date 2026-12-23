@@ -1,0 +1,119 @@
+#!/usr/bin/python3 -I
+"""Prove on the VPS itself that it is set up as intended. Run as root.
+
+Checks that each port belongs to the right account, that the sensors cannot
+open connections while root can, and that their disks are separate. Exits 1
+if anything is wrong.
+"""
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+CONFIG = "/etc/soc-vps/health.json"
+#: Root must reach this and the sensors must not. Port 443 is one the box as
+#: a whole may use.
+OUTSIDE = os.environ.get("EGRESS_TARGET", "1.1.1.1:443")
+
+CONNECT = """
+import socket, sys
+kind, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    if kind == "udp":
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        s = socket.socket(family, socket.SOCK_DGRAM)
+        s.settimeout(4)
+        s.connect((host, port))
+        s.send(b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01")
+        s.recv(512)
+    else:
+        socket.create_connection((host, port), timeout=4).close()
+except Exception:
+    sys.exit(1)
+"""
+
+problems = 0
+
+
+def result(ok, text):
+    global problems
+    problems += not ok
+    print("  %-4s %s" % ("ok" if ok else "FAIL", text))
+
+
+def resolvers():
+    """The DNS servers this machine uses."""
+    with open("/etc/resolv.conf", encoding="utf-8") as handle:
+        words = [line.split() for line in handle]
+    return [w[1] for w in words if len(w) > 1 and w[0] == "nameserver"] or ["127.0.0.53"]
+
+
+def reaches(user, kind, host, port):
+    argv = ["runuser", "-u", user, "--"] if user != "root" else []
+    argv += ["/usr/bin/python3", "-I", "-c", CONNECT, kind, host, str(port)]
+    return subprocess.run(argv, capture_output=True, timeout=20).returncode == 0
+
+
+def owner_of(port):
+    out = subprocess.run(["ss", "-Hltnp", "sport = :%d" % port],
+                         capture_output=True, text=True).stdout
+    names = set()
+    for pid in re.findall(r"pid=(\d+)", out):
+        names.add(pwd.getpwuid(os.stat("/proc/" + pid).st_uid).pw_name)
+    return names
+
+
+def main():
+    with open(CONFIG, encoding="utf-8") as handle:
+        config = json.load(handle)
+    config["sensors"] = [s for s in config["sensors"] if s.get("unit")]
+
+    print("ports")
+    for sensor in config["sensors"]:
+        for port, _ in sensor["ports"]:
+            owners = owner_of(port)
+            result(owners == {sensor["user"]},
+                   "%d belongs to %s" % (port, ", ".join(sorted(owners)) or "nobody"))
+        state = subprocess.run(["systemctl", "is-active", sensor["unit"]],
+                               capture_output=True, text=True).stdout.strip()
+        result(state == "active", "%s is %s" % (sensor["unit"], state))
+        result(os.path.ismount(sensor["log_dir"]), "%s is its own disk" % sensor["log_dir"])
+
+    print("outgoing connections")
+    # One of several may be down; the first that answers is the one to test.
+    servers = resolvers()
+    dns = next((s for s in servers if reaches("root", "udp", s, 53)), servers[0])
+    host, port = OUTSIDE.rsplit(":", 1)
+    targets = [("tcp", host, int(port), "the internet"),
+               ("tcp", "127.0.0.1", config["admin_port"], "this server's admin SSH"),
+               ("udp", dns, 53, "DNS")]
+    # Tested with the account alone. ipsd's right to raw sockets is outside
+    # what a firewall can check; see the top of honeypot-vps.sh.
+    users = [s["user"] for s in config["sensors"]] + [config["pull_user"]]
+    for kind, address, number, label in targets:
+        # Without this control a dead network would look like a firewall.
+        if not reaches("root", kind, address, number):
+            result(False, "root cannot reach %s, so this cannot be tested" % label)
+            continue
+        for user in users:
+            result(not reaches(user, kind, address, number),
+                   "%s cannot reach %s" % (user, label))
+
+    print("disk space")
+    for sensor in config["sensors"]:
+        pid = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", sensor["unit"]],
+                             capture_output=True, text=True).stdout.strip()
+        places = ["/tmp", "/var/tmp"]
+        shared = [p for p in places
+                  if os.statvfs("/proc/%s/root%s" % (pid, p)).f_blocks * 4096 > 100 << 20]
+        result(not shared, "%s has only a small /tmp of its own" % sensor["user"])
+
+    print("\n%s" % ("everything as intended" if not problems
+                    else "%d problem(s)" % problems))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

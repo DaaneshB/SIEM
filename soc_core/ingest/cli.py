@@ -1,6 +1,7 @@
 """soc-ingest -- the collector.
 
     soc-ingest listen                              # live push from both sensors
+    soc-ingest collect --host socpull@hp           # everything on the VPS
     soc-ingest pull --host hp --path /var/log/honeypot.ndjson
     soc-ingest pull --host hp --source ips
     soc-ingest backfill --source ips    --path ips_events.log
@@ -19,6 +20,7 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -32,6 +34,7 @@ from soc_core.mappers import ips as ips_mapper
 from soc_core.mappers import labctl as labctl_mapper
 from soc_core.mappers import ops as ops_mapper
 from soc_core.store import EventStore
+from soc_core.store.sqlite_store import SchemaVersionError
 
 SOURCES = ("ips", "labctl")
 
@@ -250,13 +253,13 @@ def _format_event(event: dict[str, Any]) -> str:
     src = (event.get("src_endpoint") or {}).get("ip", "-")
     return (
         f"{when}  {event['class_name']:<18} {event['severity']:<13} "
-        f"{src:<16} {attack}"
+        f"{_printable(src):<16} {_printable(attack)}"
     )
 
 
 def _format_ops(record: dict[str, Any]) -> str:
     when = datetime.fromtimestamp(record["time_ms"] / 1000, tz=timezone.utc).strftime("%H:%M:%S")
-    return f"{when}  {'ops:' + record['level']:<18} {record['kind']:<13} {record['message'][:60]}"
+    return f"{when}  {'ops:' + record['level']:<18} {record['kind']:<13} {_printable(record['message'][:60])}"
 
 
 def cmd_listen(args: argparse.Namespace) -> int:
@@ -464,6 +467,101 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
+def _printable(value: Any) -> str:
+    """Text from a sensor, without the control characters that would let it
+    move the cursor or clear the screen, or that this output cannot show."""
+    text = "".join(c if c.isprintable() else "?" for c in str(value))
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(encoding, "replace").decode(encoding)
+
+
+def _days(text: str) -> int:
+    days = int(text)
+    # Below 0 the cutoff is in the future and everything would go.
+    if not 0 <= days <= 36_500:
+        raise ValueError(text)
+    return days
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    """Prune, fetch every VPS log since the last run, then evaluate.
+
+    The outcome of each run is stored too, so the dashboard can say "the VPS
+    cannot be reached" instead of showing a sensor that went silent.
+    """
+    from soc_core.detect import load_rules
+    from soc_core.detect.threshold import (is_threshold_rule, run_thresholds,
+                                           store_hits)
+    from soc_core.ingest import remote as remote_mod
+
+    state_path = args.state or remote_mod.DEFAULT_STATE_PATH
+    try:
+        with remote_mod.run_lock(state_path + ".lock"), EventStore(args.db) as store:
+            remote = remote_mod.Remote(args.host, port=args.ssh_port,
+                                       identity=args.identity)
+            state = remote_mod.State(state_path)
+            if args.keep_days:
+                # First: a store that is full stops the collection.
+                pruned = store.prune(
+                    int(time.time() * 1000) - args.keep_days * 86_400_000)
+                if pruned:
+                    print(f"  removed {pruned} row(s) older than {args.keep_days} days")
+            reports = remote_mod.collect_and_record(remote, store, state)
+            lines = [remote_mod.summary(r) for r in reports if r.installed]
+            now_ms = int(time.time() * 1000)
+
+            # A backlog brings events older than the usual lookback, perhaps
+            # in an earlier run that never got as far as this.
+            waiting = state.waiting(args.host)
+            oldest = waiting.get("oldest_ms", now_ms)
+            lookback = max(store.DEFAULT_THRESHOLD_LOOKBACK_SECONDS,
+                           (now_ms - oldest) // 1000 + 3600)
+            hits = run_thresholds(store, [r for r in load_rules() if is_threshold_rule(r)],
+                                  lookback)
+            store_hits(store, hits)
+            if waiting:
+                waiting.clear()
+                state.save()
+    except (remote_mod.RemoteError, remote_mod.PullError, sqlite3.Error, OSError,
+            SchemaVersionError) as exc:
+        print(f"error: {_printable(exc)}", file=sys.stderr)
+        return 1
+
+    for line in lines:
+        print(f"  {_printable(line)}")
+    print(f"  thresholds: {len(hits)} breach(es)")
+    return 1 if any(r.error for r in reports) else 0
+
+
+def cmd_check_vps(args: argparse.Namespace) -> int:
+    """Knock on every port of the VPS and look for the records at home."""
+    from soc_core.ingest import remote as remote_mod
+    from soc_core.ingest.check import check_vps
+
+    state_path = args.state or remote_mod.DEFAULT_STATE_PATH
+    address = args.host.rsplit("@", 1)[-1]
+    try:
+        with remote_mod.run_lock(state_path + ".lock"), EventStore(args.db) as store:
+            remote = remote_mod.Remote(args.host, port=args.ssh_port,
+                                       identity=args.identity)
+            state = remote_mod.State(state_path)
+
+            def collect() -> None:
+                for report in remote_mod.collect_and_record(remote, store, state):
+                    if report.error:
+                        raise remote_mod.RemoteError(
+                            f"{report.sensor}: {report.error}")
+
+            results = check_vps(address, store, collect, expect_ips=not args.no_ipsd)
+    except (remote_mod.RemoteError, remote_mod.PullError, sqlite3.Error, OSError,
+            SchemaVersionError) as exc:
+        print(f"error: {_printable(exc)}", file=sys.stderr)
+        return 1
+    for ok, text in results:
+        print(f"  {'ok  ' if ok else 'FAIL'} {text}")
+    return 0 if all(ok for ok, _ in results) else 1
+
+
 def cmd_health(args: argparse.Namespace) -> int:
     """Is each sensor alive, and is it failing at anything?"""
     with EventStore(args.db) as store:
@@ -488,11 +586,15 @@ def cmd_health(args: argparse.Namespace) -> int:
             f"{row.get('block_failures', 0):>10} {row.get('restarts', 0):>9}"
         )
 
+    for row in health:
+        if row["status"] in ("down", "unreachable", "degraded") and row.get("detail"):
+            print(f"  {row['sensor']}: {_printable(row['detail'][:160])}")
+
     if recent_errors:
         print("\nrecent errors")
         for err in recent_errors:
             when = datetime.fromtimestamp(err["time_ms"] / 1000, tz=timezone.utc)
-            print(f"  {when:%H:%M:%S}  {err['kind']:<16} {err['message'][:70]}")
+            print(f"  {when:%H:%M:%S}  {err['kind']:<16} {_printable(err['message'][:70])}")
     return 0
 
 
@@ -517,7 +619,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     if stats["top_sources"]:
         print("\ntop sources")
         for row in stats["top_sources"]:
-            print(f"  {row['src_ip']:<18} {row['events']:>5} events  {row['alerts'] or 0:>5} alerts")
+            print(f"  {_printable(row['src_ip']):<18} {row['events']:>5} events  {row['alerts'] or 0:>5} alerts")
     return 0
 
 
@@ -527,7 +629,7 @@ def _print_table(title: str, counts: dict[str, int]) -> None:
     print(f"\n{title}")
     width = max(len(str(k)) for k in counts)
     for key, value in counts.items():
-        print(f"  {str(key):<{width}}  {value}")
+        print(f"  {_printable(key):<{width}}  {value}")
 
 
 def cmd_correlate(args: argparse.Namespace) -> int:
@@ -545,7 +647,7 @@ def cmd_correlate(args: argparse.Namespace) -> int:
     for row in rows:
         when = datetime.fromtimestamp(row["first_ms"] / 1000, tz=timezone.utc)
         print(
-            f"  {row['src_ip']:<18} {when:%H:%M:%S}  "
+            f"  {_printable(row['src_ip']):<18} {when:%H:%M:%S}  "
             f"sensors={'+'.join(sorted(row['sources']))}  "
             f"events={row['events']}  alerts={row['alerts']}  "
             f"classes={','.join(row['attack_classes']) or '-'}"
@@ -610,11 +712,11 @@ def build_parser() -> argparse.ArgumentParser:
                            "for honeypot, /var/log/ipsd/ips_events.log for ips)")
     pull.add_argument("--identity", default=None,
                       help="ssh private key (default: your agent/config)")
-    # 2222, not 22: deploy/honeypot-vps.sh moves the real sshd to 2222 and
+    # 62222, not 22: deploy/honeypot-vps.sh moves the real sshd there and
     # puts the fake SSH on 22. Defaulting to 22 had a forgotten flag connect
     # to the honeypot itself, which recorded the operator as an attacker.
-    pull.add_argument("--ssh-port", type=int, default=2222,
-                      help="admin ssh port on the honeypot (default 2222, "
+    pull.add_argument("--ssh-port", type=int, default=62222,
+                      help="admin ssh port on the honeypot (default 62222, "
                            "where deploy/honeypot-vps.sh moves sshd; 22 is "
                            "the fake SSH)")
     pull.add_argument("--state", default=None,
@@ -622,12 +724,34 @@ def build_parser() -> argparse.ArgumentParser:
                            "(default: $SOC_PULL_STATE or ~/.soc-pull-state.json)")
     pull.set_defaults(func=cmd_pull)
 
+    collect = subparsers.add_parser(
+        "collect", help="fetch every log of a VPS built by deploy/honeypot-vps.sh")
+    check = subparsers.add_parser(
+        "check-vps", help="knock on every port of the VPS and look for the records")
+    for sub in (collect, check):
+        sub.add_argument("--host", required=True,
+                         help="ssh destination, e.g. socpull@198.51.100.10")
+        sub.add_argument("--ssh-port", type=int, default=62222,
+                         help="admin ssh port on the VPS (default 62222)")
+        sub.add_argument("--identity", default=None,
+                         help="the pull key (default: your agent/config)")
+        sub.add_argument("--state", default=None,
+                         help="where read positions are kept "
+                              "(default ~/.soc/collect-state.json)")
+    collect.add_argument("--keep-days", type=_days, default=0,
+                         help="also delete every stored event older than this, "
+                              "from any source (default 0: delete nothing)")
+    collect.set_defaults(func=cmd_collect)
+    check.add_argument("--no-ipsd", action="store_true",
+                       help="the VPS was set up with INSTALL_IPSD=no")
+    check.set_defaults(func=cmd_check_vps)
+
     stats = subparsers.add_parser("stats", help="summarise the store")
     stats.add_argument("--json", action="store_true")
     stats.set_defaults(func=cmd_stats)
 
     health = subparsers.add_parser("health", help="sensor liveness and error summary")
-    health.add_argument("--stale-after", type=int, default=300,
+    health.add_argument("--stale-after", type=int, default=900,
                         help="seconds of silence before a sensor is 'stale'")
     health.add_argument("--json", action="store_true")
     health.set_defaults(func=cmd_health)

@@ -211,7 +211,10 @@ def coverage(rules: Iterable[SigmaRule]) -> dict:
             by_technique.setdefault(rule.technique_uid, []).append(rule.title)
 
     declared_classes = {
-        c.uid for c in taxonomy.all_classes() if c.uid != taxonomy.UNKNOWN_UID
+        c.uid for c in taxonomy.all_classes()
+        # `shell_command` is what a honeypot command is called when no rule
+        # matches it, so a rule for it cannot exist.
+        if c.uid not in (taxonomy.UNKNOWN_UID, "shell_command")
     }
     declared_techniques = {
         taxonomy.get(c).technique_uid for c in declared_classes

@@ -222,13 +222,15 @@ rather than dropped, so the map is never quietly narrower than the data.
 .\scripts\run-stack.ps1 -NoTraffic
 cd CLI_lab
 .\.venv\Scripts\labctl.exe list
-.\.venv\Scripts\labctl.exe up juice-shop         # loopback-bound by default
+.\.venv\Scripts\labctl.exe up juice-shop         # loopback only
 .\.venv\Scripts\labctl.exe status                # shows the real binding
 .\.venv\Scripts\labctl.exe down --all
 ```
 
-`up` binds to 127.0.0.1. `--expose` publishes on all interfaces and warns
-first — these are deliberately vulnerable services.
+`up` binds to 127.0.0.1 and has no option to publish anywhere else: these are
+deliberately vulnerable services. `down --all` also finds a container whose
+catalog entry was removed, and asks first if its image is not in the catalog
+either.
 
 Docker Desktop must be running first, or `labctl` reports that it cannot
 reach the daemon:
@@ -261,7 +263,8 @@ the IPS captures.
 .\.venv\Scripts\labctl.exe attack juice-shop --count 200 --delay 0.1
 ```
 
-The host is **hardcoded to 127.0.0.1** and the port comes from the catalog.
+The host is **hardcoded to 127.0.0.1** and the port is
+the one docker reports for that container.
 There is no host argument and no override: a traffic generator that can be
 aimed is a port scanner, and this one can only reach a service on the
 loopback interface of the machine running it.
@@ -473,93 +476,177 @@ first so the collector is listening on 5140.
 
 ## 6b. Honeypot on a disposable VPS
 
-Real attackers, real geolocation, nothing of yours on the box.
+Real attackers, nothing of yours on the box.
 
-Prerequisites: a fresh Ubuntu 22.04/24.04 or Debian 12 VPS, root login with
-**your SSH key already installed**. The script disables password login and
-refuses to run if `/root/.ssh/authorized_keys` is empty, because otherwise
-that is a lockout.
+| Port | Answered by | Runs as |
+|---|---|---|
+| 22, 23, 2323 | Cowrie (fake SSH and Telnet, with a fake shell) | `cowrie` |
+| 80, 443, 8080, 445, 3389 | our listener (`honeypot/`) | `honeypot` |
+| all, read-only | `ipsd` in alert mode | `ipsd` |
+| 62222 | the real SSH, from your address only | root, `socpull` |
+
+**What has been tested:** the whole deploy, in a throwaway Ubuntu 24.04
+machine with systemd: first run, re-runs, a reboot, an attacker session, a
+flood, a full log disk and a frozen sensor. **Not yet on a real VPS.**
+
+### Before you buy
+
+You need Ubuntu **24.04**, root login, 2 cores, 4 GB of memory and about 25 GB
+of free disk, and a console in the provider's panel that works without SSH.
+Ask the provider in writing whether a honeypot is allowed. A provider with a
+firewall of its own, outside the server, is worth more than a cheaper one: it
+still holds if this machine does not. In such a firewall, let in TCP 22, 23,
+80, 443, 445, 2323, 3389 and 8080 from everywhere and **62222 from your
+address**, before you run the script: it moves SSH there.
+
+### 1. Keys, once
+
+Two keys. The second can only list and read log files.
 
 ```powershell
-# from SIEM_Proj on your machine (Windows ships ssh/scp)
-ssh-keygen -t ed25519 -f $HOME\.ssh\honeypot_admin      # once
-# add honeypot_admin.pub in the provider's panel when creating the VPS,
-# or paste it into /root/.ssh/authorized_keys over the provider's console
+ssh-keygen -t ed25519 -f $HOME\.ssh\honeypot_admin
+ssh-keygen -t ed25519 -f $HOME\.ssh\soc_pull      # press Enter twice: no passphrase
+```
 
-scp -i $HOME\.ssh\honeypot_admin -r honeypot deploy root@<vps>:/opt/
-# Optional, the IPS in front (alert mode): a Linux ipsd built in Docker
+Put `honeypot_admin.pub` on the VPS (in the provider's panel when you create
+it, or into `/root/.ssh/authorized_keys` over its console). If you made the
+VPS with a key only, root has no password and the console will not let you in.
+Log in over SSH, run `passwd root`, and **try the console once**. It is your
+way back when your home address changes; SSH never accepts the password.
+
+### 2. Copy and run
+
+```powershell
+# from SIEM_Proj; a Linux ipsd, built in Docker
 docker build -t ipsd -f IPS/ipsd/Dockerfile IPS
 docker create --name ipsd-x ipsd; docker cp ipsd-x:/usr/local/bin/ipsd .\ipsd; docker rm ipsd-x
-ssh -i $HOME\.ssh\honeypot_admin root@<vps> 'mkdir -p /opt/ipsd'
-scp -i $HOME\.ssh\honeypot_admin ipsd IPS/Configurations/rules.json IPS/ipsd/deploy/ipsd.service root@<vps>:/opt/ipsd/
-# ADMIN_CIDR: your home address, so only you can reach admin ssh on 2222
-ssh -i $HOME\.ssh\honeypot_admin root@<vps> 'ADMIN_CIDR=<your-ip>/32 bash /opt/deploy/honeypot-vps.sh'
 
-# in a NEW window, before closing the first one:
-ssh -i $HOME\.ssh\honeypot_admin -p 2222 root@<vps> 'systemctl status honeypot --no-pager'
+$vps = "root@<vps>"; $key = "$HOME\.ssh\honeypot_admin"
+# Must work without a password. If it does not, stop: the key is not in place.
+ssh -i $key -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no $vps 'mkdir -p soc/ipsd'
+scp -i $key -r honeypot deploy "${vps}:soc/"
+scp -i $key ipsd IPS/Configurations/rules.json IPS/ipsd/deploy/ipsd.service "${vps}:soc/ipsd/"
+
+Get-Content $HOME\.ssh\soc_pull.pub      # copy this line
+ssh -i $key $vps                         # log in and stay logged in
 ```
 
-The script moves sshd to 2222 **before** anything binds port 22, so your
-admin access and the honeypot's SSH listener never contend, and it stops
-before touching port 22 if sshd did not actually move. It handles two traps
-of current cloud images: Ubuntu's socket-activated sshd (`ssh.socket`, which
-ignores a plain service restart) and a provider's
-`sshd_config.d/50-cloud-init.conf` re-enabling passwords (settings now go in
-a `00-` drop-in, which sshd reads first). **Reconnect on 2222 before closing
-that session** — getting this backwards locks you out of the box.
+On the VPS, in that window:
 
-**Not yet verified on a real VPS.** The script has been syntax-checked and its
-pieces exercised in isolation; the first real run is the test.
+```bash
+ADMIN_CIDR=<your-ip>/32 PULL_KEY='<the line you copied>' bash soc/deploy/honeypot-vps.sh
+```
 
-It then creates an unprivileged user, grants low-port binding via an ambient
-capability in the unit rather than running as root,
-installs a systemd unit with the kernel restrictions systemd can enforce
-(`ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute`, a write
-path limited to the log directory), opens only the honeypot ports plus admin
-ssh, rejects any new outbound connection from the honeypot's service account
-(replies to attackers still flow), and sets up rotation so the disk cannot
-fill. If `/opt/ipsd/ipsd` is there it installs ipsd in front of the
-listeners (alert mode, ipset backend, your `ADMIN_CIDR` and the deploying
-session's address allowlisted, log in `/var/log/ipsd`). Last, it creates
-`socpull`, a read-only account in the log groups whose keys carry `restrict`:
-the pull logs in as that, never as root. It prints the host key fingerprints
-at the end: compare them with what your first manual `ssh -p 2222` shows. The
-pull itself never prompts; it accepts a new host key on first use.
+It checks everything it can before it changes anything, and ends with a
+self-test: every port belongs to the right account, and none of those
+accounts can open a connection, while root can. If it stops, fix what it
+names and run it again, also when the connection dropped. **Try
+`ssh -p 62222` in a second window before you log out of the first.**
 
-Then pull from home, the honeypot and the IPS:
+Settings are remembered; the list is at the top of the script. For a later run
+port 22 is the honeypot, so use `scp -P 62222` and `ssh -p 62222`, and give
+only what changes:
 
 ```powershell
-.\.venv\Scripts\python.exe -m soc_core.ingest pull `
-    --host socpull@<vps> --ssh-port 2222 --identity $HOME\.ssh\honeypot_admin `
-    --path /var/log/honeypot/honeypot.ndjson
-.\.venv\Scripts\python.exe -m soc_core.ingest pull `
-    --host socpull@<vps> --ssh-port 2222 --identity $HOME\.ssh\honeypot_admin `
-    --source ips
+ssh -p 62222 -i $key $vps 'bash soc/deploy/honeypot-vps.sh'
 ```
 
-The IPS log carries naive local time. `--source ips` reads it as UTC, which
-is what cloud images run on; set `SOC_IPS_LOG_TZ` if your VPS is not on UTC
-(a `+HH:MM` offset works everywhere; a zone name on Windows needs `tzdata`).
+**If your home address changes** you are locked out of SSH. Log in on the
+provider's console and run
+`ADMIN_CIDR=<new-ip>/32 bash /root/soc/deploy/honeypot-vps.sh`.
 
-On a schedule (every 5 minutes, while you are logged in):
+### 3. Prove it from home
 
 ```powershell
-$py   = (Resolve-Path .\.venv\Scripts\python.exe).Path
-$pullArgs = "-m soc_core.ingest pull --host socpull@<vps> --ssh-port 2222 " +
-        "--identity $HOME\.ssh\honeypot_admin --path /var/log/honeypot/honeypot.ndjson"
-$act  = New-ScheduledTaskAction -Execute $py -Argument $pullArgs -WorkingDirectory (Get-Location)
-$trig = New-ScheduledTaskTrigger -Once -At (Get-Date) `
-        -RepetitionInterval (New-TimeSpan -Minutes 5)
-Register-ScheduledTask -TaskName "soc-honeypot-pull" -Action $act -Trigger $trig
+$py = ".\.venv\Scripts\python.exe"
+# Compare the fingerprint this shows with those the deploy printed, then "yes".
+# It answers "only list and read are allowed": that is right.
+ssh -p 62222 -i $HOME\.ssh\soc_pull socpull@<vps>
+
+& $py -m soc_core.ingest check-vps --host socpull@<vps> --identity $HOME\.ssh\soc_pull
 ```
 
-Byte offsets persist between runs (`--state`), so each pull fetches only
-what is new. A pull that fails reports and exits; the next one resumes.
+It knocks on all eight ports from your PC, fetches the logs and looks for each
+knock and for the alert `ipsd` must raise. Many home providers block outgoing
+port 445, so a failure there alone may be yours. Your own address is now in the store; leave
+it out of anything you publish.
 
-Home initiates every connection. The honeypot holds no credential that
-reaches your network and cannot connect inward — which is why this is a pull
-and not the tidier-looking push. Keep it that way: no keys on that box, no
-tunnel, and do not run the SIEM there.
+### 4. Fetch every 5 minutes
+
+With Docker, `docker compose --profile vps up -d` does it. It needs
+`SOC_PULL_HOST`, `SOC_PULL_KEY_FILE`, `SOC_DASHBOARD_TOKEN`, and the file
+`.secrets/vps_known_hosts` with the line `ssh` just added to
+`$HOME\.ssh\known_hosts`. Without Docker, while you are logged in to Windows:
+
+```powershell
+$run = "-m soc_core.ingest collect --host socpull@<vps> --identity `"$HOME\.ssh\soc_pull`""
+Register-ScheduledTask -TaskName "soc-honeypot-collect" `
+  -Action (New-ScheduledTaskAction -Execute (Resolve-Path $py).Path -Argument $run -WorkingDirectory (Get-Location)) `
+  -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)) `
+  -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable)
+```
+
+One run fetches all logs and evaluates the threshold rules. It deletes nothing
+from the store unless you add `--keep-days 90`, which removes older events from
+**every** source, your own lab runs included. The Docker service does that with
+90 days (`SOC_KEEP_DAYS`), in its own store. The PC may be off for days: the VPS keeps
+30 days, and the next runs work through the backlog, 64 MB per log each.
+Anything that can no longer be fetched is reported as `bytes lost`, and the
+collector shows `degraded` for a day. It stops, and says so, when this PC has
+less than 2 GB free or the store holds more than 20 GB (`--keep-days` makes
+room). Back up `~/.soc/credential-hash.key`: it makes the password
+codes comparable over time.
+
+### Reading its state
+
+`soc-ingest health`, or the Sensors page:
+
+| Status | Meaning | Do |
+|---|---|---|
+| `healthy` | checked in the last 15 minutes, traffic arriving | |
+| `degraded` | records were lost or unreadable in the last day, or the last run was cut short | `soc-ingest health` says which |
+| `quiet` | the VPS check passes, no traffic for 12 hours | look for a provider firewall |
+| `down` | the VPS check failed; the detail names the port | it restarts itself after 3 failures; then `journalctl -u <unit>` |
+| `down` (collector) | this PC stops the collection: disk, store, key or state file | the detail says which |
+| `unreachable` | the last collection failed | provider status, your address, `ssh -p 62222` |
+| `stale` | nothing heard for 15 minutes | is the scheduled task running? One sensor only: it was switched off, or a deploy stopped halfway |
+
+On the VPS: `soc-selftest`, `systemctl status cowrie honeypot ipsd`,
+`tail -1 /var/log/soc-health/health.ndjson`.
+
+### If something is wrong
+
+- **You suspect a break-in, or the provider complains:** stop the VPS in the
+  provider's panel, fetch nothing more from it, reinstall it and deploy
+  again. That is the plan, not a failure. Do not log in to look around. The
+  new machine has a new key: `ssh-keygen -R "[<vps>]:62222"`.
+- **Provider flags the CPU:** lower `CPU_PERCENT` (100 is one core).
+- **Update Cowrie:** regenerate `deploy/cowrie/requirements.lock` as its first
+  lines say, copy, run the script. The old version stays in `/opt/cowrie`.
+- **Security updates** install themselves, with a restart at 09:30 UTC when
+  one needs it.
+
+### Known limit
+
+Cowrie and our listener cannot open a connection or fill the system disk even
+if they are taken over. `ipsd` can still send packets if that happens: seeing
+traffic takes a right to raw sockets, which no firewall rule covers. Its
+service refuses the usual calls to send. The plain `write`
+call stays open until `ipsd` filters its own calls on that socket, which is part
+of the `ipsd` plan.
+
+### What is stored about attackers
+
+No password: only a keyed code that is the same for the same password.
+Commands are kept with secrets removed by pattern, which can miss a form
+nobody thought of. The raw logs, passwords included, stay on the VPS for up to
+30 days. Usernames that do not look like account names are stored as codes.
+
+Home starts every connection. No key, tunnel or mount goes onto that box, and
+the SIEM never runs there. `soc-ingest pull --path` still fetches a single
+file from a machine set up some other way. It and `collect` read the IPS
+log as UTC; set `SOC_IPS_LOG_TZ` if that machine is not on UTC (a `+HH:MM`
+offset works everywhere; a zone name on Windows needs `tzdata`).
 
 Run it locally first to see the shape of the data:
 
@@ -732,7 +819,7 @@ cd IPS; .\.venv\Scripts\python.exe tools\benchmark_matcher.py
 |---|---|
 | 5100 | unified SIEM dashboard |
 | 5140 | collector, sensors push here (loopback only) |
-| 3000 / 8080 | lab targets, loopback unless `--expose` |
+| 3000 / 8080 | lab targets, loopback only |
 
 | Variable | Default | Notes |
 |---|---|---|

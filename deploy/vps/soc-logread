@@ -1,0 +1,124 @@
+#!/usr/bin/python3 -I
+"""The only command the SIEM's key can run on the honeypot VPS.
+
+sshd starts this for every login of the pull account (see the forced command
+in its authorized_keys) and puts what the client asked for in
+SSH_ORIGINAL_COMMAND. Two requests exist:
+
+    list <sensor>                              the sensor's log files, as JSON
+    read <sensor> <name> <inode> <offset> <n>  up to n bytes of one of them
+
+Anything else is refused. There is no shell, no path from the client, and no
+way to write. The sensors own their log folders and may be compromised, so a
+file is opened without following links, must be a regular file, and must be
+the same file the client saw in the list.
+"""
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+LOG_ROOT = "/var/log"
+
+#: Sensor -> folder and the file names it may serve. Cowrie's folder also
+#: holds its password cache and captured files; neither matches.
+SENSORS = {
+    "honeypot": ("honeypot", re.compile(r"honeypot\.ndjson([.-][0-9-]{1,24})?\Z")),
+    "cowrie": ("cowrie", re.compile(r"cowrie\.json([.-][0-9-]{1,24})?\Z")),
+    "ips": ("ipsd", re.compile(r"ips_events\.log([.-][0-9-]{1,24})?\Z")),
+    "health": ("soc-health", re.compile(r"health\.ndjson([.-][0-9-]{1,24})?\Z")),
+}
+
+HEAD_BYTES = 256
+MAX_READ = 16 * 1024 * 1024
+MAX_FILES = 1000
+
+
+def fail(message):
+    print("soc-logread: " + message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def open_folder(sensor):
+    if sensor not in SENSORS:
+        fail("unknown sensor")
+    folder, pattern = SENSORS[sensor]
+    try:
+        fd = os.open(os.path.join(LOG_ROOT, folder),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fail("not installed")
+    except OSError as exc:
+        fail("cannot open folder: " + (exc.strerror or "error"))
+    return fd, pattern
+
+
+def open_file(folder_fd, name):
+    """A regular file in the folder, or None. O_NONBLOCK so that a pipe left
+    in the log's place cannot hold the connection open."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None
+    return fd, info
+
+
+def do_list(sensor):
+    folder_fd, pattern = open_folder(sensor)
+    files = []
+    for name in os.listdir(folder_fd):
+        if not pattern.match(name) or len(files) >= MAX_FILES:
+            continue
+        opened = open_file(folder_fd, name)
+        if opened is None:
+            continue
+        fd, info = opened
+        head = None
+        if info.st_size >= HEAD_BYTES:
+            head = hashlib.sha256(os.pread(fd, HEAD_BYTES, 0)).hexdigest()
+        os.close(fd)
+        files.append({"name": name, "inode": info.st_ino, "size": info.st_size,
+                      "mtime_ns": info.st_mtime_ns, "head": head})
+    print(json.dumps({"soc_logread": 1, "sensor": sensor, "files": files}))
+
+
+def do_read(sensor, name, inode, offset, count):
+    folder_fd, pattern = open_folder(sensor)
+    if not pattern.match(name):
+        fail("not a log file of this sensor")
+    opened = open_file(folder_fd, name)
+    if opened is None:
+        fail("cannot open file")
+    fd, info = opened
+    if info.st_ino != inode:
+        fail("file was rotated")
+    remaining = min(count, MAX_READ)
+    out = sys.stdout.buffer
+    while remaining > 0:
+        chunk = os.pread(fd, min(65536, remaining), offset)
+        if not chunk:
+            break
+        out.write(chunk)
+        offset += len(chunk)
+        remaining -= len(chunk)
+    out.flush()
+
+
+def main():
+    words = os.environ.get("SSH_ORIGINAL_COMMAND", "").split(" ")
+    if len(words) == 2 and words[0] == "list":
+        return do_list(words[1])
+    if (len(words) == 6 and words[0] == "read"
+            and all(re.match(r"[0-9]{1,20}\Z", w) for w in words[3:])):
+        return do_read(words[1], words[2], *(int(w) for w in words[3:]))
+    fail("only `list` and `read` are allowed")
+
+
+if __name__ == "__main__":
+    main()

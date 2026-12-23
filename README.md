@@ -30,7 +30,7 @@ taxonomy mapped to MITRE ATT&CK.
               └──────────────┬───────────────────────┘
                              ▼
                   soc_core.taxonomy
-        (11 attack classes · MITRE ATT&CK techniques)
+        (16 attack classes · MITRE ATT&CK techniques)
                              ▼
                   soc_core.store.EventStore
               (SQLite · idempotent · queryable)
@@ -295,7 +295,7 @@ soc_core/
     base.py               shared attributes, deterministic uid, validation
     http_activity.py      class 4002 builder
     detection_finding.py  class 2004 builder
-  taxonomy.py             11 attack classes, ATT&CK map, per-project aliases
+  taxonomy.py             16 attack classes, ATT&CK map, per-project aliases
   mappers/
     ips.py                ips_events.log  -> Detection Finding
     labctl.py             access.log      -> HTTP Activity
