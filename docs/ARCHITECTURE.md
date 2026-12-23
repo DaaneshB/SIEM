@@ -324,8 +324,9 @@ sensor can answer alone, and the reason this project exists:
 
 ### Hop 8 — the screen
 
-The dashboard reads aggregates through covering indexes, so the query never
-touches the 887-byte document it does not need. The event appears in the live
+The dashboard reads its aggregates through covering indexes, so those queries
+never touch the 887-byte document they do not need. The one exception is the
+list of most requested paths, which has no index and reads the table. The event appears in the live
 feed, adds a cell to the ATT&CK matrix under T1190, shades its country on the
 choropleth, and increments the correlation count.
 

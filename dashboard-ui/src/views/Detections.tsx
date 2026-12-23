@@ -3,6 +3,7 @@ import { api, EventRow } from "@/lib/api";
 import { usePoll } from "@/lib/usePoll";
 import { Card, Pill, State, Table } from "@/components/ui";
 import { EventDrawer } from "@/components/EventDrawer";
+import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { sensorStyle } from "@/lib/sensors";
 import { SEVERITY, severityTone, dateTimeOf, titleOf } from "@/lib/format";
 
@@ -36,7 +37,7 @@ export function Detections() {
       }
     >
       <State loading={loading && !data} error={error} empty={alerts.length === 0}>
-        <Table head={["Time", "Severity", "Rule", "Source IP", "Class", "Action", "Sensor"]}>
+        <Table head={["Time", "Severity", "Rule", "Source IP", "Class", ...REQUEST_HEAD, "Action", "Sensor"]}>
           {alerts.map((row) => (
             <tr key={row.uid} onClick={() => setSelected(row.uid)}
                 className="hover:bg-raised/60 cursor-pointer">
@@ -49,6 +50,7 @@ export function Detections() {
               <td className="td max-w-[260px] truncate">{row.rule_name ?? "--"}</td>
               <td className="td font-mono text-xxs">{row.src_ip ?? "--"}</td>
               <td className="td">{titleOf(row.attack_class)}</td>
+              <RequestCells row={row} />
               <td className="td">
                 <span className="pill bg-raised text-muted">
                   {row.disposition ?? row.action ?? "--"}

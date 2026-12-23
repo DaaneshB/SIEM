@@ -98,6 +98,38 @@ def test_stats_aggregate_across_both_sensors(store, sample_ips_log, sample_acces
     assert "T1190" in stats["by_technique"]
 
 
+def _request(path, status=200):
+    return labctl.map_line(f'198.51.100.7 - - [15/Mar/2026:10:00:00 +0000] '
+                           f'"GET {path} HTTP/1.1" {status} 10 "-" "curl/8"')
+
+
+def test_top_paths_ignore_the_query_string(store):
+    """A scanner that varies one parameter must not fill the whole list, and
+    a request line with no usable path is not a path."""
+    malformed = labctl.map_line('198.51.100.7 - - [15/Mar/2026:10:00:00 +0000] '
+                                '"-" 408 0 "-" "-"')
+    assert malformed["http_request"]["url"]["path"] == "-"
+    store.insert_many([_request(f"/item?id={n}") for n in range(12)]
+                      + [_request("/item"), _request("/login", 404),
+                         _request("?id=1"), malformed])
+    assert store.stats()["top_paths"] == [
+        {"path": "/item", "requests": 13, "alerts": 0},
+        {"path": "/login", "requests": 1, "alerts": 0},
+    ]
+
+
+def test_top_paths_are_limited_filtered_and_count_alerts(store, sample_ips_log):
+    store.insert_many(ips.map_file(sample_ips_log))
+    assert store.stats()["top_paths"] == []
+
+    store.insert_many([_request(f"/page{n:02}") for n in range(12)]
+                      + [_request("/x?q=1%20UNION%20SELECT%20password")])
+    top = store.stats()["top_paths"]
+    assert [row["path"] for row in top] == [f"/page{n:02}" for n in range(10)]
+    assert store.stats(alerts_only=True)["top_paths"] == [
+        {"path": "/x", "requests": 1, "alerts": 1}]
+
+
 def test_cross_sensor_correlation(store, sample_ips_log, sample_access_log):
     """The payoff: an attacker independently confirmed by both sensors."""
     _load(store, sample_ips_log, sample_access_log)

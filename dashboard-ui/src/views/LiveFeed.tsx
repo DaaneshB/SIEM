@@ -98,6 +98,13 @@ export function LiveFeed() {
                   </span>
                 )}
               </span>
+              {/* Outside the span above, so a long path cannot cut it off. */}
+              {row.http_status != null && (
+                <span className="font-mono text-xxs text-muted tabular-nums shrink-0"
+                      title="HTTP status">
+                  {row.http_status}
+                </span>
+              )}
               <span className={`pill shrink-0 ${sensorStyle(row.source).pill}`}>
                 {row.source}
               </span>

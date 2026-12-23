@@ -3,6 +3,7 @@ import { usePoll } from "@/lib/usePoll";
 import { useState } from "react";
 import { BarRow, Card, State, Stat, Table } from "@/components/ui";
 import { EventDrawer } from "@/components/EventDrawer";
+import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { compact, dateTimeOf, titleOf } from "@/lib/format";
 import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -114,7 +115,7 @@ export function Honeypot() {
                   Top sources below is an aggregate and deliberately does
                   not -- it drills into the explorer instead. */}
               <State empty={rows.length === 0}>
-                <Table head={["Time", "Source IP", "Port", "Attack class"]}>
+                <Table head={["Time", "Source IP", "Port", "Attack class", ...REQUEST_HEAD]}>
                   {rows.slice(0, 25).map((row) => (
                     <tr key={row.uid} onClick={() => setSelected(row.uid)}
                         className="hover:bg-raised/60 cursor-pointer">
@@ -128,6 +129,7 @@ export function Honeypot() {
                           : "--"}
                       </td>
                       <td className="td">{titleOf(row.attack_class)}</td>
+                      <RequestCells row={row} />
                     </tr>
                   ))}
                 </Table>

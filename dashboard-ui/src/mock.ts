@@ -16,11 +16,13 @@ const IPS = [
   "192.0.2.14", "192.0.2.77", "198.51.100.23", "198.51.100.91",
   "203.0.113.5", "203.0.113.188", "192.0.2.201", "198.51.100.4",
 ];
+const PATHS = ["/", "/admin", "/../../etc/passwd", "/login", "/wp-login.php"];
 const PORTS = [22, 23, 80, 443, 445, 3389];
 
 function rows(n: number) {
   return Array.from({ length: n }, (_, i) => {
     const severity = 1 + ((i * 7) % 5);
+    const web = [80, 443].includes(PORTS[i % PORTS.length]);
     return {
       uid: `sample-${i}`,
       time_ms: NOW - i * 45_000,
@@ -36,9 +38,9 @@ function rows(n: number) {
       action: "Denied",
       disposition: severity >= 4 ? "Blocked" : "Logged",
       rule_name: severity >= 3 ? `${CLASSES[i % CLASSES.length]} attempt detected` : null,
-      http_method: i % 2 ? "GET" : "POST",
-      http_path: ["/", "/admin", "/../../etc/passwd", "/login", "/wp-login.php"][i % 5],
-      http_status: [200, 404, 403, 500][i % 4],
+      http_method: !web ? null : i % 2 ? "GET" : "POST",
+      http_path: !web ? null : PATHS[i % PATHS.length],
+      http_status: !web ? null : [200, 404, 403, 500][i % 4],
     };
   });
 }
@@ -59,6 +61,9 @@ const STATS = {
   by_class: { "4002": 40_110, "2004": 8_103 },
   top_sources: IPS.map((ip, i) => ({
     src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44,
+  })),
+  top_paths: PATHS.map((path, i) => ({
+    path, requests: 6_100 - i * 1_050, alerts: i * 210,
   })),
   bucket_seconds: 300,
   timeline: Array.from({ length: 48 }, (_, i) => ({

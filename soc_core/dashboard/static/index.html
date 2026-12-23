@@ -75,6 +75,7 @@
   table{width:100%;border-collapse:collapse;font-size:12px}
   th{text-align:left;color:var(--dim);font-weight:600;font-size:10px;
      text-transform:uppercase;letter-spacing:.8px;padding:0 8px 6px 0;border-bottom:1px solid var(--line)}
+  td.path{max-width:60vw}
   td{padding:4px 8px 4px 0;border-bottom:1px solid rgba(48,54,61,.4);white-space:nowrap;
      overflow:hidden;text-overflow:ellipsis;max-width:340px}
   tbody tr:hover{background:rgba(88,166,255,.06)}
@@ -204,11 +205,17 @@
   </div>
 
   <div class="panel">
+    <h2>top paths</h2>
+    <table><thead><tr><th>path</th><th>requests</th><th>alerts</th></tr></thead>
+    <tbody id="top-paths"></tbody></table>
+  </div>
+
+  <div class="panel">
     <h2>live feed <span class="mono-dim" id="feed-n"></span></h2>
     <div class="feed">
       <table>
         <thead><tr><th>time</th><th>sensor</th><th>sev</th><th>source ip</th>
-        <th>attack</th><th>technique</th><th>outcome</th><th>detail</th></tr></thead>
+        <th>attack</th><th>technique</th><th>outcome</th><th>status</th><th>detail</th></tr></thead>
         <tbody id="feed"></tbody>
       </table>
     </div>
@@ -357,6 +364,7 @@ function feedRow(e){
     <td>${esc(e.attack_class||'-')}</td>
     <td class="mono-dim">${esc(e.technique||'-')}</td>
     <td>${outcome}</td>
+    <td>${esc(e.status??'-')}</td>
     <td class="mono-dim" title="${esc(detail)}">${esc(detail)}</td>
   </tr>`;
 }
@@ -548,6 +556,12 @@ async function refresh(){
   $('#top-src').innerHTML = stats.top_sources.map(s => `<tr>
     <td>${esc(s.src_ip)}</td><td>${num(s.events)}</td>
     <td class="${s.alerts ? 'sev-4' : 'mono-dim'}">${num(s.alerts||0)}</td></tr>`).join('');
+
+  // Flask reads this page from disk per request but keeps its Python loaded,
+  // so after an update without a restart the field can be missing.
+  $('#top-paths').innerHTML = (stats.top_paths || []).map(p => `<tr>
+    <td class="path" title="${esc(p.path)}">${esc(p.path)}</td><td>${num(p.requests)}</td>
+    <td class="${p.alerts ? 'sev-4' : 'mono-dim'}">${num(p.alerts||0)}</td></tr>`).join('');
 
   drawCorrelations(corr);
   drawMatrix(matrix);

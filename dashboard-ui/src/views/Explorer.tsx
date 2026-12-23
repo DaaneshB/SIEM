@@ -3,6 +3,7 @@ import { api, EventRow, Filters } from "@/lib/api";
 import { usePoll } from "@/lib/usePoll";
 import { Card, Pill, State, Table } from "@/components/ui";
 import { EventDrawer } from "@/components/EventDrawer";
+import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { sensorStyle } from "@/lib/sensors";
 import { SEVERITY, severityTone, dateTimeOf, titleOf } from "@/lib/format";
 
@@ -80,7 +81,7 @@ export function Explorer() {
         }
       >
         <State loading={page.loading && !page.data} error={page.error} empty={rows.length === 0}>
-          <Table head={["Time", "Severity", "Source IP", "Port", "Class", "Attack class", "Sensor"]}>
+          <Table head={["Time", "Severity", "Source IP", "Port", "Class", "Attack class", ...REQUEST_HEAD, "Sensor"]}>
             {rows.map((row) => (
               <tr key={row.uid} onClick={() => setSelected(row.uid)}
                   className="hover:bg-raised/60 cursor-pointer">
@@ -94,6 +95,7 @@ export function Explorer() {
                 <td className="td tabular-nums">{row.dst_port ?? "--"}</td>
                 <td className="td">{row.class_name}</td>
                 <td className="td">{titleOf(row.attack_class)}</td>
+                <RequestCells row={row} />
                 <td className="td">
                   <span className={`pill ${sensorStyle(row.source).pill}`}>{row.source}</span>
                 </td>

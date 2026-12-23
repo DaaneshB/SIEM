@@ -85,9 +85,20 @@ def test_summary_shape_matches_what_the_ui_reads(client):
     required = {
         "uid", "time", "source", "severity", "severity_id", "src_ip",
         "attack_class", "technique", "is_alert", "disposition", "rule",
-        "method", "path", "message",
+        "method", "path", "status", "message",
     }
     assert required <= set(event)
+
+
+def test_paths_and_statuses_reach_the_ui(client):
+    """The labctl sample log holds requests, the IPS one holds none."""
+    labctl = client.get("/api/events?limit=500&source=labctl").get_json()
+    assert all(isinstance(e["status"], int) and e["http_status"] == e["status"]
+               for e in labctl)
+
+    top = client.get("/api/stats?source=labctl").get_json()["top_paths"]
+    assert top and all("?" not in row["path"] for row in top)
+    assert client.get("/api/stats?source=ips").get_json()["top_paths"] == []
 
 
 def test_drilldown_returns_full_ocsf(client):
@@ -532,7 +543,7 @@ def test_feed_rows_escape_every_field_they_interpolate():
         "severity": HOSTILE, "severity_id": HOSTILE, "src_ip": HOSTILE,
         "attack_class": HOSTILE, "technique": HOSTILE, "rule": HOSTILE,
         "message": HOSTILE, "disposition": HOSTILE, "method": HOSTILE,
-        "path": HOSTILE,
+        "path": HOSTILE, "status": HOSTILE,
     }
     row = _node(_pure_helpers() + "\nprocess.stdout.write(feedRow("
                 + json.dumps(event) + "));\n")
@@ -571,6 +582,19 @@ def test_feed_rows_escape_every_field_they_interpolate():
     # payload -- the allowlist in sevClass() is what makes that true.
     assert '<td class="">' in row, (
         f"a non-numeric severity_id leaked into a class attribute:\n{row}")
+
+
+def test_feed_rows_show_the_status_under_its_own_heading():
+    html = STATIC.read_text(encoding="utf-8")
+    head = html[:html.index('<tbody id="feed">')].rsplit("<thead>", 1)[1]
+    headings = re.findall(r"<th>(.*?)</th>", head)
+
+    for event, shown in (({"status": 404}, "404"), ({"status": None}, "-")):
+        row = _node(_pure_helpers() + "\nprocess.stdout.write(feedRow("
+                    + json.dumps(event) + "));\n")
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        assert len(cells) == len(headings)
+        assert cells[headings.index("status")] == shown
 
 
 def test_the_severity_class_comes_from_an_allowlist():
@@ -659,6 +683,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
     # textContent.
     allowed_raw = {
         "cls", "c", "s.alerts ? 'sev-4' : 'mono-dim'",   # literal class names
+        "p.alerts ? 'sev-4' : 'mono-dim'",
         "outcome", "silent",                             # escaped upstream
         "e.method", "e.path||''",                        # go through esc(detail)
         "feedRows.length",                               # textContent

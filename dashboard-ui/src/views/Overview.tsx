@@ -139,6 +139,20 @@ export function Overview() {
           </State>
         </Card>
 
+        <Card title="Top paths" className="lg:col-span-2">
+          <State empty={(data?.top_paths ?? []).length === 0}>
+            <Table head={["Path", "Requests", "Alerts"]}>
+              {(data?.top_paths ?? []).map((p) => (
+                <tr key={p.path} className="hover:bg-raised/60">
+                  <td className="td font-mono w-full max-w-0 truncate" title={p.path}>{p.path}</td>
+                  <td className="td tabular-nums">{p.requests}</td>
+                  <td className="td tabular-nums text-danger">{p.alerts}</td>
+                </tr>
+              ))}
+            </Table>
+          </State>
+        </Card>
+
         <Card title="By sensor">
           {/* Each sensor keeps the same colour it has in every other view. */}
           <State empty={Object.keys(data?.by_source ?? {}).length === 0}>

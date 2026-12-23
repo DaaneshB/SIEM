@@ -602,6 +602,28 @@ class EventStore:
             )
         ]
 
+        # Grouped without the query string: a scanner that varies `?id=` would
+        # otherwise fill every slot with copies of one path. Method "-" is a
+        # request line that did not parse, so its "path" is not one.
+        #
+        # No index covers http_path, so this reads the table: 0.2 to 0.3 s at
+        # 500,000 events, up to 0.9 s with a wide time filter. An index helped
+        # only the unfiltered case and would slow every insert.
+        top_paths = [
+            {"path": row["path"], "requests": row["n"], "alerts": row["alerts"]}
+            for row in self._conn.execute(
+                f"SELECT CASE WHEN instr(http_path, '?') > 0 "
+                f"THEN substr(http_path, 1, instr(http_path, '?') - 1) "
+                f"ELSE http_path END AS path, "
+                f"COUNT(*) AS n, SUM(is_alert) AS alerts "
+                f"FROM events {where} "
+                f"{'AND' if where else 'WHERE'} http_path IS NOT NULL AND http_method IS NOT '-' "
+                f"GROUP BY path HAVING path <> '' "
+                f"ORDER BY n DESC, path LIMIT 10",
+                params,
+            )
+        ]
+
         return {
             "total_events": totals["total"] or 0,
             "total_alerts": totals["alerts"] or 0,
@@ -613,6 +635,7 @@ class EventStore:
             "by_severity": group("severity_id"),
             "by_class": group("class_uid"),
             "top_sources": top_sources,
+            "top_paths": top_paths,
         }
 
     #: (span_seconds_upper_bound, bucket_seconds). A 6-second simulator run

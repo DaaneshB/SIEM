@@ -17,6 +17,7 @@ export interface Stats {
   by_severity: Record<string, number>;
   by_class: Record<string, number>;
   top_sources: { src_ip: string; events: number; alerts: number }[];
+  top_paths?: { path: string; requests: number; alerts: number }[];
   bucket_seconds?: number;
   timeline?: { bucket_ms: number; total: number; alerts: number }[];
 }

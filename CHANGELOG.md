@@ -40,6 +40,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   used from many addresses is visible without keeping any password.
 - `collect --keep-days N` deletes older events, from every source. Off unless
   given; the compose puller uses 90 days.
+- The dashboard shows the most requested paths, without their query strings,
+  and each request's HTTP status.
 - A threshold breach stays one finding when a log arrives late: the earlier
   finding is widened, and two that turn out to be one are joined.
 
