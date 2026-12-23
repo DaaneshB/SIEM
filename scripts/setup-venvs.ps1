@@ -66,7 +66,7 @@ Write-Host "Using interpreter: $python $($pythonArgs -join ' ')" -ForegroundColo
 $projects = @(
     @{ Name = 'siem';    Dir = '.';       Install = @('-e', '.[dev,detect,dashboard]'); Checks = @('soc_core','yaml','flask','pytest') }
     @{ Name = 'ips';     Dir = 'IPS';     Install = @('-e', '.[dev,dashboard]');        Checks = @('scapy','flask','pytest','ahocorasick') }
-    @{ Name = 'cli_lab'; Dir = 'CLI_lab'; Install = @('-e', '.[dev,dashboard]');        Checks = @('labctl','yaml','flask','pytest') }
+    @{ Name = 'cli_lab'; Dir = 'CLI_lab'; Install = @('-e', '.[dev]');                  Checks = @('labctl','yaml','pytest') }
 )
 
 $summary = @()

@@ -14,8 +14,8 @@ Two sensors produce evidence. One collector normalises it into a shared
 schema. One store holds it. One dashboard reads it.
 
 The important property is that **the sensors do not depend on the SIEM**.
-Both run standalone and each has its own dashboard; `soc_core` is an optional
-consumer. That is why the emit path is fire-and-forget and why a dead
+Both run standalone, and the IPS has its own dashboard; `soc_core` is an
+optional consumer. That is why the emit path is fire-and-forget and why a dead
 collector cannot stop a sensor from inspecting traffic.
 
 ```mermaid

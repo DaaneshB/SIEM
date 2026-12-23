@@ -70,10 +70,9 @@ advances the sliding window, so calling it a second time for the SIEM would
 double-count the hit and trip the threshold early. That's the kind of bug that
 only shows up under load.
 
-**labctl — `follow()`, not `annotate()`.** `annotate()` is also on the
-dashboard's per-request read path, so hooking it there would re-emit the
-entire access log on every page refresh. `follow()` is the one place a line is
-seen exactly once, as it arrives. There's a test for this.
+**labctl — `follow()`, not `annotate()`.** `annotate()` only classifies, so
+that reading a request never sends it. `follow(emit=True)`, which `labctl
+watch` uses, sends each line once, as it arrives. There's a test for this.
 
 `follow()` also passes the access log's **own timestamp** rather than wall
 clock, because `soc_core` derives event identity partly from time — so
@@ -86,7 +85,7 @@ pip install -e /path/to/soc-platform          # makes soc_core importable
 export SOC_STORE_PATH=/path/to/soc_events.db  # both sensors, one store
 
 cd IPS      && sudo -E python -m Handling.sniffer
-cd CLI_lab  && LABCTL_ACCESS_LOG=... python -m dashboard.app
+cd CLI_lab  && LABCTL_ACCESS_LOG=... python -m labctl.cli watch
 ```
 
 Or without the hook, ingesting the log files from outside — no changes to

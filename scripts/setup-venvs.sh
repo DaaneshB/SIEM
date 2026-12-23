@@ -34,7 +34,7 @@ fi
 PROJECTS=(
     "siem|.|-e .[dev,detect,dashboard]|soc_core,yaml,flask,pytest"
     "ips|IPS|-e .[dev,dashboard]|scapy,flask,pytest,ahocorasick"
-    "cli_lab|CLI_lab|-e .[dev,dashboard]|labctl,yaml,flask,pytest"
+    "cli_lab|CLI_lab|-e .[dev]|labctl,yaml,pytest"
 )
 
 failed=0

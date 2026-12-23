@@ -64,9 +64,9 @@ Each project installs editable, so entry points work from any directory.
 ## 2. Verify each project stands alone
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q                         # 451 passed, 8 skipped
-cd IPS;     .\.venv\Scripts\python.exe -m pytest -q; cd ..      # 111 passed
-cd CLI_lab; .\.venv\Scripts\python.exe -m pytest -q; cd ..      #  84 passed
+.\.venv\Scripts\python.exe -m pytest -q
+cd IPS;     .\.venv\Scripts\python.exe -m pytest -q; cd ..
+cd CLI_lab; .\.venv\Scripts\python.exe -m pytest -q; cd ..
 ```
 
 Use **each project's own** interpreter. Running one project's suite with
@@ -298,8 +298,7 @@ store, so they reach the dashboard.
 
 **Juice Shop listens on 3000, and no signature covers port 3000.** Without
 this setting the IPS captures nothing from it and prints a perfectly normal
-summary; the SIEM still fills up, because `labctl watch` reads the access
-log independently, so the gap does not look like a failure anywhere.
+summary, so the gap does not look like a failure anywhere.
 
 ```powershell
 $env:IPS_EXTRA_PORTS = "3000"        # treat 3000 as HTTP

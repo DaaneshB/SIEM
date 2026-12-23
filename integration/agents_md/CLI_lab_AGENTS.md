@@ -28,9 +28,9 @@ This repo is the Docker-based vulnerable-target range with HTTP access-log telem
 2. **`labctl/generated_signatures.py` is generated.** It is compiled from
    `rules/*.yml` in the SIEM repo via `soc-sigma compile`. Edit the Sigma
    rule and recompile; never hand-edit the generated file.
-3. **The dashboard is read-only** and binds `127.0.0.1` only.
-4. The core CLI stays `pyyaml`-only. The dashboard extra may add Flask;
-   nothing else may add a dependency to the base install.
+3. **labctl has no web interface.** The SIEM's dashboard shows its traffic.
+4. The CLI stays `pyyaml`-only. Nothing may add a dependency to the base
+   install.
 5. These are intentionally vulnerable targets. Nothing may bind beyond
    localhost, and no target may be started by anything but an explicit
    `labctl up`.

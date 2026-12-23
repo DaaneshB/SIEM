@@ -2,7 +2,7 @@
 
     python -m soc_core.dashboard.app      # http://127.0.0.1:5100
 
-Three properties inherited deliberately from the two per-sensor dashboards,
+Three properties inherited deliberately from the sensors' own dashboards,
 because they were right there:
 
   * **Read-only at the HTTP surface.** Every route is a GET that observes the store. There is no
@@ -65,7 +65,7 @@ What is new: it reads the *store*, not a log file. That is the whole point.
 Tailing a file caps you at one sensor and one format; querying the store means
 both sensors, arbitrary filters, and cross-sensor correlation.
 
-Port 5100, not 5000, so it can run alongside either per-sensor dashboard
+Port 5100, not 5000, so it can run alongside the IPS's own dashboard
 without a collision.
 
 One caveat on "read-only": every route is a GET and nothing here mutates an
@@ -486,13 +486,10 @@ def api_ops():
     ))
 
 
-#: Where each sensor's own dashboard lives, if it is running. Surfaced so the
-#: unified view can link out to the per-sensor console rather than pretending
-#: it is the only one -- the Week 2 decision was to keep all three, and three
-#: dashboards nobody can navigate between is not really three dashboards.
+#: Where a sensor's own dashboard lives, if it has one and it is running.
+#: labctl has none any more.
 SENSOR_DASHBOARDS = {
     "ips": os.environ.get("SOC_IPS_DASHBOARD_URL", "http://127.0.0.1:5000/"),
-    "labctl": os.environ.get("SOC_LABCTL_DASHBOARD_URL", "http://127.0.0.1:5000/"),
 }
 
 

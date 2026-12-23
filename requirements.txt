@@ -20,7 +20,7 @@
 
 # --- SIEM (soc-core) --------------------------------------------------------
 pyyaml>=6.0                 # Sigma rules (detect extra); also labctl
-flask>=3.0.0                # dashboards: SIEM, IPS, labctl
+flask>=3.0.0                # dashboards: SIEM, IPS
 gunicorn>=21 ; sys_platform != "win32"   # server extra; the container's WSGI server, Unix only
 
 # --- IPS --------------------------------------------------------------------

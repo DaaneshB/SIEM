@@ -96,7 +96,7 @@ Then activate the one you want:
 |---|---|---|
 | soc-platform (root) | `.venv\Scripts\Activate.ps1` | `-e ".[dev,detect,dashboard]"` |
 | `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
-| `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev,dashboard]"` |
+| `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 
 `.venv/` is gitignored in all three. Two notes worth knowing: the IPS needs
 [Npcap](https://npcap.com) for *live* capture but not for its tests or
@@ -217,8 +217,8 @@ soc-sigma thresholds --db soc_events.db          # rate-based rules
 soc-sigma falsepositives --corpus samples/benign.log
 ```
 
-The dashboard runs on **5100**, so it sits alongside either per-sensor
-dashboard (both bind 5000) rather than replacing them.
+The dashboard runs on **5100**, so it sits alongside the IPS's own dashboard
+(5000) rather than replacing it.
 
 Against your own running systems:
 

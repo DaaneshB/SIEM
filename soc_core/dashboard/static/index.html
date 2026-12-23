@@ -2,9 +2,9 @@
 <!--
   Unified SOC dashboard.
 
-  Single file, no build step, Chart.js from CDN -- the same stack both
-  per-sensor dashboards already use. Matching them was deliberate: three
-  dashboards a reviewer can read end to end beats one that needs npm install.
+  Single file, no build step, Chart.js vendored -- close to what the
+  IPS's own dashboard uses. Matching it was deliberate: a page a reviewer can
+  read end to end beats one that needs npm install.
 -->
 <html lang="en">
 <head>
@@ -564,9 +564,7 @@ async function loadFilterOptions(){
   $('#f-attack').innerHTML = '<option value="">all attack classes</option>' +
     f.attack_classes.map(s => `<option>${esc(s)}</option>`).join('');
 
-  // Link out to each sensor's own console. The Week 2 decision was to keep all
-  // three dashboards; three dashboards you cannot navigate between is not
-  // really three dashboards.
+  // Link out to a sensor's own console, where it has one.
   //
   // The href goes through safeUrl(), not esc(): entity-escaping a
   // `javascript:` or `data:` URL leaves it working. These URLs come from the

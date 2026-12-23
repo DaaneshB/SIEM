@@ -16,6 +16,10 @@ What is here instead:
 | `patches/CLI_lab.patch` | applyable diff against `DaaneshB/CLI_lab@main` |
 | `IPS/`, `CLI_lab/` | the changed files alone, readable without applying anything |
 
+**This is a record of the first integration.** Both sensors carry these changes
+on their working branches and have moved on since, so the patches and copies no
+longer match them.
+
 ## Applying
 
 ```bash
