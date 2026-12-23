@@ -105,3 +105,16 @@ Thumbs.db
 # coverage.py output
 .coverage
 htmlcov/
+
+# Build-time copy of rules/ (setup.py); rules/ is the source of truth.
+/soc_core/rules/
+# docker-compose.yml puller secrets (the VPS key). Never committed.
+/.secrets/
+/.env
+
+# Built or fetched locally, never committed.
+/build/
+/dist/
+/ipsd
+*.ndjson
+.soc-pull-state.json

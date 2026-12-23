@@ -494,8 +494,21 @@ def test_reaching_the_row_cap_is_logged(store, caplog):
     with caplog.at_level(logging.WARNING, logger="soc_core.store.sqlite_store"):
         got = store.threshold_candidates(
             field="src_ip", attack_class="brute_force", max_rows=4)
-    assert sum(len(v) for v in got.values()) == 4
-    assert any("hit the 4-row cap" in r.getMessage() for r in caplog.records)
+    # The one group was only partly read, so it is dropped rather than
+    # evaluated as though 4 of its 10 events were all of them.
+    assert got == {}
+    assert any("hit the 4-row cap" in r.getMessage() and "dropped" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_the_row_cap_keeps_whole_groups_it_finished(store):
+    first = [NOW_MS + i * 1000 for i in range(3)]
+    second = [NOW_MS + i * 1000 for i in range(10)]
+    store.insert_many(_brute_force_event("198.51.100.11", t) for t in first)
+    store.insert_many(_brute_force_event("198.51.100.12", t) for t in second)
+    got = store.threshold_candidates(
+        field="src_ip", attack_class="brute_force", max_rows=5)
+    assert got == {"198.51.100.11": first}
 
 
 def test_the_threshold_query_uses_the_covering_index(tmp_path):

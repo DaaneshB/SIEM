@@ -1,8 +1,19 @@
 """Compile Sigma rules to DaaneshB/IPS `Configurations/rules.json`.
 
-Output shape is unchanged from what the IPS ships today:
+Output shape:
 
-    [{"name": str, "pattern": str, "ports": [int, ...]}, ...]
+    [{"name": str, "pattern": str, "ports": [int, ...],
+      "action": "block" | "alert", "severity": str, "rule_id": str}, ...]
+
+`name`, `pattern` and `ports` are what the IPS has always read. `action`,
+`severity` and `rule_id` were added so a rule can be alert-only and so an
+event can name the Sigma rule it came from; a sensor that predates them
+ignores them.
+
+`action` comes from `x-soc-platform.action` when the rule sets one, and is
+otherwise derived from `status`: an `experimental` rule alerts and never
+blocks, anything else may block. A rule that has not earned `stable` should
+not be able to firewall an address.
 
 One entry per *pattern*, not per rule, because that is what the Aho-Corasick
 automaton consumes -- `PatternMatcher` adds each rule's single pattern as one
@@ -36,6 +47,20 @@ def _generated_name(rule: SigmaRule, pattern: str, index: int) -> str:
     return f"{rule.title} [{index}]"
 
 
+ACTIONS = ("block", "alert")
+
+
+def rule_action(rule: SigmaRule) -> str:
+    """The response the IPS may take on this rule's matches."""
+    explicit = rule.custom.get("action")
+    if explicit is not None:
+        if explicit not in ACTIONS:
+            raise ValueError(f"{rule.title}: x-soc-platform.action must be one of "
+                             f"{ACTIONS}, not {explicit!r}")
+        return explicit
+    return "alert" if rule.status == "experimental" else "block"
+
+
 def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[str]]:
     """Return (rules.json entries, skipped-rule notes)."""
     entries: list[dict[str, Any]] = []
@@ -44,7 +69,7 @@ def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[
     seen_patterns: dict[str, str] = {}
 
     for rule in rules:
-        if rule.custom.get("kind") == "threshold":
+        if rule.custom.get("kind") == "threshold" and rule.is_keyword_rule:
             # A threshold rule still compiles its keywords here. The keywords
             # identify *candidates*; the rate logic escalates them, and that
             # runs over the store because it needs state.
@@ -63,12 +88,12 @@ def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[
             continue
         if not rule.is_keyword_rule:
             skipped.append(
-                f"{rule.title}: field-bound selection, no equivalent on the "
+                f"UNSUPPORTED: {rule.title}: field-bound selection, no equivalent on the "
                 f"IPS packet path (no parsed fields to bind to)"
             )
             continue
         if not rule.ports:
-            skipped.append(f"{rule.title}: no x-soc-platform.ports, cannot scope capture")
+            skipped.append(f"UNSUPPORTED: {rule.title}: no x-soc-platform.ports, cannot scope capture")
             continue
 
         legacy = rule.legacy_rule_names
@@ -87,6 +112,9 @@ def compile_ips(rules: Iterable[SigmaRule]) -> tuple[list[dict[str, Any]], list[
                 "name": legacy.get(pattern) or _generated_name(rule, pattern, index),
                 "pattern": pattern,
                 "ports": sorted(rule.ports),
+                "action": rule_action(rule),
+                "severity": rule.level,
+                "rule_id": rule.id,
             })
 
     return entries, skipped + notes_threshold

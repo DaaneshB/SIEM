@@ -2,6 +2,7 @@
 
     soc-ingest listen                              # live push from both sensors
     soc-ingest pull --host hp --path /var/log/honeypot.ndjson
+    soc-ingest pull --host hp --source ips
     soc-ingest backfill --source ips    --path ips_events.log
     soc-ingest backfill --source labctl --path access.log --target juice-shop
     soc-ingest tail     --source labctl --path access.log
@@ -63,9 +64,30 @@ _log = logging.getLogger(__name__)
 
 
 def _map_file(source: str, path: str, target: Optional[str]) -> Iterator[dict[str, Any]]:
-    if source == "ips":
-        return ips_mapper.map_file(path)
-    return labctl_mapper.map_file(path, target=target)
+    """Every mappable line of `path`, skipping (and counting) any that raise.
+
+    Not the mappers' own `map_file`: those let a mapper exception escape the
+    generator, and `insert_many` consumes it, so one malformed line (a
+    labctl status of 999 raises OcsfValidationError) ended the backfill.
+    """
+    failed = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    event = _map_line(source, line, target)
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    _log.warning("skipped a line that failed to map: %s",
+                                 type(exc).__name__)
+                    continue
+                if event is not None:
+                    yield event
+    except FileNotFoundError:
+        return
+    if failed:
+        print(f"  note: {failed} line(s) failed to map and were skipped",
+              file=sys.stderr)
 
 
 def _map_line(source: str, line: str, target: Optional[str]) -> Optional[dict[str, Any]]:
@@ -159,9 +181,23 @@ def cmd_tail(args: argparse.Namespace) -> int:
                     position = 0
 
                 if size > position:
-                    with open(args.path, "r", encoding="utf-8", errors="replace") as handle:
+                    # Bytes, and only whole lines. Text mode handed a line
+                    # still being written (no newline yet) to the mapper and
+                    # moved past it, so a record written in two pieces became
+                    # two corrupt ones; and `tell()` on a text handle with
+                    # errors="replace" is not a byte offset to trust.
+                    with open(args.path, "rb") as handle:
                         handle.seek(position)
-                        for line in handle:
+                        chunk = handle.read(size - position)
+                    consumed = chunk.rfind(b"\n") + 1
+                    for raw_line in chunk[:consumed].splitlines():
+                        line = raw_line.decode("utf-8", errors="replace")
+                        if not line.strip():
+                            continue
+                        # One bad line skips that line. Unguarded, a mapper
+                        # rejecting it (a labctl status of 999 raises
+                        # OcsfValidationError) ended `tail` altogether.
+                        try:
                             # Nested rather than an elif chain on
                             # `store.insert(...)`. The chain sent a line that
                             # mapped fine but was already stored on to the
@@ -187,7 +223,11 @@ def cmd_tail(args: argparse.Namespace) -> int:
                                         print(_format_ops(record))
                             else:
                                 unparsed += 1
-                        position = handle.tell()
+                        except Exception as exc:  # noqa: BLE001
+                            unparsed += 1
+                            _log.warning("skipped a line that failed to map "
+                                         "or store: %s", type(exc).__name__)
+                    position += consumed
                 time.sleep(args.poll)
         except KeyboardInterrupt:
             suffix = f", {ops_inserted} ops records" if ops_inserted else ""
@@ -290,8 +330,21 @@ def cmd_listen(args: argparse.Namespace) -> int:
     return 0
 
 
+#: Default remote log per pull source, matching deploy/honeypot-vps.sh.
+PULL_PATHS = {
+    "honeypot": "/var/log/honeypot/honeypot.ndjson",
+    "ips": "/var/log/ipsd/ips_events.log",
+}
+
+
 def cmd_pull(args: argparse.Namespace) -> int:
-    """Fetch honeypot observations over SSH and ingest them.
+    """Fetch a VPS sensor's log over SSH and ingest it.
+
+    `--source honeypot` (the default) reads the honeypot's NDJSON; `--source
+    ips` reads the IPS log the same deploy runs in front of it. Before the
+    source existed the mapper was hardcoded, so the IPS on the VPS had no
+    route into the SIEM at all: its push target is 127.0.0.1 on the VPS,
+    where nothing listens, and the pull could only parse honeypot records.
 
     The home side initiates. The honeypot holds no credential that reaches
     anything here, and cannot open a connection inward -- which is the whole
@@ -301,9 +354,28 @@ def cmd_pull(args: argparse.Namespace) -> int:
     from soc_core.ingest.pull import DEFAULT_STATE_PATH, PullState, fetch_lines
     from soc_core.mappers import honeypot as honeypot_mapper
 
+    source = getattr(args, "source", None) or "honeypot"
+    path = args.path or PULL_PATHS[source]
+    if source == "ips":
+        # The IPS log is naive local time *on the VPS*, which is UTC on
+        # practically every cloud image; the home machine's zone would be
+        # wrong. SOC_IPS_LOG_TZ still wins when set.
+        os.environ.setdefault("SOC_IPS_LOG_TZ", "UTC")
+        # Checked before anything is fetched. The loop below counts a mapper
+        # exception as one unparsed line, so a bad zone rejected every line
+        # and the saved offset then skipped them all for good.
+        try:
+            ips_mapper.log_timezone()
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        mapper = ips_mapper.map_line
+    else:
+        mapper = honeypot_mapper.map_line
+
     state = PullState(args.state or DEFAULT_STATE_PATH)
     result, lines = fetch_lines(
-        args.host, args.path, state,
+        args.host, path, state,
         identity=args.identity, port=args.ssh_port)
 
     # Printed before the error check, because a degraded pull is worth
@@ -337,6 +409,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
         return 0
 
     events = []
+    ops_records = []
     unparsed = 0
     for line in lines:
         # Every line is caught, not just the ones the mapper expects to
@@ -354,17 +427,30 @@ def cmd_pull(args: argparse.Namespace) -> int:
         # sensor emitting shapes it anticipated. The boundary belongs here,
         # where one bad record costs one record.
         try:
-            event = honeypot_mapper.map_line(line)
+            event = mapper(line)
         except Exception:  # noqa: BLE001 - a sensor must not wedge its collector
             unparsed += 1
             continue
         if event is None:
+            if source == "ips":
+                # The IPS log interleaves detections and housekeeping (the
+                # startup banner, heartbeats, firewall failures); the ops
+                # mapper takes the second kind, as backfill does.
+                try:
+                    op = ops_mapper.map_line(line)
+                except Exception:  # noqa: BLE001
+                    op = None
+                if op is not None:
+                    ops_records.append(op)
+                    continue
             unparsed += 1
         else:
             events.append(event)
 
     with EventStore(args.db) as store:
         outcome = store.insert_many(events)
+        if ops_records:
+            store.insert_ops_many(ops_records)
 
     # The offset only advances after a successful write. A crash between
     # fetch and insert re-fetches rather than skipping, and the uid makes
@@ -514,16 +600,23 @@ def build_parser() -> argparse.ArgumentParser:
     listen.set_defaults(func=cmd_listen)
 
     pull = subparsers.add_parser(
-        "pull", help="fetch honeypot observations over SSH and ingest them")
+        "pull", help="fetch a VPS sensor's log (honeypot or IPS) over SSH and ingest it")
     pull.add_argument("--host", required=True,
-                      help="ssh destination, e.g. root@198.51.100.10")
-    pull.add_argument("--path", default="/var/log/honeypot/honeypot.ndjson",
-                      help="remote NDJSON log")
+                      help="ssh destination, e.g. socpull@198.51.100.10")
+    pull.add_argument("--source", choices=sorted(PULL_PATHS), default="honeypot",
+                      help="which sensor's log (default honeypot)")
+    pull.add_argument("--path", default=None,
+                      help="remote log (default: /var/log/honeypot/honeypot.ndjson "
+                           "for honeypot, /var/log/ipsd/ips_events.log for ips)")
     pull.add_argument("--identity", default=None,
                       help="ssh private key (default: your agent/config)")
-    pull.add_argument("--ssh-port", type=int, default=22,
-                      help="ssh port on the honeypot; note the deploy script "
-                           "moves sshd off 22 so the honeypot can listen there")
+    # 2222, not 22: deploy/honeypot-vps.sh moves the real sshd to 2222 and
+    # puts the fake SSH on 22. Defaulting to 22 had a forgotten flag connect
+    # to the honeypot itself, which recorded the operator as an attacker.
+    pull.add_argument("--ssh-port", type=int, default=2222,
+                      help="admin ssh port on the honeypot (default 2222, "
+                           "where deploy/honeypot-vps.sh moves sshd; 22 is "
+                           "the fake SSH)")
     pull.add_argument("--state", default=None,
                       help="where byte offsets are kept "
                            "(default: $SOC_PULL_STATE or ~/.soc-pull-state.json)")

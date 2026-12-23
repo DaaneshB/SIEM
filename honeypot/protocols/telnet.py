@@ -44,17 +44,42 @@ def handle(sock, observation, read) -> None:
     # Up to MAX_CREDENTIALS down one connection. Real botnets try several
     # pairs before reconnecting, and each one is the interesting data; three
     # was an arbitrary limit that threw most of a brute-force run away.
+    #
+    # Input is split into lines here rather than taking each read() as one
+    # line. Bots commonly send "user\r\npass\r\nuser\r\npass\r\n" in a
+    # single packet without waiting for prompts, and that used to be stored
+    # as one username containing every line and an empty password.
+    pending = bytearray()
+    closed = False
+
+    def next_line() -> bytes | None:
+        nonlocal closed
+        while b"\n" not in pending:
+            if closed:
+                break
+            chunk = read(until=b"\n")
+            if not chunk:
+                closed = True
+                break
+            pending.extend(chunk)
+        if not pending:
+            return None
+        cut = pending.find(b"\n")
+        if cut < 0:
+            line, pending[:] = bytes(pending), b""
+        else:
+            line, pending[:] = bytes(pending[:cut + 1]), pending[cut + 1:]
+        return line
+
     attempts = 0
     try:
         while attempts < MAX_CREDENTIALS:
             sock.sendall(LOGIN_PROMPT)
-            username = read(until=b"\n")
+            username = next_line()
             if not username:
                 break
             sock.sendall(PASSWORD_PROMPT)
-            password = read(until=b"\n")
-            if password is None:
-                password = b""
+            password = next_line() or b""
             observation.credentials.append([_line(username), _line(password)])
             attempts += 1
             sock.sendall(FAILURE)

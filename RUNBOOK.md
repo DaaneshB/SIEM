@@ -75,7 +75,11 @@ doesn't.
 
 The 8 skips are the `socd` parity tests, and they stay skipped until step 3.
 
-## 3. Build `socd` (Rust) — **UNVERIFIED, never compiled**
+## 3. Build `socd` (Rust)
+
+Compiled and tested for the first time on 2026-12-14 (`cargo test` green,
+`tests\test_parity.py` runs instead of skipping). The notes below are from
+before that and still apply to a first build on a new machine.
 
 ```powershell
 cd socd
@@ -471,31 +475,86 @@ first so the collector is listening on 5140.
 
 Real attackers, real geolocation, nothing of yours on the box.
 
-```bash
-# on the VPS, as root, from a fresh Ubuntu/Debian image
-scp -r honeypot deploy root@<vps>:/opt/
-ssh root@<vps> 'bash /opt/deploy/honeypot-vps.sh'
+Prerequisites: a fresh Ubuntu 22.04/24.04 or Debian 12 VPS, root login with
+**your SSH key already installed**. The script disables password login and
+refuses to run if `/root/.ssh/authorized_keys` is empty, because otherwise
+that is a lockout.
+
+```powershell
+# from SIEM_Proj on your machine (Windows ships ssh/scp)
+ssh-keygen -t ed25519 -f $HOME\.ssh\honeypot_admin      # once
+# add honeypot_admin.pub in the provider's panel when creating the VPS,
+# or paste it into /root/.ssh/authorized_keys over the provider's console
+
+scp -i $HOME\.ssh\honeypot_admin -r honeypot deploy root@<vps>:/opt/
+# Optional, the IPS in front (alert mode): a Linux ipsd built in Docker
+docker build -t ipsd -f IPS/ipsd/Dockerfile IPS
+docker create --name ipsd-x ipsd; docker cp ipsd-x:/usr/local/bin/ipsd .\ipsd; docker rm ipsd-x
+ssh -i $HOME\.ssh\honeypot_admin root@<vps> 'mkdir -p /opt/ipsd'
+scp -i $HOME\.ssh\honeypot_admin ipsd IPS/Configurations/rules.json IPS/ipsd/deploy/ipsd.service root@<vps>:/opt/ipsd/
+# ADMIN_CIDR: your home address, so only you can reach admin ssh on 2222
+ssh -i $HOME\.ssh\honeypot_admin root@<vps> 'ADMIN_CIDR=<your-ip>/32 bash /opt/deploy/honeypot-vps.sh'
+
+# in a NEW window, before closing the first one:
+ssh -i $HOME\.ssh\honeypot_admin -p 2222 root@<vps> 'systemctl status honeypot --no-pager'
 ```
 
 The script moves sshd to 2222 **before** anything binds port 22, so your
-admin access and the honeypot's SSH listener never contend. **Reconnect on
-2222 before closing that session** — getting this backwards locks you out of
-the box.
+admin access and the honeypot's SSH listener never contend, and it stops
+before touching port 22 if sshd did not actually move. It handles two traps
+of current cloud images: Ubuntu's socket-activated sshd (`ssh.socket`, which
+ignores a plain service restart) and a provider's
+`sshd_config.d/50-cloud-init.conf` re-enabling passwords (settings now go in
+a `00-` drop-in, which sshd reads first). **Reconnect on 2222 before closing
+that session** — getting this backwards locks you out of the box.
 
-It then creates an unprivileged user, grants low-port binding via a
-capability on a private copy of the interpreter rather than running as root,
+**Not yet verified on a real VPS.** The script has been syntax-checked and its
+pieces exercised in isolation; the first real run is the test.
+
+It then creates an unprivileged user, grants low-port binding via an ambient
+capability in the unit rather than running as root,
 installs a systemd unit with the kernel restrictions systemd can enforce
 (`ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute`, a write
 path limited to the log directory), opens only the honeypot ports plus admin
-ssh, and sets up rotation so the disk cannot fill.
+ssh, rejects any new outbound connection from the honeypot's service account
+(replies to attackers still flow), and sets up rotation so the disk cannot
+fill. If `/opt/ipsd/ipsd` is there it installs ipsd in front of the
+listeners (alert mode, ipset backend, your `ADMIN_CIDR` and the deploying
+session's address allowlisted, log in `/var/log/ipsd`). Last, it creates
+`socpull`, a read-only account in the log groups whose keys carry `restrict`:
+the pull logs in as that, never as root. It prints the host key fingerprints
+at the end: compare them with what your first manual `ssh -p 2222` shows. The
+pull itself never prompts; it accepts a new host key on first use.
 
-Then pull from home, on a schedule:
+Then pull from home, the honeypot and the IPS:
 
 ```powershell
 .\.venv\Scripts\python.exe -m soc_core.ingest pull `
-    --host root@<vps> --ssh-port 2222 `
+    --host socpull@<vps> --ssh-port 2222 --identity $HOME\.ssh\honeypot_admin `
     --path /var/log/honeypot/honeypot.ndjson
+.\.venv\Scripts\python.exe -m soc_core.ingest pull `
+    --host socpull@<vps> --ssh-port 2222 --identity $HOME\.ssh\honeypot_admin `
+    --source ips
 ```
+
+The IPS log carries naive local time. `--source ips` reads it as UTC, which
+is what cloud images run on; set `SOC_IPS_LOG_TZ` if your VPS is not on UTC
+(a `+HH:MM` offset works everywhere; a zone name on Windows needs `tzdata`).
+
+On a schedule (every 5 minutes, while you are logged in):
+
+```powershell
+$py   = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$pullArgs = "-m soc_core.ingest pull --host socpull@<vps> --ssh-port 2222 " +
+        "--identity $HOME\.ssh\honeypot_admin --path /var/log/honeypot/honeypot.ndjson"
+$act  = New-ScheduledTaskAction -Execute $py -Argument $pullArgs -WorkingDirectory (Get-Location)
+$trig = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+        -RepetitionInterval (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName "soc-honeypot-pull" -Action $act -Trigger $trig
+```
+
+Byte offsets persist between runs (`--state`), so each pull fetches only
+what is new. A pull that fails reports and exits; the next one resumes.
 
 Home initiates every connection. The honeypot holds no credential that
 reaches your network and cannot connect inward — which is why this is a pull
@@ -525,6 +584,38 @@ is not redistributed here. Special-purpose ranges (RFC 5737 documentation,
 RFC 1918 private, loopback, CGNAT) resolve to a named scope and are never
 given coordinates, so the lab range cannot end up plotted at 0,0 in the Gulf
 of Guinea.
+
+## 6c. The Rust IPS sensor (`ipsd`) — not yet run on the VPS
+
+`IPS/ipsd` is the Rust rewrite of the IPS, held to the Python sensor by
+tests (same settings, log lines, SIEM messages and block decisions). It has
+been tested in containers and Linux network namespaces, not on the VPS yet;
+the plan's next step is to run it there in alert mode beside the Python
+sensor and compare a day of events before trusting it.
+
+```powershell
+cd IPS\ipsd
+cargo build --release                    # replay only, builds anywhere
+cargo test --release
+cd ..
+.\ipsd\target\release\ipsd replay --pcap eval-out\attack-vectors.pcap --events -
+.\ipsd\target\release\ipsd config --dump
+```
+
+On the VPS (Linux), live:
+
+```bash
+apt install libpcap0.8 iptables ipset conntrack      # build also needs libpcap-dev
+cargo build --release --features live
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./target/release/ipsd run
+ipsd list                  # what it blocked
+ipsd unblock --all         # undo
+```
+
+To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
+(install steps at the top of the file), or the container in
+`IPS/ipsd/Dockerfile`. Both start in alert mode with the ipset backend. Set
+`IPS_ALLOWED_IPS` to your own address before switching to `IPS_MODE=block`.
 
 ## 7. Read the results
 

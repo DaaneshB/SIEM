@@ -30,7 +30,7 @@ export function Overview() {
     t: new Date(b.bucket_ms).toLocaleTimeString([], {
       hour: "2-digit", minute: "2-digit", hour12: false,
     }),
-    events: b.events,
+    events: b.total,
     alerts: b.alerts,
   }));
 

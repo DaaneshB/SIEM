@@ -285,6 +285,12 @@ SIGMA_TITLE_ALIASES: dict[str, str] = {
     "Network Service Discovery": "network_discovery",
     "Automated Scanner Payload Signature": "scanner",
     "Automated Scanner User-Agent": "scanner",
+    "Internet Scanner User-Agent Keyword": "scanner",
+    "Telnet IoT Default Credential": "brute_force",
+    "Telnet Botnet Shell Command": "cmd_injection",
+    "RDP Scanner Cookie": "network_discovery",
+    "AWS Access Key ID in Request": "credential_access",
+    "Remote File Inclusion by Host Shape": "file_inclusion",
 }
 
 IPS_RULE_ALIASES.update(SIGMA_TITLE_ALIASES)
@@ -306,6 +312,16 @@ LABCTL_ALIASES.update(SIGMA_TITLE_ALIASES)
 
 _NORMALIZED_IPS = {k.casefold(): v for k, v in IPS_RULE_ALIASES.items()}
 _NORMALIZED_LABCTL = {k.casefold(): v for k, v in LABCTL_ALIASES.items()}
+
+
+def label_aliases() -> dict[str, str]:
+    """Every sensor label this module resolves, case-folded, -> taxonomy uid.
+
+    Compiled into the socd rule pack. A rule socd cannot match itself is not
+    in the pack, but a sensor can still push its label, and socd stored those
+    as `unclassified` while the Python receiver classified them.
+    """
+    return {**_NORMALIZED_LABCTL, **_NORMALIZED_IPS}
 
 
 def classify_ips_rule(rule_name: Optional[str]) -> AttackClass:

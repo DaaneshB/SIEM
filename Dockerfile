@@ -23,12 +23,6 @@
 #     forward -- ~1 MB of JS and CSS instead of a 200 MB dependency tree with
 #     a toolchain in it.
 #   * **`tests/`, `socd/`, `IPS/`, `CLI_lab/`, `docs/`.** None of it runs here.
-#   * **`rules/*.yml`.** `soc-sigma` resolves its rule directory relative to
-#     the repository root, two levels above the package (`RULES_DIR` in
-#     soc_core/detect/sigma.py), so an installed wheel cannot find the rules
-#     at all -- packaged or not. That is a real packaging gap, recorded in
-#     CHANGELOG.md; it is not worked around here with a copy of the rules in
-#     a path the code does not look at. Rule tooling runs from a checkout.
 #   * **A compiler, `npm`, or the `build` module.** The final stage installs
 #     wheels and nothing else; `--only-binary=:all:` makes that a failure
 #     rather than a silent fallback to a source build.
@@ -72,8 +66,11 @@ WORKDIR /src
 # record what resolved here and pin it -- `pip freeze` in this stage.
 RUN pip install --no-cache-dir build "setuptools>=68" wheel
 
-COPY pyproject.toml LICENSE ./
+COPY pyproject.toml setup.py LICENSE ./
 COPY soc_core ./soc_core
+# setup.py copies these into the wheel as soc_core/rules. Without them the
+# installed mappers found no rules and classified every request as benign.
+COPY rules ./rules
 # The bundle from stage 1, landing where setuptools' package-data glob
 # (`dashboard/static/**/*`) will pick it up.
 COPY --from=ui /src/soc_core/dashboard/static/ui ./soc_core/dashboard/static/ui
@@ -81,7 +78,7 @@ COPY --from=ui /src/soc_core/dashboard/static/ui ./soc_core/dashboard/static/ui
 # --no-isolation: setuptools and wheel are already installed above, and the
 # alternative downloads them again into a throwaway venv on every build.
 RUN python -m build --wheel --no-isolation --outdir /dist \
- && python -c "import sys, pathlib; w=list(pathlib.Path('/dist').glob('*.whl')); sys.exit(0 if len(w)==1 else 1)"
+ && python -c "import sys, pathlib, zipfile; w=list(pathlib.Path('/dist').glob('*.whl')); sys.exit(0 if len(w)==1 and any(n.startswith('soc_core/rules/') and n.endswith('.yml') for n in zipfile.ZipFile(w[0]).namelist()) else 1)"
 
 # --------------------------------------------------------------------------
 # 3. Runtime.
@@ -110,6 +107,12 @@ ENV SOC_LOG_LEVEL=INFO SOC_LOG_FORMAT=json
 # /var/lib/soc is created and chowned here: a named volume mounted over an
 # existing directory inherits that directory's ownership on first use, which
 # is what lets an unprivileged process write to it without a chown at boot.
+# openssh-client: `soc-ingest pull` shells out to ssh to fetch the VPS logs.
+# Without it the `puller` service could not run in this image at all.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-client \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --system --gid 10001 soc \
  && useradd --system --uid 10001 --gid soc --home-dir /var/lib/soc \
             --shell /usr/sbin/nologin soc \
@@ -157,7 +160,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # wedged worker is never recycled either, and the thing that notices is the
 # healthcheck above.
 #
+# Threads must stay well above SOC_DASHBOARD_STREAM_CLIENTS. Each SSE stream
+# holds a thread for its whole lifetime, so with threads == stream cap (8 and
+# 8, as this shipped) eight open tabs took every thread and /healthz, the API
+# and the cap's own 503 all hung. 16 threads against a cap of 8 leaves half for
+# everything else.
+#
 # The collector overrides this with `soc-ingest listen`; see
 # docker-compose.yml.
-CMD ["gunicorn", "--workers", "1", "--threads", "8", "--timeout", "0", \
+CMD ["gunicorn", "--workers", "1", "--threads", "16", "--timeout", "0", \
      "--bind", "0.0.0.0:5100", "soc_core.dashboard.app:app"]

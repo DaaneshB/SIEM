@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::matcher::Matcher;
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // deserialised for format checks, not read
 pub struct VectorFile {
     #[serde(default)]
     pub rulepack_version: u32,
@@ -29,6 +30,7 @@ pub struct VectorFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // expect_* are read by the Python harness, not here
 pub struct Vector {
     pub id: String,
     pub text: String,
@@ -69,8 +71,7 @@ pub fn run(matcher: &Matcher, vectors_path: &Path) -> Result<SelftestReport> {
         .map(|vector| {
             let hits = matcher.matches_text(&vector.text);
             let mut rules: Vec<String> = hits.iter().map(|h| h.rule_title.clone()).collect();
-            let mut classes: Vec<String> =
-                hits.iter().map(|h| h.attack_class.clone()).collect();
+            let mut classes: Vec<String> = hits.iter().map(|h| h.attack_class.clone()).collect();
             rules.sort();
             rules.dedup();
             classes.sort();

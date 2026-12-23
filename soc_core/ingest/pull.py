@@ -344,6 +344,14 @@ def _ssh(host: str, command: str, identity: Optional[str] = None,
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
+        # The far end is a box the design assumes is compromised. Forwarding
+        # turned on in the operator's ~/.ssh/config (ForwardAgent yes is a
+        # common convenience) would hand it the agent's keys. Command-line
+        # -o options win over the config file.
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "PermitLocalCommand=no",
         "-o", f"ConnectTimeout={SSH_TIMEOUT_SECONDS}",
         "-p", str(port),
     ]
@@ -523,7 +531,87 @@ def remote_size(host: str, path: str, **kw) -> Optional[int]:
 
 
 def fetch(host: str, path: str, state: PullState, **kw) -> PullResult:
-    """Fetch new bytes since the last run.
+    """Fetch new bytes since the last run, including the tail of a rotated file.
+
+    Rotation used to lose data silently. Anything written between the last
+    pull and the rotation went into the rotated file, the pull restarted the
+    new file from zero, and nothing said so. Now, when the file was replaced
+    (new inode) and `<path>.1` still carries the old inode -- logrotate's
+    `create` + `delaycompress` layout, which deploy/honeypot-vps.sh sets up
+    -- the rest of it is fetched from the stored offset first. When it cannot
+    be, the result carries a warning instead of staying quiet.
+    """
+    previous_offset = state.offset(host, path)
+    previous_inode = state.inode(host, path)
+    result = _fetch_one(host, path, state, **kw)
+    if result.error or not result.rotated or previous_offset == 0:
+        return result
+
+    if not previous_inode or state.inode(host, path) == previous_inode:
+        result.warnings.append(
+            f"{path} was rotated in place (same inode); anything written "
+            f"after the last pull and before the rotation was not collected. "
+            f"Use logrotate `create` rather than `copytruncate`.")
+        return result
+
+    rotated_path = path + ".1"
+    old = remote_stat(host, rotated_path, **kw)
+    if old is None or old.error or old.inode != previous_inode:
+        result.warnings.append(
+            f"{path} was rotated and {rotated_path} is not the previous file "
+            f"(missing, compressed, or already rotated again); anything "
+            f"written after the last pull and before the rotation was not "
+            f"collected")
+        return result
+    if old.size <= previous_offset:
+        return result
+
+    window = min(old.size - previous_offset, MAX_FETCH_BYTES)
+    command = (f"tail -c +{previous_offset + 1} {shlex.quote(rotated_path)} "
+               f"| head -c {window}")
+    try:
+        fetched = _ssh(host, command, **kw)
+    except (subprocess.SubprocessError, OSError) as exc:
+        result.warnings.append(
+            f"could not read the rest of {rotated_path}: {type(exc).__name__}")
+        return result
+    data = (fetched.stdout or b"")[:window]
+    consumed = data.rfind(b"\n") + 1
+    recovered = split_records(data[:consumed])
+    result.lines_text = recovered + result.lines_text
+    result.lines += len(recovered)
+    result.fetched_bytes += len(data)
+    result.warnings.append(
+        f"recovered {len(recovered)} line(s) from {rotated_path} written "
+        f"before the rotation")
+    if window < old.size - previous_offset:
+        result.skipped_bytes += old.size - previous_offset - window
+    return result
+
+
+def split_records(data: bytes) -> list[str]:
+    """Whole NDJSON records from `data`, split on b"\\n" only.
+
+    `str.splitlines()` also breaks on U+2028, U+2029, U+0085, \\x1c-\\x1e,
+    \\v and \\f. The honeypot writes with ensure_ascii=False, so those reach
+    the log unescaped inside attacker-controlled strings, and a splitlines()
+    pull cut such a record into fragments that each failed to parse: an
+    attacker could make their own observation disappear by ending a payload
+    with U+2028. JSON forbids a raw \\n inside a string, so b"\\n" is the
+    only record boundary. A trailing \\r (CRLF) is dropped.
+    """
+    out = []
+    for raw in data.split(b"\n"):
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        line = raw.decode("utf-8", errors="replace")
+        if line.strip():
+            out.append(line)
+    return out
+
+
+def _fetch_one(host: str, path: str, state: PullState, **kw) -> PullResult:
+    """Fetch new bytes since the last run, from `path` alone.
 
     Rotation is detected by inode first and size second:
 
@@ -622,7 +710,15 @@ def fetch(host: str, path: str, state: PullState, **kw) -> PullResult:
 
     quoted = shlex.quote(path)
     try:
-        result = _ssh(host, f"tail -c +{probe_offset + 1} {quoted}", **kw)
+        # Bounded on both ends. `tail -c +N` alone returns whatever the
+        # remote has *now*, and the remote is assumed compromised: a file
+        # reported as 500 bytes then grown to 800 KB was fetched whole into
+        # memory and recorded an offset past the probed size, which the next
+        # run read as a rotation. `head -c` caps the transfer at the window
+        # that was probed; the slice below enforces it even if the remote's
+        # `head` does not.
+        result = _ssh(host, f"tail -c +{probe_offset + 1} {quoted} | "
+                            f"head -c {size - probe_offset}", **kw)
     except (subprocess.SubprocessError, OSError) as exc:
         return PullResult(host, 0, 0, rotated, state.offset(host, path),
                           error=f"{type(exc).__name__}: {exc}",
@@ -637,8 +733,14 @@ def fetch(host: str, path: str, state: PullState, **kw) -> PullResult:
         return PullResult(host, 0, 0, rotated, state.offset(host, path),
                           error=detail or "ssh failed", warnings=warnings)
 
-    data = result.stdout or b""
+    data = (result.stdout or b"")[:size - probe_offset]
     fetched = len(data)
+    if not data and result.stderr:
+        # The pipeline's status is `head`'s, so a failing `tail` (file gone
+        # between the probe and the fetch) exits 0. Its stderr is the signal.
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        return PullResult(host, 0, 0, rotated, state.offset(host, path),
+                          error=detail or "remote tail failed", warnings=warnings)
     if capped:
         # The capped window starts at `size - MAX_FETCH_BYTES`, which is an
         # arbitrary byte and so almost never a record boundary. Everything
@@ -694,9 +796,7 @@ def fetch(host: str, path: str, state: PullState, **kw) -> PullResult:
             error=(f"no line terminator in {fetched} bytes from offset "
                    f"{offset}; refusing to advance. The remote log may be "
                    f"corrupt or a single record may exceed the fetch cap."))
-    whole_bytes = data[:consumed]
-    text = whole_bytes.decode("utf-8", errors="replace")
-    lines = [line for line in text.splitlines() if line.strip()]
+    lines = split_records(data[:consumed])
     new_offset = offset + consumed
     state.record(host, path, new_offset, inode, head, size)
     return PullResult(host, fetched, len(lines), rotated, new_offset,

@@ -1,6 +1,66 @@
 {
   "attack_version": "17.1",
-  "generated_from": "14 Sigma rules",
+  "generated_from": "19 Sigma rules",
+  "label_aliases": {
+    "automated scanner": "scanner",
+    "automated scanner payload signature": "scanner",
+    "automated scanner user-agent": "scanner",
+    "automated sql scanner (sqlmap)": "scanner",
+    "aws access key id in request": "credential_access",
+    "aws credentials exposure": "credential_access",
+    "brute force indicator": "brute_force",
+    "burp suite scanner": "scanner",
+    "command injection": "cmd_injection",
+    "command injection (backtick)": "cmd_injection",
+    "command injection (linux)": "cmd_injection",
+    "command injection (windows)": "cmd_injection",
+    "credential or secret exposure": "credential_access",
+    "cross-site scripting": "xss",
+    "cross-site scripting (xss)": "xss",
+    "cross-site scripting attempt": "xss",
+    "database connection string leak": "credential_access",
+    "directory traversal (linux)": "credential_access",
+    "directory traversal (windows)": "path_traversal",
+    "ftp bounce attack": "network_discovery",
+    "html5 event handler injection": "xss",
+    "internet scanner user-agent keyword": "scanner",
+    "javascript event handler injection": "xss",
+    "ldap injection": "exploit_public_app",
+    "local or remote file inclusion": "file_inclusion",
+    "local/remote file include": "file_inclusion",
+    "network service discovery": "network_discovery",
+    "nikto web scanner": "scanner",
+    "nmap service scan": "network_discovery",
+    "os command injection attempt": "cmd_injection",
+    "password file access (linux)": "credential_access",
+    "path traversal": "path_traversal",
+    "path traversal (absolute path)": "path_traversal",
+    "path traversal attempt": "path_traversal",
+    "path traversal dot-dot": "path_traversal",
+    "perl command injection": "cmd_injection",
+    "php reverse shell": "webshell",
+    "php web shell upload": "webshell",
+    "private key theft (openssh)": "credential_access",
+    "private key theft (rsa)": "credential_access",
+    "public application exploitation": "exploit_public_app",
+    "rce (bash injection)": "cmd_injection",
+    "rdp scanner cookie": "network_discovery",
+    "remote code execution (log4j)": "exploit_public_app",
+    "remote file inclusion by host shape": "file_inclusion",
+    "sql injection": "sqli",
+    "sql injection (boolean blind)": "sqli",
+    "sql injection (comment-based)": "sqli",
+    "sql injection (stacked queries)": "sqli",
+    "sql injection (time-based)": "sqli",
+    "sql injection (union based)": "sqli",
+    "sql injection attempt": "sqli",
+    "ssh brute force indicator": "brute_force",
+    "svg/xml injection (xss)": "xss",
+    "telnet botnet shell command": "cmd_injection",
+    "telnet iot default credential": "brute_force",
+    "web shell upload or invocation": "webshell",
+    "xml external entity (xxe)": "exploit_public_app"
+  },
   "rules": [
     {
       "attack_class": "sqli",
@@ -432,6 +492,102 @@
       "technique_name": "Active Scanning: Vulnerability Scanning",
       "technique_uid": "T1595.002",
       "title": "Automated Scanner User-Agent"
+    },
+    {
+      "attack_class": "brute_force",
+      "field_selections": [],
+      "id": "5f1a2b30-0015-4c00-9a01-soc0000000015",
+      "keywords": [
+        "xc3511",
+        "vizxv",
+        "7ujmko0admin",
+        "7ujmko0vizxv",
+        "zte521",
+        "hi3518",
+        "jvbzd"
+      ],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "medium",
+      "ports": [
+        23,
+        2323
+      ],
+      "severity_id": 3,
+      "tactic_name": "Credential Access",
+      "tactic_uid": "TA0006",
+      "technique_name": "Brute Force",
+      "technique_uid": "T1110",
+      "title": "Telnet IoT Default Credential"
+    },
+    {
+      "attack_class": "cmd_injection",
+      "field_selections": [],
+      "id": "5f1a2b30-0016-4c00-9a01-soc0000000016",
+      "keywords": [
+        "/bin/busybox",
+        "busybox wget",
+        "busybox tftp"
+      ],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "high",
+      "ports": [
+        23,
+        2323
+      ],
+      "severity_id": 5,
+      "tactic_name": "Execution",
+      "tactic_uid": "TA0002",
+      "technique_name": "Command and Scripting Interpreter",
+      "technique_uid": "T1059",
+      "title": "Telnet Botnet Shell Command"
+    },
+    {
+      "attack_class": "network_discovery",
+      "field_selections": [],
+      "id": "5f1a2b30-0017-4c00-9a01-soc0000000017",
+      "keywords": [
+        "mstshash=nmap"
+      ],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "low",
+      "ports": [
+        3389
+      ],
+      "severity_id": 3,
+      "tactic_name": "Discovery",
+      "tactic_uid": "TA0007",
+      "technique_name": "Network Service Discovery",
+      "technique_uid": "T1046",
+      "title": "RDP Scanner Cookie"
+    },
+    {
+      "attack_class": "scanner",
+      "field_selections": [],
+      "id": "5f1a2b30-0018-4c00-9a01-soc0000000018",
+      "keywords": [
+        "gobuster/3.",
+        "fuzz faster u fool",
+        "zgrab/0.",
+        "censysinspect/1.",
+        "l9explore/1."
+      ],
+      "kind": "match",
+      "legacy_names": {},
+      "level": "low",
+      "ports": [
+        80,
+        443,
+        8080
+      ],
+      "severity_id": 2,
+      "tactic_name": "Reconnaissance",
+      "tactic_uid": "TA0043",
+      "technique_name": "Active Scanning: Vulnerability Scanning",
+      "technique_uid": "T1595.002",
+      "title": "Internet Scanner User-Agent Keyword"
     }
   ],
   "taxonomy": {

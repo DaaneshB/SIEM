@@ -18,7 +18,7 @@ export interface Stats {
   by_class: Record<string, number>;
   top_sources: { src_ip: string; events: number; alerts: number }[];
   bucket_seconds?: number;
-  timeline?: { bucket_ms: number; events: number; alerts: number }[];
+  timeline?: { bucket_ms: number; total: number; alerts: number }[];
 }
 
 export interface EventRow {

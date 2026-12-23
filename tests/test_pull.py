@@ -21,6 +21,8 @@ import zlib
 
 import pytest
 
+from typing import Optional
+
 from soc_core.ingest.pull import (
     FINGERPRINT_BYTES,
     MAX_FETCH_BYTES,
@@ -88,10 +90,20 @@ class FakeRemote:
         #: collector was not held for 90 seconds first".
         self.blocked = False
         self.commands: list[str] = []
+        #: The rotated file, `<path>.1`, as (content, inode), when present.
+        self.previous: Optional[tuple[bytes, str]] = None
 
     # -- the two rotation styles, named after logrotate's own options --
-    def rotate_create(self, new_content: bytes) -> None:
-        """logrotate default: the old file is moved aside, a new one made."""
+    def rotate_create(self, new_content: bytes, appended: bytes = b"",
+                      keep_previous: bool = False) -> None:
+        """logrotate default: the old file is moved aside, a new one made.
+
+        `appended` lands in the old file before it is moved (records written
+        after the last pull); `keep_previous` leaves it at `<path>.1`
+        uncompressed, as `delaycompress` does.
+        """
+        if keep_previous:
+            self.previous = (self.content + appended, self.inode)
         self.content = new_content
         self.inode = str(int(self.inode) + 1)
 
@@ -102,6 +114,21 @@ class FakeRemote:
     def runner(self, argv, capture_output=True, timeout=None):
         command = argv[-1]
         self.commands.append(command)
+        if ".1" in command:
+            # The rotated file. Only the regular-file shapes are modelled.
+            if self.previous is None:
+                if "SOCPULL" in command:
+                    return subprocess.CompletedProcess(
+                        argv, 0, b"SOCPULL unreadable\n", b"")
+                return subprocess.CompletedProcess(argv, 1, b"", b"no such file")
+            content, inode = self.previous
+            if "SOCPULL" in command:
+                head = content[:FINGERPRINT_BYTES]
+                return subprocess.CompletedProcess(argv, 0, (
+                    f"SOCPULL size {len(content)} {inode}\n"
+                    f"SOCPULL head {zlib.crc32(head)} {len(head)}\n").encode(), b"")
+            start = int(command.split("tail -c +", 1)[1].split(" ", 1)[0]) - 1
+            return subprocess.CompletedProcess(argv, 0, content[start:], b"")
         if "SOCPULL" in command:
             # Mirrors the real probe's *labelled* output, verified against a
             # real shell. The previous fake modelled failure as returncode=1,
@@ -1208,3 +1235,127 @@ def test_the_lock_does_not_spin_on_an_unstattable_lock_file(tmp_path):
 
     assert elapsed < PullState.LOCK_TIMEOUT_SECONDS + 3, (
         f"save() took {elapsed:.1f}s -- the stale-lock deadline was bypassed")
+
+
+def test_records_written_just_before_a_rotation_are_recovered(state):
+    """create + delaycompress leaves the old file at `.1` with its inode;
+    the lines appended to it after the last pull used to be lost silently."""
+    remote = FakeRemote(lines_of(100, "before"))
+    fetch("h", "/l", state, runner=remote.runner)
+    remote.rotate_create(lines_of(50, "after"), appended=lines_of(7, "gap"),
+                         keep_previous=True)
+    result, got = fetch_lines("h", "/l", state, runner=remote.runner)
+    assert result.rotated is True
+    assert result.lines == 57
+    assert sum("gap" in line for line in got) == 7
+    assert got[:7] == [line for line in got if "gap" in line], "gap lines come first"
+    assert any("recovered 7" in w for w in result.warnings)
+
+
+def test_an_unrecoverable_rotation_says_so(state):
+    remote = FakeRemote(lines_of(100, "before"))
+    fetch("h", "/l", state, runner=remote.runner)
+    remote.rotate_create(lines_of(50, "after"), appended=lines_of(7, "gap"))
+    result = fetch("h", "/l", state, runner=remote.runner)
+    assert result.lines == 50
+    assert any("not collected" in w for w in result.warnings)
+
+
+def test_copytruncate_rotation_warns_about_the_gap(state):
+    remote = FakeRemote(lines_of(100, "before"))
+    fetch("h", "/l", state, runner=remote.runner)
+    remote.rotate_copytruncate(lines_of(20, "after"))
+    result = fetch("h", "/l", state, runner=remote.runner)
+    assert result.rotated is True
+    assert any("in place" in w for w in result.warnings)
+
+
+# --- review finding 4: records split only on b"\n" ---------------------------
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
+def test_a_unicode_line_separator_in_a_payload_does_not_split_the_record(state, sep):
+    """The honeypot writes ensure_ascii=False, so these reach the log raw.
+    `str.splitlines()` broke on every one of them, the record became two
+    fragments that both failed to parse, and the observation was lost: an
+    attacker could erase their own record by ending a payload with U+2028."""
+    import json
+
+    record = json.dumps({"payload": "${jndi:ldap://x}" + sep + "tail"},
+                        ensure_ascii=False).encode() + b"\n"
+    remote = FakeRemote(record + lines_of(2))
+    result, got = fetch_lines("vps", "/l", state, runner=remote.runner)
+    assert result.lines == 3
+    assert json.loads(got[0])["payload"].endswith(sep + "tail")
+
+
+def test_crlf_is_still_one_record(state):
+    remote = FakeRemote(b'{"n": 1}\r\n{"n": 2}\n')
+    _, got = fetch_lines("vps", "/l", state, runner=remote.runner)
+    assert got == ['{"n": 1}', '{"n": 2}']
+
+
+def test_the_ssh_argv_turns_off_forwarding():
+    """The far end is assumed compromised: an operator's ForwardAgent yes
+    must not reach it."""
+    from soc_core.ingest.pull import _ssh
+
+    seen = []
+    _ssh("vps", "true", runner=lambda argv, **kw: seen.append(argv))
+    argv = " ".join(seen[0])
+    for opt in ("ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes"):
+        assert opt in argv
+
+
+# --- review finding 2: the IPS log on the VPS has a route into the SIEM -----
+
+IPS_LOG = (
+    b"[2026-12-14 10:00:00.000] [INFO] IPS started on interface eth0\n"
+    b"[2026-12-14 10:00:01.000] [ALERT] Detected SQL Injection (Union Based) "
+    b"from 192.0.2.9:80 in 0.01ms | SRC_IP: 192.0.2.9 | ATTACK: SQL Injection "
+    b"(Union Based) | PORT: 80 | RESPONSE_TIME: 0.01ms\n"
+    b"[2026-12-14 10:00:02.000] [ERROR] Failed to block IP: 192.0.2.9 | SRC_IP: 192.0.2.9\n"
+)
+
+
+def test_cmd_pull_source_ips_ingests_detections_and_ops(tmp_path, capsys, monkeypatch):
+    import argparse
+
+    from soc_core.ingest import cli as cli_mod
+    from soc_core.ingest import pull as pull_mod
+    from soc_core.store import EventStore
+
+    remote = FakeRemote(IPS_LOG)
+    seen_paths = []
+
+    def fake_fetch_lines(host, path, st, **kw):
+        seen_paths.append(path)
+        return fetch_lines(host, path, st, runner=remote.runner)
+
+    monkeypatch.setattr(pull_mod, "fetch_lines", fake_fetch_lines)
+    monkeypatch.setenv("SOC_IPS_LOG_TZ", "UTC")
+    db = str(tmp_path / "db.sqlite")
+    args = argparse.Namespace(
+        host="vps", source="ips", path=None, identity=None, ssh_port=2222,
+        state=str(tmp_path / "s.json"), db=db)
+    assert cli_mod.cmd_pull(args) == 0
+    assert seen_paths == ["/var/log/ipsd/ips_events.log"]
+    with EventStore(db) as store:
+        assert store.count() == 1
+        assert len(store.ops_events(limit=10)) == 2
+    out = capsys.readouterr().out
+    assert "1 new" in out
+
+    # A bad zone stops the pull before anything is fetched. It used to reject
+    # every line and then save the offset past them.
+    monkeypatch.setenv("SOC_IPS_LOG_TZ", "Not/AZone")
+    args.state, args.db = str(tmp_path / "s2.json"), str(tmp_path / "db2.sqlite")
+    seen_paths.clear()
+    assert cli_mod.cmd_pull(args) == 1
+    assert seen_paths == []
+
+
+def test_pull_parser_defaults_to_the_honeypot():
+    from soc_core.ingest import cli as cli_mod
+
+    args = cli_mod.build_parser().parse_args(["pull", "--host", "vps"])
+    assert args.source == "honeypot" and args.path is None

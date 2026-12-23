@@ -23,7 +23,64 @@ release in a sequence -- see [0.4.0](#040) for why that number.
 
 ## [Unreleased]
 
-Nothing yet. The next entries belong under here.
+Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
+
+### Security
+- IPS (Python and `ipsd`): the conntrack check before a block names the exact
+  flow (`--sport/--dport`) and requires `[ASSURED]`. Any flow from the source
+  used to count, so forged ACKs "from" the operator's address got the
+  operator firewalled off the VPS (reproduced in a netns test, now a test).
+- IPS: block mode on a live interface refuses to start without an operator
+  `IPS_ALLOWED_IPS`, or with the uncapped iptables backend. `ipset` is the
+  default backend, and `unblock`/`list` read both backends, so a block made
+  before the change can still be undone. The SSH peer the sensor was started
+  from is allowlisted when `SSH_CLIENT` is set (sudo and systemd drop it).
+  The block queue is bounded, and a source that fails confirmation is not
+  re-queued for 30 s.
+- `deploy/honeypot-vps.sh`: the pull logs in as `socpull` (log groups only,
+  `restrict` keys), not root; `ADMIN_CIDR` limits admin ssh; the
+  capability-bearing interpreter copy is gone (ambient capability only);
+  tighter unit (`SystemCallFilter`, `RestrictAddressFamilies`,
+  `ProtectProc`); services restart on every run; host key fingerprints are
+  printed for pinning. `soc-ingest pull` turns off agent/X11/port forwarding.
+- `socd`: the 64 KiB line cap is enforced while reading (a line with no
+  newline used to grow until OOM), plus an 8-client cap that evicts the
+  idlest connection when it is full, if that one has been silent for 30 s.
+
+### Fixed
+- Honeypot records containing U+2028/U+2029/U+0085 (attacker-controlled) were
+  split by `str.splitlines()` in `soc-ingest pull` and lost. Records are split
+  on `b"\n"` only.
+- An installed `soc_core` (wheel, container) found no Sigma rules and
+  classified everything as benign. `setup.py` ships `rules/` as
+  `soc_core/rules`; an empty rule set is an error; `/readyz` reports the rule
+  count; `SOC_RULES_DIR` overrides.
+- Threshold rules reported only the largest window per source: a growing burst
+  produced a second finding and a later, smaller burst none. Every separate
+  breach is reported, keyed on where it began, and `EventStore.upsert`
+  updates it in place. The uid formula changed, so the first `--write` after
+  upgrading adds findings an older run already wrote.
+- `socd` stored raw out-of-range times; it now clamps and flags them like the
+  receiver. For pushed detections and HTTP events, both collectors read float
+  `time_ms` and string `status_code` the same way and compute the same event
+  uids (they differed, so swapping collectors would have doubled events). Ops
+  messages still get different uids in each.
+  A new parity test sends the same NDJSON to both over real sockets.
+
+### Added
+- `soc-ingest pull --source ips` reads the VPS IPS log (detections and ops);
+  `deploy/honeypot-vps.sh` installs `ipsd` in front of the honeypot (alert
+  mode) when a binary is copied to `/opt/ipsd`.
+- labctl runs regex-only rules (`REGEX_SIGNATURES`): remote file inclusion and
+  AWS keys reach the sensor their rules name. `soc-sigma compile` fails when a
+  rule targeting a sensor cannot be compiled for it (`--allow-unsupported`,
+  or `x-soc-platform.sensor_gaps` for an accepted, recorded gap).
+- `docker-compose.yml` profiles: `vps` (a `puller` service; the image now has
+  `openssh-client`) and `browser` (a Caddy proxy on 127.0.0.1:5101 that
+  injects the dashboard token, so the React UI works against the container).
+
+Not yet verified on a real VPS: the deploy script changes, `ipsd` under the
+deploy's drop-in, and the `puller` service (the image was not rebuilt here).
 
 ---
 
@@ -240,7 +297,8 @@ is the same artefact as a green test run that never asserted anything.
   backtest over such events reads as "rule too narrow" when it means "no
   data". `soc-sigma backtest` now reports those events separately. The
   lossless path is the native emit hook.
-- **`soc-sigma` cannot find its rules from an installed wheel.**
+- **`soc-sigma` cannot find its rules from an installed wheel.** (Fixed since;
+  see [Unreleased](#unreleased).)
   `RULES_DIR` resolves to `<repository>/rules`, two directories above the
   package, so the rule tooling works from a checkout and not from a
   `pip install`. Not worked around in the container image with a copy of the

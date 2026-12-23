@@ -63,7 +63,7 @@ const STATS = {
   bucket_seconds: 300,
   timeline: Array.from({ length: 48 }, (_, i) => ({
     bucket_ms: NOW - (47 - i) * 300_000,
-    events: 420 + Math.round(260 * Math.sin(i / 3.1)) + (i % 5) * 31,
+    total: 420 + Math.round(260 * Math.sin(i / 3.1)) + (i % 5) * 31,
     alerts: 40 + Math.round(26 * Math.sin(i / 2.3)) + (i % 3) * 7,
   })),
   geo: {

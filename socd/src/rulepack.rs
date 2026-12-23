@@ -26,10 +26,19 @@ pub struct RulePack {
     pub generated_from: String,
     #[serde(default)]
     pub attack_version: String,
+    /// Sensor label (lower case) -> attack class, from `soc_core.taxonomy`.
+    /// Covers the rules this collector cannot match itself but whose labels a
+    /// sensor can still push.
+    #[serde(default)]
+    #[allow(dead_code)] // not read by the bench
+    pub label_aliases: std::collections::HashMap<String, String>,
     pub rules: Vec<Rule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+// Taxonomy fields are carried for parity with the Python pack and not yet
+// read by the matcher.
+#[allow(dead_code)]
 pub struct Rule {
     pub id: String,
     pub title: String,
@@ -110,6 +119,7 @@ impl RulePack {
         Ok(pack)
     }
 
+    #[allow(dead_code)] // used by the bench only
     pub fn keyword_count(&self) -> usize {
         self.rules.iter().map(|r| r.keywords.len()).sum()
     }

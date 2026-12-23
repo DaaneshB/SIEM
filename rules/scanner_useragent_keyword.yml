@@ -1,0 +1,53 @@
+title: Internet Scanner User-Agent Keyword
+id: 5f1a2b30-0018-4c00-9a01-soc0000000018
+status: experimental
+description: >
+  Scanner user agents matched as raw keywords, so the IPS can see them. The
+  field-bound "Automated Scanner User-Agent" rule cannot compile to the IPS
+  (it has no parsed user-agent field), which is why the IPS missed gobuster
+  and similar tools entirely.
+
+  Each keyword carries the separator or version prefix the tool actually
+  sends, for the reason given in network_discovery.yml: a bare tool name is
+  also a path segment (/integrations/zgrab/...) on real sites.
+
+  ffuf's default user agent is "Fuzz Faster U Fool v<version>", not
+  "ffuf/<version>"; that is what is matched here.
+references:
+  - https://attack.mitre.org/techniques/T1595/002/
+author: DaaneshB
+date: 2026/12/14
+logsource:
+  category: webserver
+detection:
+  keywords:
+    - "gobuster/3."
+    - "Fuzz Faster U Fool"
+    - "zgrab/0."
+    - "CensysInspect/1."
+    - "l9explore/1."
+  condition: keywords
+falsepositives:
+  - Authorised internet-measurement scanners (Censys) are scanners all the
+    same; whether to alert on them is a policy choice, hence alert-only.
+level: low
+tags:
+  - attack.t1595.002
+  - attack.ta0043
+x-soc-platform:
+  attack_class: scanner
+  targets: ["ips"]
+  ports: [80, 8080, 443]
+  legacy_rule_names: {}
+  tests:
+    positive:
+      - "GET / HTTP/1.1 User-Agent: gobuster/3.6"
+      # Reaches the rule through the decoder, not by containing the keyword.
+      - "GET / HTTP/1.1 User-Agent: gobuster%2F3.6"
+      - "GET / HTTP/1.1 User-Agent: Fuzz Faster U Fool v2.1.0-dev"
+      - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 zgrab/0.x"
+      - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)"
+    negative:
+      - "GET /integrations/zgrab/setup HTTP/1.1"
+      - "GET /integrations/censys/setup HTTP/1.1"
+      - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (X11; Linux x86_64)"

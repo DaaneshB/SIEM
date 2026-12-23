@@ -481,6 +481,9 @@ def test_the_compose_file_does_not_bake_a_version_number():
     `soc-platform:dev` is fine; `soc-platform:0.4.0` is a literal that goes
     stale the moment the package version moves, and nothing in the compose
     file can notice.
+
+    Only this project's own image: a third-party one (the caddy proxy) should
+    be pinned to a version, and has no other home for the number.
     """
     compose = ROOT / "docker-compose.yml"
     if not compose.exists():
@@ -489,7 +492,8 @@ def test_the_compose_file_does_not_bake_a_version_number():
     body = "\n".join(
         line for line in compose.read_text(encoding="utf-8").splitlines()
         if not line.strip().startswith("#"))
-    tags = re.findall(r"^\s*image:\s*(\S+)", body, re.M)
+    tags = re.findall(r"^\s*image:\s*(soc-platform\S*)", body, re.M)
+    assert tags, "no soc-platform image found in docker-compose.yml"
     for tag in tags:
         assert not re.search(r":\d+\.\d+", tag), (
             f"image tag {tag!r} hard-codes a version; tag the build from "

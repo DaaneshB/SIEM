@@ -66,10 +66,11 @@ def test_brute_force_is_a_threshold_rule_and_no_longer_experimental(brute_force)
     assert brute_force.status == "stable"
 
 
-def test_only_brute_force_is_a_threshold_rule(rules):
+def test_only_the_rate_rules_are_threshold_rules(rules):
     """A threshold field on a rule that cannot use it is the kind of
     looks-configured-does-nothing state this project keeps refusing."""
-    assert [r.title for r in rules if is_threshold_rule(r)] == ["Brute Force Indicator"]
+    assert sorted(r.title for r in rules if is_threshold_rule(r)) == [
+        "Brute Force Indicator", "Honeypot Credential Stuffing"]
 
 
 def test_spec_rejects_a_field_that_is_not_indexed(brute_force):
@@ -177,6 +178,16 @@ def test_a_breach_becomes_one_finding_not_one_per_event(store, brute_force):
     assert "43 events from 198.51.100.9" in findings[0]["finding_info"]["title"]
 
 
+def test_a_long_breach_is_titled_with_the_time_it_covers():
+    from soc_core.detect.threshold import ThresholdHit
+
+    hit = ThresholdHit(rule_title="R", rule_id="r", attack_class="brute_force",
+                       field="src_ip", value="198.51.100.9", count=407,
+                       window_seconds=60, first_ms=0, last_ms=19_800_000)
+    title = hit_to_finding(hit)["finding_info"]["title"]
+    assert title == "R: 407 events from 198.51.100.9 over 330 min"
+
+
 def test_the_finding_is_valid_ocsf_and_reports_observed(store, brute_force):
     """Correlation observed an aggregate; it did not act on anything, so
     claiming a disposition would misreport what happened."""
@@ -252,3 +263,109 @@ def test_correlation_findings_are_still_stored_and_queryable(store, brute_force)
         e["metadata"]["log_provider"] == "correlation"
         for e in store.query(limit=50)
     )
+
+
+# --------------------------------------------------------------------------
+# a set of classes in scope (Honeypot Credential Stuffing)
+# --------------------------------------------------------------------------
+
+def _seed_class(store, *, ip, attack_class, source, count, start_ms, spacing_ms=10_000):
+    from soc_core import taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    events = []
+    for i in range(count):
+        event = build_detection_finding(
+            time_ms=start_ms + i * spacing_ms, finding_uid=f"{ip}-{attack_class}-{i}",
+            title="TELNET credential attempt", attack=taxonomy.get(attack_class),
+            src_ip=ip, dst_port=23, rule_name=None, source=source,
+            raw=f"{attack_class} {i} from {ip}")
+        event["metadata"]["uid"] = f"{ip}-{attack_class}-{source}-{start_ms}-{i}"
+        events.append(event)
+    store.insert_many(events)
+
+
+@pytest.fixture
+def stuffing(rules):
+    return next(r for r in rules if r.title == "Honeypot Credential Stuffing")
+
+
+def test_a_bot_that_tries_one_password_per_connection_is_counted(store, stuffing):
+    """The gap brute_force.yml documents: single-pair sessions are
+    credential_access, so a brute_force-only scope never counted them."""
+    _seed_class(store, ip="203.0.113.50", attack_class="credential_access",
+                source="honeypot", count=3, start_ms=1_780_000_000_000)
+    _seed_class(store, ip="203.0.113.50", attack_class="brute_force",
+                source="honeypot", count=2, start_ms=1_780_000_030_000)
+    hits = evaluate_threshold(store, stuffing)
+    assert [(h.value, h.count) for h in hits] == [("203.0.113.50", 5)]
+
+
+def test_the_set_scope_still_excludes_other_classes_and_sources(store, stuffing):
+    _seed_class(store, ip="198.51.100.60", attack_class="credential_access",
+                source="honeypot", count=4, start_ms=1_780_000_000_000)
+    # Neither of these may make up the fifth event.
+    _seed_class(store, ip="198.51.100.60", attack_class="scanner",
+                source="honeypot", count=3, start_ms=1_780_000_000_000)
+    _seed_class(store, ip="198.51.100.60", attack_class="credential_access",
+                source="ips", count=3, start_ms=1_780_000_000_000)
+    assert evaluate_threshold(store, stuffing) == []
+
+
+def test_an_aggregate_only_rule_never_fires_on_a_single_event(stuffing):
+    from soc_core.detect.evaluate import matches
+    assert not matches(stuffing, {"source": "honeypot", "raw_data": "anything"})
+
+
+def test_a_set_scope_with_an_unknown_class_is_refused(stuffing):
+    import copy
+    rule = copy.deepcopy(stuffing)
+    rule.custom["threshold"]["scope"]["attack_class"] = ["brute_force", "not_a_class"]
+    with pytest.raises(ValueError, match="known classes"):
+        evaluate_threshold(None, rule)
+
+
+# --------------------------------------------------------------------------
+# review finding 7: every burst, and a growing burst is one finding
+# --------------------------------------------------------------------------
+
+def test_a_burst_that_grows_between_runs_is_one_finding_updated(store, brute_force):
+    """Run 1 saw 10 attempts; by run 2 the same burst had 14. The uid used to
+    carry the window's last timestamp, so run 2 wrote a second finding."""
+    base = 1_780_000_000_000
+    _seed(store, ip="198.51.100.20", count=10, spacing_ms=1000, start_ms=base)
+    first = evaluate_threshold(store, brute_force)
+    assert store.upsert(hit_to_finding(first[0])) == "inserted"
+
+    _seed(store, ip="198.51.100.20", count=4, spacing_ms=1000, start_ms=base + 10_000)
+    before = store.count()
+    second = evaluate_threshold(store, brute_force)
+    assert len(second) == 1 and second[0].count == 14
+    assert store.upsert(hit_to_finding(second[0])) == "updated"
+    assert store.upsert(hit_to_finding(second[0])) == "unchanged"
+    assert store.count() == before
+
+
+def test_a_second_smaller_burst_later_is_its_own_finding(store, brute_force):
+    """A separate burst of 9, ten minutes after one of 14, from the same
+    address used to produce nothing: only the largest window was kept."""
+    base = 1_780_000_000_000
+    _seed(store, ip="198.51.100.21", count=14, spacing_ms=1000, start_ms=base)
+    _seed(store, ip="198.51.100.21", count=9, spacing_ms=1000, start_ms=base + 600_000)
+    hits = sorted(evaluate_threshold(store, brute_force), key=lambda h: h.first_ms)
+    assert [h.count for h in hits] == [14, 9]
+    assert hits[1].first_ms == base + 600_000
+    uids = {hit_to_finding(h)["metadata"]["uid"] for h in hits}
+    assert len(uids) == 2
+
+
+def test_breaches_helper_edges():
+    from soc_core.detect.threshold import _breaches
+
+    assert _breaches([], 3, 1000) == []
+    assert _breaches([0, 10, 20], 3, 1000) == [(3, 0, 20)]
+    # Two bursts separated by more than the window.
+    assert _breaches([0, 1, 2, 5000, 5001, 5002], 3, 1000) == [(3, 0, 2), (3, 5000, 5002)]
+    # Slow lead-in is not counted into the breach.
+    assert _breaches([0, 900, 1800, 1801, 1802], 3, 1000) == [(4, 900, 1802)]
+    assert _breaches([0, 1500, 3000, 3001, 3002], 3, 1000) == [(3, 3000, 3002)]

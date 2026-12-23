@@ -49,4 +49,6 @@ include = ["soc_core*"]
 soc_core = ["store/*.sql", "dashboard/static/**/*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# honeypot/tests too: they were never collected, so CI and preflight passed
+# without ever running the honeypot's own abuse tests.
+testpaths = ["tests", "honeypot/tests"]

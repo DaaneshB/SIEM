@@ -280,7 +280,14 @@ def evaluate_condition(condition: str, results: dict[str, bool]) -> bool:
 # ---------------------------------------------------------------------------
 
 def matches(rule: SigmaRule, event: dict[str, Any]) -> bool:
-    """True if a rule fires on one OCSF event."""
+    """True if a rule fires on one OCSF event.
+
+    An aggregate-only threshold rule (kind: threshold, no keywords) never
+    fires on a single event: its detection block only says what the rule is
+    about, and the count is evaluated over the store by soc-sigma thresholds.
+    """
+    if rule.custom.get("kind") == "threshold" and not rule.is_keyword_rule:
+        return False
     results = {
         name: _match_selection(event, selection)
         for name, selection in rule.detection.items()

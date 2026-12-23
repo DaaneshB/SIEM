@@ -435,3 +435,88 @@ def test_an_observation_that_cannot_be_written_is_logged_and_counted(honeypot,
     assert "No space left on device" in failures[0].getMessage()
     lost = [r for r in caplog.records if "it is lost" in r.getMessage()]
     assert lost and lost[0].levelno == logging.ERROR
+
+
+# ---------------------------------------------------------------------------
+# Hardening added before the first VPS deploy
+# ---------------------------------------------------------------------------
+
+def test_telnet_credentials_sent_in_one_packet_are_split(honeypot):
+    """Bots send every line at once without waiting for prompts; that used
+    to be stored as one username holding all of them."""
+    port = honeypot.add(0, "telnet").start()
+    sock = _connect(port)
+    sock.settimeout(2)
+    sock.sendall(b"root\r\nxc3511\r\nadmin\r\nadmin\r\n")
+    time.sleep(0.5)
+    sock.close()
+    assert _settle(honeypot, 1)
+    assert _records(honeypot)[0]["credentials"] == [["root", "xc3511"],
+                                                    ["admin", "admin"]]
+
+
+def test_a_slow_drip_cannot_hold_a_slot_past_the_deadline(honeypot, monkeypatch):
+    """The timeout was per recv, so a byte every 0.8s under a 1s timeout
+    stayed connected indefinitely."""
+    import honeypot.service as service
+    monkeypatch.setattr(service, "CONNECTION_TIMEOUT_SECONDS", 1.0)
+    port = honeypot.add(0, "telnet").start()
+    sock = _connect(port)
+    started = time.monotonic()
+    closed = False
+    try:
+        for _ in range(8):
+            sock.sendall(b"a")
+            time.sleep(0.4)
+    except OSError:
+        closed = True
+    sock.close()
+    assert _settle(honeypot, 1)
+    assert closed or time.monotonic() - started < 4
+    record = _records(honeypot)[0]
+    assert record["duration_ms"] < 2500, record["duration_ms"]
+
+
+def test_one_source_cannot_take_every_slot(tmp_path):
+    hp = Honeypot(str(tmp_path / "h.ndjson"), host="127.0.0.1")
+    try:
+        listener = hp.add(0, "telnet")
+        listener.max_per_source = 2
+        port = listener.start()
+        socks = [_connect(port) for _ in range(5)]
+        time.sleep(0.5)
+        assert listener.refused == 3
+        assert listener._per_source.get("127.0.0.1") == 2
+        for s in socks:
+            s.close()
+        deadline = time.time() + 5
+        while listener._per_source and time.time() < deadline:
+            time.sleep(0.1)
+        assert listener._per_source == {}, "slots are given back"
+    finally:
+        hp.stop()
+
+
+def test_a_record_leads_with_its_time_and_source():
+    """The pull fingerprints a log's first 256 bytes; a record that began
+    with the payload made the same scanner request on two days look like
+    the same file."""
+    obs = Observation(service="http", src_ip="192.0.2.9", src_port=4444,
+                      dst_port=80, time_ms=1_700_000_000_000,
+                      payload="�" * 100, payload_hex="ff" * 100)
+    line = obs.to_json()
+    assert line.startswith('{"time_ms":1700000000000,"src_ip":"192.0.2.9"')
+    assert "\\ufffd" not in line, "written as UTF-8, not six-character escapes"
+    assert json.loads(line)["payload"] == "�" * 100
+
+
+def test_the_log_stops_at_its_size_cap(tmp_path):
+    from honeypot.record import ObservationLog
+    log = ObservationLog(str(tmp_path / "h.ndjson"), max_bytes=500)
+    obs = Observation(service="ssh", src_ip="192.0.2.9", src_port=1,
+                      dst_port=22, time_ms=1)
+    results = [log.write(obs) for _ in range(20)]
+    assert results[0] is True
+    assert False in results
+    assert log.capped > 0
+    assert (tmp_path / "h.ndjson").stat().st_size < 500 + 400

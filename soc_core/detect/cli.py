@@ -129,6 +129,19 @@ def cmd_compile(args: argparse.Namespace) -> int:
         # fine on every dashboard.
         print(f"  {YELLOW}skipped{RESET} {note}", file=sys.stderr)
 
+    # Printing was not enough: the skip went by in yellow, the exit code was
+    # 0, and CI stayed green while remote file inclusion and AWS-key rules
+    # never reached the sensor they named. A rule that targets this sensor
+    # and cannot be compiled for it is now a failure.
+    gaps = [n for n in skipped if n.startswith("UNSUPPORTED: ")]
+    if gaps and not getattr(args, "allow_unsupported", False):
+        print(f"{RED}error:{RESET} {len(gaps)} rule(s) target {args.target} but "
+              f"could not be compiled for it. Fix the rule, implement the "
+              f"construct, record an accepted gap in "
+              f"x-soc-platform.sensor_gaps, or pass --allow-unsupported.",
+              file=sys.stderr)
+        return 1
+
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -244,8 +257,10 @@ def cmd_thresholds(args: argparse.Namespace) -> int:
     with EventStore(args.db) as store:
         hits = run_thresholds(store, rules)
         if args.write:
-            written = sum(1 for h in hits if store.insert(hit_to_finding(h)))
-            print(f"{written} correlation finding(s) written to {args.db}")
+            outcomes = [store.upsert(hit_to_finding(h)) for h in hits]
+            print(f"{outcomes.count('inserted')} new and "
+                  f"{outcomes.count('updated')} updated correlation finding(s) "
+                  f"written to {args.db}")
 
     if args.json:
         print(json.dumps([h.__dict__ for h in hits], indent=2))
@@ -343,9 +358,17 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
     Python's answer alongside the vector means the diff is a data comparison
     rather than two test suites that have to be kept in step by hand.
     """
+    from soc_core.detect.compile.rulepack import compile_rulepack
     from soc_core.detect.evaluate import match_text
 
-    rules = _load(args)
+    all_rules = _load(args)
+    # Only the rules that actually compile into the socd pack. Regex rules
+    # (AWS key shape, RFI host shape) are store-only by design and socd never
+    # sees them; computing Python's verdict over the full set made the parity
+    # harness demand that socd fire rules it was never given.
+    pack, _ = compile_rulepack(all_rules)
+    packed_ids = {entry["id"] for entry in pack["rules"]}
+    rules = [r for r in all_rules if r.id in packed_ids]
     vectors = []
     for rule in rules:
         tests = rule.tests
@@ -368,7 +391,7 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
 
     payload = {
         "rulepack_version": 1,
-        "generated_from": f"{len(rules)} Sigma rules",
+        "generated_from": f"{len(rules)} of {len(all_rules)} Sigma rules (socd-compiled only)",
         "vectors": vectors,
     }
     rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -415,6 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
     comp = sub.add_parser("compile", help="emit a sensor's native rule format")
     comp.add_argument("--target", required=True, choices=["ips", "labctl", "socd"])
     comp.add_argument("--out", default=None, help="write here instead of stdout")
+    comp.add_argument("--allow-unsupported", action="store_true",
+                      help="exit 0 even when a rule targeting this sensor "
+                           "could not be compiled for it")
     comp.set_defaults(func=cmd_compile)
 
     export = sub.add_parser("export-vectors",

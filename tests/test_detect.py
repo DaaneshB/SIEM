@@ -208,8 +208,34 @@ def test_every_compiled_name_classifies(rules):
 def test_compiled_entries_match_the_ips_rules_json_shape(rules):
     entries = json.loads(render_ips_json(rules)[0])
     for entry in entries:
-        assert set(entry) == {"name", "pattern", "ports"}
+        assert set(entry) == {"name", "pattern", "ports", "action", "severity", "rule_id"}
         assert entry["pattern"] and isinstance(entry["ports"], list) and entry["ports"]
+        assert entry["action"] in ("block", "alert")
+
+
+def test_experimental_rules_compile_alert_only_and_stable_ones_may_block(rules):
+    """A rule that has not earned `stable` must not be able to firewall an
+    address; an explicit x-soc-platform.action wins over the status."""
+    entries = json.loads(render_ips_json(rules)[0])
+    status = {r.id: r.status for r in rules}
+    explicit = {r.id: r.custom.get("action") for r in rules}
+    for entry in entries:
+        want = explicit[entry["rule_id"]] or (
+            "alert" if status[entry["rule_id"]] == "experimental" else "block")
+        assert entry["action"] == want, entry["name"]
+    assert any(e["action"] == "alert" for e in entries)
+    assert any(e["action"] == "block" for e in entries)
+
+
+def test_an_invalid_action_is_a_validation_problem(rules):
+    from soc_core.detect.validate import validate_rules
+    rule = next(r for r in rules if r.is_keyword_rule)
+    rule.custom["action"] = "drop"
+    try:
+        problems = [p for p in validate_rules([rule]) if p.kind == "action"]
+    finally:
+        rule.custom.pop("action")
+    assert problems
 
 
 def test_ips_backend_reports_field_bound_rules_rather_than_dropping_them(rules):
@@ -402,3 +428,62 @@ def test_every_keyword_rule_has_at_least_one_non_tautological_positive():
         "every positive vector for these rules contains the keyword verbatim, "
         "so nothing tests normalisation: " + ", ".join(sorted(thin))
     )
+
+
+# --- review finding 3: an installed soc_core has its rules ------------------
+
+def test_an_empty_rules_directory_is_an_error_not_an_empty_set(tmp_path):
+    """rglob on a missing or empty directory returns nothing, so an install
+    without its rules used to classify everything as benign, silently."""
+    import pytest
+    from soc_core.detect.sigma import SigmaError, load_rules
+
+    with pytest.raises(SigmaError):
+        load_rules(tmp_path)
+    with pytest.raises(SigmaError):
+        load_rules(tmp_path / "missing")
+
+
+def test_the_rules_directory_can_be_named(monkeypatch, tmp_path):
+    import importlib
+
+    import soc_core.detect.sigma as sigma
+
+    monkeypatch.setenv("SOC_RULES_DIR", str(tmp_path))
+    assert sigma._default_rules_dir() == tmp_path
+    monkeypatch.delenv("SOC_RULES_DIR")
+    importlib.reload(sigma)
+
+
+def test_the_wheel_ships_the_rules(tmp_path):
+    """Build the wheel and look inside: setup.py must copy rules/ in."""
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    import pytest
+
+    import shutil
+
+    root = Path(__file__).resolve().parents[1]
+    # Built from a copy, so the checkout gets no build/ or egg-info litter.
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("pyproject.toml", "setup.py", "LICENSE"):
+        shutil.copy2(root / name, src / name)
+    for name in ("soc_core", "rules"):
+        shutil.copytree(root / name, src / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(tmp_path), str(src)],
+        capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0 and "No matching distribution found" in proc.stderr:
+        pytest.skip("offline: pip could not fetch the build requirements")
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    wheel = next(tmp_path.glob("soc_core-*.whl"))
+    names = zipfile.ZipFile(wheel).namelist()
+    shipped = {n for n in names if n.startswith("soc_core/rules/") and n.endswith(".yml")}
+    expected = {f"soc_core/rules/{p.relative_to(root / 'rules').as_posix()}"
+                for p in (root / "rules").rglob("*.yml")}
+    assert shipped == expected

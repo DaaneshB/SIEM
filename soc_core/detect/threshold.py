@@ -78,9 +78,49 @@ class ThresholdHit:
     last_ms: int
 
     @property
+    def span_text(self) -> str:
+        """The period `count` really covers. A breach runs for as long as
+        events keep coming, so past one window the window is not it: "407
+        events in 60s" described five and a half hours."""
+        span = (self.last_ms - self.first_ms) // 1000
+        if span <= self.window_seconds:
+            return f"in {self.window_seconds}s"
+        return f"over {span}s" if span < 600 else f"over {round(span / 60)} min"
+
+    @property
     def rate_per_minute(self) -> float:
         span = max((self.last_ms - self.first_ms) / 1000, 1.0)
         return round(self.count * 60 / span, 1)
+
+
+def _breaches(times: list[int], count: int, window_ms: int) -> list[tuple[int, int, int]]:
+    """Every separate breach in a sorted timestamp list, as (events, first, last).
+
+    A breach starts at the first event of a window that reaches `count`, and
+    runs while events keep arriving within one window of each other. The next
+    breach can only start after a quiet gap longer than the window.
+
+    This used to keep only the single largest window per group over the whole
+    lookback. Two things went wrong with that: a burst that grew between runs
+    produced a second finding (the uid carried the window's last timestamp),
+    and a separate burst ten minutes later from the same address produced
+    none, because it was smaller than the first.
+    """
+    out: list[tuple[int, int, int]] = []
+    left = 0
+    start: Optional[int] = None   # index where the current breach began
+    for right, t in enumerate(times):
+        if start is not None and t - times[right - 1] > window_ms:
+            out.append((right - start, times[start], times[right - 1]))
+            start = None
+            left = right
+        while t - times[left] > window_ms:
+            left += 1
+        if start is None and right - left + 1 >= count:
+            start = left
+    if start is not None:
+        out.append((len(times) - start, times[start], times[-1]))
+    return out
 
 
 def is_threshold_rule(rule: SigmaRule) -> bool:
@@ -105,7 +145,13 @@ def evaluate_threshold(store: Any, rule: SigmaRule) -> list[ThresholdHit]:
     filters: dict[str, Any] = {}
     scope = dict(spec.scope)
     if "attack_class" in scope:
-        filters["attack_class"] = scope.pop("attack_class")
+        wanted = scope.pop("attack_class")
+        if isinstance(wanted, list):
+            unknown = [c for c in wanted if c not in taxonomy.BY_UID]
+            if not wanted or unknown:
+                raise ValueError(f"{rule.title}: threshold scope attack_class "
+                                 f"must name known classes, got {wanted!r}")
+        filters["attack_class"] = wanted
     if "source" in scope:
         filters["source"] = scope.pop("source")
     if scope:
@@ -117,26 +163,17 @@ def evaluate_threshold(store: Any, rule: SigmaRule) -> list[ThresholdHit]:
     window_ms = spec.window_seconds * 1000
     for value, times in rows.items():
         times.sort()
-        # Two pointers over a sorted timestamp list: O(n) per group.
-        left = 0
-        best: Optional[tuple[int, int, int]] = None
-        for right, t in enumerate(times):
-            while t - times[left] > window_ms:
-                left += 1
-            size = right - left + 1
-            if size >= spec.count and (best is None or size > best[0]):
-                best = (size, times[left], t)
-        if best is not None:
+        for count, first_ms, last_ms in _breaches(times, spec.count, window_ms):
             hits.append(ThresholdHit(
                 rule_title=rule.title,
                 rule_id=rule.id,
                 attack_class=rule.attack_class,
                 field=spec.field,
                 value=value,
-                count=best[0],
+                count=count,
                 window_seconds=spec.window_seconds,
-                first_ms=best[1],
-                last_ms=best[2],
+                first_ms=first_ms,
+                last_ms=last_ms,
             ))
     return sorted(hits, key=lambda h: -h.count)
 
@@ -150,14 +187,17 @@ def hit_to_finding(hit: ThresholdHit) -> dict[str, Any]:
     difference between a signal and an outage.
     """
     attack = taxonomy.get(hit.attack_class)
-    title = (
-        f"{hit.rule_title}: {hit.count} events from {hit.value} "
-        f"in {hit.window_seconds}s"
-    )
+    title = f"{hit.rule_title}: {hit.count} events from {hit.value} {hit.span_text}"
     event = build_detection_finding(
         time_ms=hit.last_ms,
+        # Keyed on where the breach began, not where it has got to: a burst
+        # that is still growing is the same finding on the next run, updated
+        # in place (EventStore.upsert), not a new one each time.
+        # KNOWN LIMITATION: a breach that outlasts the store's lookback, or
+        # that an earlier event reaches late, begins somewhere else on the
+        # next run and is then a second finding.
         finding_uid=event_uid(
-            "threshold", f"{hit.rule_id}|{hit.value}|{hit.first_ms}", hit.last_ms
+            "threshold", f"{hit.rule_id}|{hit.value}", hit.first_ms
         ),
         title=title,
         attack=attack,
@@ -177,7 +217,7 @@ def hit_to_finding(hit: ThresholdHit) -> dict[str, Any]:
     event["count"] = hit.count
     event["finding_info"]["analytic"]["type"] = "Rule"
     event["finding_info"]["analytic"]["algorithm"] = (
-        f"sliding window: {hit.count} >= threshold over {hit.window_seconds}s"
+        f"sliding window of {hit.window_seconds}s; {hit.count} events in the breach"
     )
     event.setdefault("enrichments", []).append({
         "name": "threshold",

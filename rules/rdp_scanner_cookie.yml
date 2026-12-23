@@ -1,0 +1,42 @@
+title: RDP Scanner Cookie
+id: 5f1a2b30-0017-4c00-9a01-soc0000000017
+status: experimental
+description: >
+  An RDP connection request whose routing cookie names a scanner rather than
+  a user. The X.224 connection request carries "Cookie: mstshash=<user>";
+  Nmap's RDP probes send "nmap" there. A real client puts a username in that
+  field, so only the scanner value is matched -- matching "mstshash" alone
+  would flag every RDP login.
+references:
+  - https://attack.mitre.org/techniques/T1046/
+author: DaaneshB
+date: 2026/12/14
+logsource:
+  category: network
+  product: rdp
+detection:
+  keywords:
+    - "mstshash=nmap"
+  condition: keywords
+falsepositives:
+  - A Windows account actually named "nmap".
+level: low
+tags:
+  - attack.t1046
+  - attack.ta0007
+x-soc-platform:
+  attack_class: network_discovery
+  targets: ["ips"]
+  ports: [3389]
+  legacy_rule_names: {}
+  tests:
+    positive:
+      - "Cookie: mstshash=nmap"
+      - "Cookie: mstshash=nmap\r\n"
+      - "x224 connect Cookie: mstshash=nmap rdpNegReq"
+      # Reaches the rule through the decoder, not by containing the keyword.
+      - "Cookie: mstshash%3Dnmap"
+    negative:
+      - "Cookie: mstshash=alice"
+      - "Cookie: mstshash=Administr"
+      - "Cookie: mstshash=bob"

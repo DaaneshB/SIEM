@@ -4,6 +4,7 @@ Emits a generated Python module that mirrors the shape
 `labctl/telemetry.py` already uses:
 
     SIGNATURES: list[tuple[str, tuple[str, ...]]]
+    REGEX_SIGNATURES: list[tuple[str, tuple[str, ...]]]   # Python `re`, case-sensitive
     SCANNER_UAS: tuple[str, ...]
     ATTACK_CLASSES: dict[str, str]      # label -> soc_core taxonomy uid
 
@@ -18,9 +19,16 @@ would break that.
 """
 from __future__ import annotations
 
-from typing import Iterable
+import re
+from typing import Iterable, Optional
 
 from soc_core.detect.sigma import SigmaRule
+
+#: Prefix on a note for a rule that names this target and could not be
+#: compiled for it. `soc-sigma compile` fails on these (see detect/cli.py).
+GAP = "UNSUPPORTED: "
+
+_OR_CONDITION = re.compile(r"^\s*\w+(\s+or\s+\w+)*\s*$")
 
 HEADER = '''"""Generated from soc-platform Sigma rules. DO NOT EDIT BY HAND.
 
@@ -49,9 +57,37 @@ def _ua_patterns(rule: SigmaRule) -> list[str]:
     return out
 
 
+def _regex_patterns(rule: SigmaRule) -> Optional[list[str]]:
+    """The patterns of a rule made only of `raw_data|re` selections joined by
+    `or`, or None if the rule has any other shape.
+
+    These used to be skipped ("nothing labctl's substring matcher can
+    express"), with exit 0, so remote file inclusion and leaked AWS keys
+    never reached the sensor the rules name. labctl is Python and can run
+    the regex itself.
+    """
+    condition = rule.condition
+    if not isinstance(condition, str) or not _OR_CONDITION.match(condition):
+        return None
+    names = [n for n in condition.split() if n != "or"]
+    patterns: list[str] = []
+    for name in names:
+        selection = rule.detection.get(name)
+        if not isinstance(selection, dict) or len(selection) != 1:
+            return None
+        (key, value), = selection.items()
+        if key != "raw_data|re":
+            return None
+        patterns.extend(str(v) for v in (value if isinstance(value, list) else [value]))
+    for pattern in patterns:
+        re.compile(pattern)  # a broken pattern fails the compile, not labctl
+    return patterns or None
+
+
 def compile_labctl(rules: Iterable[SigmaRule]) -> tuple[dict, list[str]]:
     """Return (table dict, skipped-rule notes)."""
     signatures: list[tuple[str, tuple[str, ...]]] = []
+    regex_signatures: list[tuple[str, tuple[str, ...]]] = []
     scanner_uas: list[str] = []
     attack_classes: dict[str, str] = {}
     skipped: list[str] = []
@@ -90,13 +126,19 @@ def compile_labctl(rules: Iterable[SigmaRule]) -> tuple[dict, list[str]]:
             scanner_uas.extend(ua.casefold() for ua in uas)
             continue
 
+        regexes = _regex_patterns(rule)
+        if regexes:
+            regex_signatures.append((rule.title, tuple(regexes)))
+            continue
+
         skipped.append(
-            f"{rule.title}: no keywords and no c-useragent selection; "
-            f"nothing labctl's substring matcher can express"
+            f"{GAP}{rule.title}: no keywords, no c-useragent selection and no "
+            f"raw_data|re selections; nothing labctl's matcher can express"
         )
 
     return {
         "signatures": signatures,
+        "regex_signatures": regex_signatures,
         "scanner_uas": sorted(set(scanner_uas)),
         "attack_classes": attack_classes,
     }, skipped + notes_threshold
@@ -112,6 +154,16 @@ def render_labctl_py(rules: Iterable[SigmaRule]) -> tuple[str, list[str]]:
     )]
     lines.append("\nSIGNATURES: list[tuple[str, tuple[str, ...]]] = [")
     for label, patterns in table["signatures"]:
+        lines.append(f"    ({label!r}, (")
+        for pattern in patterns:
+            lines.append(f"        {pattern!r},")
+        lines.append("    )),")
+    lines.append("]\n")
+
+    lines.append("#: Python `re` patterns, case-sensitive, searched over the raw")
+    lines.append("#: and once-decoded request. Checked after SIGNATURES.")
+    lines.append("REGEX_SIGNATURES: list[tuple[str, tuple[str, ...]]] = [")
+    for label, patterns in table["regex_signatures"]:
         lines.append(f"    ({label!r}, (")
         for pattern in patterns:
             lines.append(f"        {pattern!r},")

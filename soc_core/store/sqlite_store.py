@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple, Optional
+from typing import Any, Iterable, NamedTuple, Optional, Union
 
 _log = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {}
 #: "an existing store picks up a new index the next time it is opened"
 #: property that the index set was shipped with.
 def _declared_schema_objects(sql: str) -> frozenset[str]:
-    """Object names in `sql`, ignoring anything inside a `--` comment.
+    r"""Object names in `sql`, ignoring anything inside a `--` comment.
 
     Comments are stripped first because the prose in schema.sql discusses
     the very syntax being matched. As the file stands, the sentence
@@ -161,6 +161,15 @@ _COLUMNS = (
 _INSERT = (
     f"INSERT OR IGNORE INTO events ({', '.join(_COLUMNS)}) "
     f"VALUES ({', '.join(':' + c for c in _COLUMNS)})"
+)
+
+_UPSERT = (
+    f"INSERT INTO events ({', '.join(_COLUMNS)}) "
+    f"VALUES ({', '.join(':' + c for c in _COLUMNS)}) "
+    f"ON CONFLICT(uid) DO UPDATE SET "
+    + ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS
+                if c not in ("uid", "ingested_at_ms"))
+    + " WHERE events.ocsf IS NOT excluded.ocsf"
 )
 
 _OPS_COLUMNS = (
@@ -363,6 +372,22 @@ class EventStore:
         cursor = self._conn.execute(_INSERT, _extract(event))
         self._conn.commit()
         return cursor.rowcount > 0
+
+    def upsert(self, event: dict[str, Any]) -> str:
+        """Insert, or replace an existing event with the same uid.
+
+        Only for findings this system derives and revises -- a threshold
+        breach still growing between runs. Raw sensor events are immutable
+        and go through `insert`. Returns "inserted", "updated" or "unchanged".
+        """
+        row = _extract(event)
+        existed = self._conn.execute(
+            "SELECT 1 FROM events WHERE uid = ?", (row["uid"],)).fetchone()
+        cursor = self._conn.execute(_UPSERT, row)
+        self._conn.commit()
+        if not existed:
+            return "inserted"
+        return "updated" if cursor.rowcount > 0 else "unchanged"
 
     def insert_many(self, events: Iterable[dict[str, Any]]) -> "IngestResult":
         """Bulk insert, reporting *why* each skipped event was skipped.
@@ -809,7 +834,7 @@ class EventStore:
         self,
         *,
         field: str = "src_ip",
-        attack_class: Optional[str] = None,
+        attack_class: Optional[Union[str, list[str]]] = None,
         source: Optional[str] = None,
         lookback_seconds: Optional[int] = None,
         max_rows: Optional[int] = None,
@@ -871,8 +896,13 @@ class EventStore:
         clauses = [f"{field} IS NOT NULL", "source != 'correlation'"]
         params: dict[str, Any] = {}
         if attack_class:
-            clauses.append("attack_class = :attack_class")
-            params["attack_class"] = attack_class
+            # One class, or a set of them: an unidentified brute force shows
+            # up as many single-credential `credential_access` events, not as
+            # `brute_force`, so a rate rule has to be able to count both.
+            classes = [attack_class] if isinstance(attack_class, str) else list(attack_class)
+            names = [f"attack_class_{i}" for i in range(len(classes))]
+            clauses.append(f"attack_class IN ({', '.join(':' + n for n in names)})")
+            params.update(zip(names, classes))
         if source:
             clauses.append("source = :source")
             params["source"] = source
@@ -912,11 +942,19 @@ class EventStore:
         cursor = self._conn.execute(sql, params)
         for row in cursor:
             if read >= max_rows:
+                # The group this row belongs to is only partly read. Keeping
+                # it would evaluate a truncated time series as if it were
+                # whole -- a false negative that reads as a clean result --
+                # so it is dropped with the rest, as the docstring says.
+                partial = grouped.pop(row["grp"], None)
                 _log.warning(
                     "threshold_candidates hit the %s-row cap "
                     "(field=%s attack_class=%s source=%s lookback_seconds=%s); "
-                    "groups past this point in index order were not evaluated",
+                    "groups past this point in index order were not evaluated"
+                    "%s",
                     max_rows, field, attack_class, source, lookback_seconds,
+                    f", and the partly read group ({len(partial)} rows) was "
+                    f"dropped" if partial else "",
                 )
                 cursor.close()
                 break
@@ -939,14 +977,37 @@ class EventStore:
         )
         return [dict(row) for row in rows]
 
-    def correlate_by_source_ip(self, window_seconds: int = 60) -> list[dict[str, Any]]:
+    #: How far back the correlation view looks, and how many rows it returns.
+    #: It ran over all history with no LIMIT on every dashboard request, so
+    #: its cost grew without bound on a store taking honeypot traffic 24/7.
+    DEFAULT_CORRELATION_LOOKBACK_SECONDS = 24 * 3600
+    MAX_CORRELATION_ROWS = 500
+
+    def correlate_by_source_ip(self, window_seconds: int = 60,
+                               lookback_seconds: Optional[int] = None,
+                               limit: Optional[int] = None) -> list[dict[str, Any]]:
         """Source IPs seen by *both* sensors inside the same time bucket.
 
         This is the payoff of the shared taxonomy and the thing neither
         project can do alone: the network sensor and the application log
         independently agreeing on one attacker. Week 3's Sigma rules fire on
         this view.
+
+        Bounded to the most recent `lookback_seconds` of event time (anchored
+        on the newest event, capped at now, the same way the threshold
+        evaluator anchors) and to `limit` rows.
         """
+        if lookback_seconds is None:
+            lookback_seconds = self.DEFAULT_CORRELATION_LOOKBACK_SECONDS
+        if limit is None:
+            limit = self.MAX_CORRELATION_ROWS
+        anchor = self._conn.execute(
+            "SELECT MAX(time_ms) AS hi FROM events WHERE src_ip IS NOT NULL"
+        ).fetchone()["hi"]
+        if anchor is None:
+            return []
+        anchor = min(anchor, int(time.time() * 1000))
+        since_ms = anchor - lookback_seconds * 1000
         bucket = window_seconds * 1000
         sql = """
             SELECT src_ip,
@@ -959,10 +1020,11 @@ class EventStore:
                    MIN(time_ms)                AS first_ms,
                    MAX(time_ms)                AS last_ms
             FROM events
-            WHERE src_ip IS NOT NULL
+            WHERE src_ip IS NOT NULL AND time_ms >= :since_ms
             GROUP BY src_ip, bucket
             HAVING sensors > 1
             ORDER BY alerts DESC, events DESC
+            LIMIT :limit
         """
         return [
             {
@@ -975,5 +1037,6 @@ class EventStore:
                 "first_ms": row["first_ms"],
                 "last_ms": row["last_ms"],
             }
-            for row in self._conn.execute(sql, {"bucket": bucket})
+            for row in self._conn.execute(
+                sql, {"bucket": bucket, "since_ms": since_ms, "limit": limit})
         ]

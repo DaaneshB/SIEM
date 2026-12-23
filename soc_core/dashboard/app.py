@@ -268,7 +268,11 @@ def _authenticate():
     # Constant time: a byte-by-byte `==` leaks the length of the matching
     # prefix through timing, which is enough to recover a token one byte at
     # a time over a few thousand requests.
-    if presented and hmac.compare_digest(presented, token):
+    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str, so
+    # `Authorization: Bearer \xe9` was an unauthenticated 500.
+    if presented and hmac.compare_digest(
+            presented.encode("utf-8", "surrogateescape"),
+            token.encode("utf-8", "surrogateescape")):
         return None
     log.warning("rejected an unauthenticated request: peer=%s path=%s "
                 "credential_presented=%s",
@@ -335,7 +339,7 @@ def _filters() -> dict[str, Any]:
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
     """
-    window_minutes = _int_arg("window", minimum=1)
+    window_minutes = _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
     since_ms = None
     if window_minutes:
         since_ms = int(time.time() * 1000) - window_minutes * 60_000
@@ -391,7 +395,7 @@ def api_events():
     store = _store()
     events = store.query(
         limit=_int_arg("limit", 100, minimum=1, maximum=MAX_LIMIT) or 100,
-        offset=_int_arg("offset", 0, minimum=0) or 0,
+        offset=_int_arg("offset", 0, minimum=0, maximum=2**31) or 0,
         **_filters())
     return jsonify([_summarize(e) for e in events])
 
@@ -418,7 +422,7 @@ def api_stats():
     stats = store.stats(**filters)
     # Same filters as the feed and the aggregates -- see _build_where().
     # bucket=None means "pick from the span" -- see auto_bucket_seconds().
-    bucket = _int_arg("bucket", minimum=1)
+    bucket = _int_arg("bucket", minimum=1, maximum=86_400 * 366)
     stats["timeline"] = store.timeline(bucket_seconds=bucket, **filters)
     stats["bucket_seconds"] = (
         stats["timeline"][0]["bucket_seconds"] if stats["timeline"] else 60
@@ -430,7 +434,7 @@ def api_stats():
 def api_correlations():
     store = _store()
     return jsonify(store.correlate_by_source_ip(
-        window_seconds=_int_arg("window_seconds", 60, minimum=1) or 60
+        window_seconds=_int_arg("window_seconds", 60, minimum=1, maximum=86_400 * 30) or 60
     ))
 
 
@@ -689,6 +693,23 @@ def healthz():
     })
 
 
+def _rules_check() -> dict[str, Any]:
+    """Whether the Sigma rule set loads, and how many rules it has.
+
+    An install without its rules used to look healthy while every request
+    classified as benign. ok is None (not False) without PyYAML: the
+    dashboard-only install does not detect anything and is not broken.
+    """
+    try:
+        from soc_core.detect import load_rules
+    except ImportError:
+        return {"ok": None, "error": "pyyaml not installed"}
+    try:
+        return {"ok": True, "count": len(load_rules())}
+    except Exception as exc:                     # noqa: BLE001 - reported
+        return {"ok": False, "error": type(exc).__name__}
+
+
 @app.route("/readyz")
 def readyz():
     """Readiness: this process can actually serve.
@@ -724,15 +745,21 @@ def readyz():
     schema_ok = found == SCHEMA_VERSION
     checks["schema"] = {"ok": schema_ok, "found": found,
                         "expected": SCHEMA_VERSION}
-    ready = schema_ok
+    checks["rules"] = _rules_check()
+    ready = schema_ok and checks["rules"]["ok"] is not False
 
+    if ready:
+        detail = ("store is reachable and the schema is the generation this "
+                  "build understands")
+    elif not schema_ok:
+        detail = (f"store schema is generation {found}, this build "
+                  f"understands {SCHEMA_VERSION}")
+    else:
+        detail = "no detection rules could be loaded"
     body = {
         "status": "ready" if ready else "not ready",
         "checks": checks,
-        "detail": ("store is reachable and the schema is the generation this "
-                   "build understands" if ready else
-                   f"store schema is generation {found}, this build "
-                   f"understands {SCHEMA_VERSION}"),
+        "detail": detail,
     }
     return jsonify(body), (200 if ready else 503)
 
@@ -918,7 +945,7 @@ def _summarize(event: dict[str, Any]) -> dict[str, Any]:
     attacks = event.get("attacks") or (event.get("finding_info") or {}).get("attacks") or []
     http_request = event.get("http_request") or {}
 
-    return {
+    row = {
         "uid": event.get("metadata", {}).get("uid"),
         "time": event.get("time"),
         "source": event.get("metadata", {}).get("log_provider"),
@@ -939,6 +966,20 @@ def _summarize(event: dict[str, Any]) -> dict[str, Any]:
         "is_alert": bool(event.get("is_alert")),
         "message": event.get("message"),
     }
+    # The React UI (dashboard-ui/src/lib/api.ts EventRow) reads these names.
+    # It was only ever run against a mock that used them, so against a live
+    # store every time column rendered "--", the rule column was always
+    # empty and the live feed showed no paths. The short names above stay for
+    # the legacy page.
+    row.update({
+        "time_ms": row["time"],
+        "technique_uid": row["technique"],
+        "rule_name": row["rule"],
+        "http_method": row["method"],
+        "http_path": row["path"],
+        "http_status": row["status"],
+    })
+    return row
 
 
 def main() -> None:

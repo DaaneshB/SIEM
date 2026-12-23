@@ -13,7 +13,9 @@
 *
 
 !pyproject.toml
+!setup.py
 !LICENSE
+!rules/
 !soc_core/
 !dashboard-ui/
 

@@ -37,14 +37,23 @@ use crate::rulepack::RulePack;
 use crate::store::Store;
 
 #[derive(Parser)]
-#[command(name = "socd", version, about = "SOC platform collector (Rust data plane)")]
+#[command(
+    name = "socd",
+    version,
+    about = "SOC platform collector (Rust data plane)"
+)]
 struct Cli {
     /// Compiled rule pack from `soc-sigma compile --target socd`.
     #[arg(long, global = true, default_value = "rulepack.json")]
     rulepack: PathBuf,
 
     /// Event store. Shared with the Python tooling and the dashboard.
-    #[arg(long, global = true, env = "SOC_STORE_PATH", default_value = "soc_events.db")]
+    #[arg(
+        long,
+        global = true,
+        env = "SOC_STORE_PATH",
+        default_value = "soc_events.db"
+    )]
     db: PathBuf,
 
     #[arg(long, global = true)]
@@ -154,9 +163,7 @@ fn main() -> Result<()> {
             let mut tailer = tail::Tailer::new(path, *poll_ms, *from_start);
             let mut stored = 0u64;
             tailer.follow(|line| {
-                if let Some(event) =
-                    event_from_access_line(line, &matcher, &taxonomy, source)
-                {
+                if let Some(event) = event_from_access_line(line, &matcher, &taxonomy, source) {
                     if store.insert(&event).unwrap_or(false) {
                         stored += 1;
                         if cli.verbose {
@@ -217,6 +224,7 @@ fn main() -> Result<()> {
                 db_path: cli.db.clone(),
                 matcher: Arc::clone(&matcher),
                 taxonomy: Arc::clone(&taxonomy),
+                aliases: Arc::new(pack.label_aliases),
                 counters: Arc::clone(&counters),
                 verbose: cli.verbose,
             });
@@ -323,8 +331,18 @@ fn parse_clf_time(text: &str) -> Option<i64> {
 
 fn month_number(name: &str) -> Option<i64> {
     Some(match name {
-        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
-        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
         _ => return None,
     })
 }
@@ -334,10 +352,8 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = year - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
-    let day_of_year =
-        (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
 

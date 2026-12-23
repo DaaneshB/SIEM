@@ -69,6 +69,7 @@ def emit_ips_detection(
     firewall_rule: Optional[str] = None,
     time_ms: Optional[int] = None,
     store: Optional[EventStore] = None,
+    also_matched: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Emit an OCSF Detection Finding directly from the IPS detection path.
 
@@ -101,6 +102,9 @@ def emit_ips_detection(
     )
     # No raw log line exists on this path, so build_base did not derive a uid.
     event["metadata"]["uid"] = event["finding_info"]["uid"]
+    if also_matched:
+        # Other rules the same packet matched; same field the socket path sets.
+        event.setdefault("unmapped", {})["also_matched"] = [str(n) for n in also_matched][:16]
 
     (store or get_store()).insert(event)
     return event

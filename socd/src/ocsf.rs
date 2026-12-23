@@ -57,6 +57,55 @@ pub fn event_uid(source: &str, raw: &str, time_ms: i64) -> String {
     hex(&hasher.finalize())[..32].to_string()
 }
 
+/// `soc_core.ocsf.identity.event_uid`: sha256 over the parts joined by NUL,
+/// a missing part as "", truncated to 32 hex characters.
+///
+/// The identity for *pushed* messages, which have no raw line. socd used
+/// [`event_uid`] with its own `a|b|c` raw string here, so the same message
+/// stored under one uid in Python and another in socd: swapping collectors
+/// would have doubled every pushed event.
+pub fn identity_uid(parts: &[Option<String>]) -> String {
+    let mut hasher = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_deref().unwrap_or("").as_bytes());
+    }
+    hex(&hasher.finalize())[..32].to_string()
+}
+
+/// A JSON value as Python's `str()` renders it in identity parts.
+fn py_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "True" } else { "False" }.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// `identity.http_activity_uid`, read from a built (and clamped) event the
+/// way `receiver.py` reads it.
+pub fn http_uid_from_event(event: &Value) -> String {
+    let req = event.get("http_request");
+    let resp = event.get("http_response");
+    identity_uid(&[
+        Some("http".to_string()),
+        py_str(event.pointer("/metadata/log_provider")).or(Some("unknown".into())),
+        py_str(event.get("time")),
+        py_str(event.pointer("/src_endpoint/ip")),
+        py_str(req.and_then(|r| r.get("http_method"))),
+        py_str(req.and_then(|r| r.pointer("/url/path"))),
+        py_str(resp.and_then(|r| r.get("code"))),
+        py_str(req.and_then(|r| r.get("user_agent"))),
+        py_str(resp.and_then(|r| r.get("length"))),
+        py_str(req.and_then(|r| r.get("referrer"))),
+        py_str(event.pointer("/dst_endpoint/hostname")),
+    ])
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -266,7 +315,11 @@ pub fn detection_finding(
         json!(if blocked { "High" } else { "Medium" }),
     );
 
-    let action_id = if blocked { ACTION_DENIED } else { ACTION_OBSERVED };
+    let action_id = if blocked {
+        ACTION_DENIED
+    } else {
+        ACTION_OBSERVED
+    };
     let disposition_id = if blocked {
         DISPOSITION_BLOCKED
     } else {
@@ -356,7 +409,9 @@ pub fn http_activity(
     message: Option<&str>,
 ) -> Value {
     let activity_id = http_activity_id(method);
-    let severity_id = attack.map(|a| a.severity_id).unwrap_or(SEVERITY_INFORMATIONAL);
+    let severity_id = attack
+        .map(|a| a.severity_id)
+        .unwrap_or(SEVERITY_INFORMATIONAL);
     let mut event = base_event(
         CLASS_HTTP_ACTIVITY,
         activity_id,
@@ -538,8 +593,19 @@ mod tests {
     #[test]
     fn unknown_method_keeps_its_label() {
         let event = http_activity(
-            1, Some("192.0.2.1"), "PROPFIND", "/", Some(207), 0, "", "", None,
-            None, "labctl", None, None,
+            1,
+            Some("192.0.2.1"),
+            "PROPFIND",
+            "/",
+            Some(207),
+            0,
+            "",
+            "",
+            None,
+            None,
+            "labctl",
+            None,
+            None,
         );
         assert_eq!(event["activity_id"], 99);
         assert_eq!(event["activity_name"], "PROPFIND");
@@ -548,16 +614,150 @@ mod tests {
     #[test]
     fn payload_evidence_is_truncated_to_512() {
         let attack = AttackClass {
-            uid: "sqli".into(), label: "SQL Injection".into(),
-            technique_uid: "T1190".into(), technique_name: "x".into(),
-            tactic_uid: "TA0001".into(), tactic_name: "y".into(), severity_id: 4,
+            uid: "sqli".into(),
+            label: "SQL Injection".into(),
+            technique_uid: "T1190".into(),
+            technique_name: "x".into(),
+            tactic_uid: "TA0001".into(),
+            tactic_name: "y".into(),
+            severity_id: 4,
         };
         let payload = "A".repeat(5000);
         let event = detection_finding(
-            1, "u", "t", &attack, Some("192.0.2.1"), Some(80), None, None,
-            Some(&payload), true, None, "ips", None,
+            1,
+            "u",
+            "t",
+            &attack,
+            Some("192.0.2.1"),
+            Some(80),
+            None,
+            None,
+            Some(&payload),
+            true,
+            None,
+            "ips",
+            None,
         );
         let stored = event["evidences"][0]["data"]["payload"].as_str().unwrap();
         assert_eq!(stored.len(), 512);
+    }
+}
+
+/// `soc_core.ocsf.base.TIME_MIN_MS`: 2000-01-01T00:00:00Z.
+pub const TIME_MIN_MS: i64 = 946_684_800_000;
+/// `TIME_MAX_SKEW_MS`: how far ahead of this clock a sensor may be.
+pub const TIME_MAX_SKEW_MS: i64 = 300_000;
+/// `TIME_ABSURD_MAX_MS`: 9999-12-31T23:59:59.999Z. Above it, not a date.
+pub const TIME_ABSURD_MAX_MS: i64 = 253_402_300_799_999;
+/// `TIME_FLAG`.
+pub const TIME_FLAG: &str = "time_out_of_range";
+
+/// Port of `soc_core.ocsf.base.clamp_event_time`.
+///
+/// socd stored whatever `time` a sensor sent: seconds-for-milliseconds landed
+/// in 1970 and a far-future value moved the threshold evaluator's lookback
+/// anchor to a window with no real events in it -- both of which the Python
+/// receiver clamps and flags. Same bounds, same flag, same
+/// `unmapped.original_time`, so swapping collectors changes nothing stored.
+pub fn clamp_event_time(event: &mut Value, now_ms: i64) -> anyhow::Result<()> {
+    let original = event
+        .get("time")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("time must be epoch milliseconds (int)"))?;
+    if !(0..=TIME_ABSURD_MAX_MS).contains(&original) {
+        anyhow::bail!("time {original} is not an expressible date");
+    }
+    let upper = now_ms + TIME_MAX_SKEW_MS;
+    if (TIME_MIN_MS..=upper).contains(&original) {
+        return Ok(());
+    }
+    let clamped = if original < TIME_MIN_MS {
+        TIME_MIN_MS
+    } else {
+        upper
+    };
+    let obj = event
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("event is not an object"))?;
+    obj.insert("time".into(), json!(clamped));
+    let unmapped = obj.entry("unmapped").or_insert_with(|| json!({}));
+    if let Some(u) = unmapped.as_object_mut() {
+        u.insert("original_time".into(), json!(original));
+    }
+    let enrichments = obj.entry("enrichments").or_insert_with(|| json!([]));
+    if let Some(list) = enrichments.as_array_mut() {
+        list.push(json!({
+            "name": TIME_FLAG,
+            "provider": "soc_core.ocsf.base",
+            "value": original.to_string(),
+            "data": {
+                "clamped_to": clamped,
+                "accepted_range_ms": [TIME_MIN_MS, upper],
+            },
+        }));
+    }
+    eprintln!(
+        "socd: event time {original} outside [{TIME_MIN_MS}, {upper}]; clamped to {clamped} \
+         and flagged as {TIME_FLAG}"
+    );
+    Ok(())
+}
+
+/// A message's `time_ms` as the Python receiver reads it: an integer, or a
+/// float with no fractional part; anything else means "now".
+pub fn message_time_ms(value: Option<&Value>, now_ms: i64) -> i64 {
+    match value {
+        Some(v) => v
+            .as_i64()
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15)
+                    .map(|f| f as i64)
+            })
+            .filter(|t| *t != 0)
+            .unwrap_or(now_ms),
+        None => now_ms,
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    const NOW: i64 = 1_780_000_000_000;
+
+    #[test]
+    fn seconds_for_milliseconds_is_clamped_and_flagged() {
+        let mut e = json!({"time": 1_734_000_000i64});
+        clamp_event_time(&mut e, NOW).unwrap();
+        assert_eq!(e["time"], json!(TIME_MIN_MS));
+        assert_eq!(e["unmapped"]["original_time"], json!(1_734_000_000i64));
+        assert_eq!(e["enrichments"][0]["name"], json!(TIME_FLAG));
+    }
+
+    #[test]
+    fn far_future_is_clamped_to_now_plus_skew() {
+        let mut e = json!({"time": 99_999_999_999_999i64});
+        clamp_event_time(&mut e, NOW).unwrap();
+        assert_eq!(e["time"], json!(NOW + TIME_MAX_SKEW_MS));
+    }
+
+    #[test]
+    fn not_a_date_is_rejected_and_a_good_time_untouched() {
+        let mut bad = json!({"time": TIME_ABSURD_MAX_MS + 1});
+        assert!(clamp_event_time(&mut bad, NOW).is_err());
+        let mut ok = json!({"time": NOW});
+        clamp_event_time(&mut ok, NOW).unwrap();
+        assert!(ok.get("enrichments").is_none());
+    }
+
+    #[test]
+    fn message_time_reads_like_python() {
+        assert_eq!(message_time_ms(Some(&json!(NOW)), 5), NOW);
+        assert_eq!(message_time_ms(Some(&json!(1.78e12)), 5), 1_780_000_000_000);
+        assert_eq!(message_time_ms(Some(&json!(1.5)), 5), 5);
+        assert_eq!(message_time_ms(Some(&json!("x")), 5), 5);
+        assert_eq!(message_time_ms(Some(&json!(0)), 5), 5);
+        assert_eq!(message_time_ms(None, 5), 5);
     }
 }

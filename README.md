@@ -103,6 +103,29 @@ Then activate the one you want:
 dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
 uses `cargo`, not a venv.
 
+### Quick option: one environment, one file
+
+For running everything rather than developing it, `requirements.txt` at the
+root installs every Python dependency of all three projects into a single
+environment:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1           # macOS / Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+That one environment runs all three test suites (`pytest` from the root,
+from `IPS/` and from `CLI_lab/`). It installs third-party packages only, not
+the projects themselves, so the console scripts (`soc-ingest`, `labctl`, ...)
+come from the per-project setup above. Use the module form instead:
+`python -m soc_core.ingest` (also `.detect`, `.dashboard`) from the root,
+`python -m labctl.cli` from `CLI_lab/`. The trade-off is the one described above: a shared
+environment can hide a dependency a project forgot to declare, so the
+separate environments stay the way to develop. `tests/test_requirements.py`
+fails if any `pyproject.toml` gains a dependency that `requirements.txt`
+does not install.
+
 ## How it works
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — five rendered diagrams and a

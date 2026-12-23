@@ -85,8 +85,8 @@ INSERT OR IGNORE INTO ops_events (
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening store {}", path.display()))?;
+        let conn =
+            Connection::open(path).with_context(|| format!("opening store {}", path.display()))?;
         // WAL so the Python dashboard can read while this writes. NORMAL
         // synchronous because losing the last few events to a power cut is
         // acceptable for telemetry and fsync-per-insert is not.
@@ -97,6 +97,7 @@ impl Store {
         Ok(Self { conn })
     }
 
+    #[allow(dead_code)] // tests only
     pub fn count(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -153,7 +154,17 @@ impl Store {
     ) -> Result<bool> {
         let changed = self.conn.execute(
             INSERT_OPS,
-            params![uid, time_ms, source, level, kind, src_ip, message, now_ms(), raw],
+            params![
+                uid,
+                time_ms,
+                source,
+                level,
+                kind,
+                src_ip,
+                message,
+                now_ms(),
+                raw
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -163,6 +174,9 @@ impl Store {
     /// Committing per event is what makes a naive SQLite writer slow; one
     /// transaction per batch is most of the difference. Returns (inserted,
     /// duplicates).
+    // KNOWN GAP: the ingest loop does not call this yet; it inserts per
+    // event. Kept for the tests and the planned batched writer.
+    #[allow(dead_code)]
     pub fn insert_batch(&mut self, events: &[Value]) -> Result<(usize, usize)> {
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
@@ -283,8 +297,7 @@ impl Columns {
         let source = text(&["metadata", "log_provider"]).unwrap_or_else(|| "unknown".into());
 
         Self {
-            uid: text(&["metadata", "uid"])
-                .unwrap_or_else(|| format!("noraw-{time_ms}")),
+            uid: text(&["metadata", "uid"]).unwrap_or_else(|| format!("noraw-{time_ms}")),
             time_ms,
             class_uid: int(&["class_uid"]).unwrap_or(0),
             type_uid: int(&["type_uid"]).unwrap_or(0),
@@ -303,7 +316,10 @@ impl Columns {
             action_id: int(&["action_id"]),
             disposition_id: int(&["disposition_id"]),
             is_alert: i64::from(
-                event.get("is_alert").and_then(Value::as_bool).unwrap_or(false),
+                event
+                    .get("is_alert")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             ),
         }
     }

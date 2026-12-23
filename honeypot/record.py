@@ -48,6 +48,15 @@ MAX_CREDENTIALS = 20
 CONNECTION_TIMEOUT_SECONDS = 30.0
 
 
+#: Keys written first, in this order. See `Observation.to_json`.
+_LEADING_KEYS = ("time_ms", "src_ip", "src_port", "dst_port", "service")
+
+#: Size past which the observation log refuses further writes until it is
+#: rotated. logrotate's `maxsize` is the first line of defence; this is the
+#: one that holds if logrotate is not running.
+MAX_LOG_BYTES = int(os.environ.get("HONEYPOT_MAX_LOG_BYTES", str(1 << 30)))
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit]
 
@@ -90,7 +99,17 @@ class Observation:
             _clip(str(k), 64): _clip(str(v), 512)
             for k, v in list(self.detail.items())[:32]
         }
-        return json.dumps(data, separators=(",", ":"), sort_keys=True)
+        # Identity first, then the rest sorted. Fully sorted put `time_ms`
+        # after `payload_hex`, so the first 256 bytes of a line -- what the
+        # pull transport fingerprints to detect rotation -- held no time and
+        # no port, and the same scanner request on two days produced the
+        # same head. Leading with the timestamp makes every head unique.
+        ordered = {key: data.pop(key) for key in _LEADING_KEYS}
+        ordered.update(sorted(data.items()))
+        # ensure_ascii=False: a byte that does not decode becomes U+FFFD,
+        # which ensure_ascii wrote as the six characters `\ufffd`. 4 KB of
+        # 0xff made a 16.6 KB record; as UTF-8 it is three bytes each.
+        return json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
 
 
 class ObservationLog:
@@ -101,10 +120,14 @@ class ObservationLog:
     way a long-running collector quietly stops producing output.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, max_bytes: int = MAX_LOG_BYTES) -> None:
         self.path = path
+        self.max_bytes = max_bytes
         self._lock = threading.Lock()
         self.written = 0
+        #: Writes refused because the file was at `max_bytes`.
+        self.capped = 0
+        self._last_cap_warning = 0.0
         #: Writes that raised. A honeypot whose disk filled must not look
         #: like one that saw nothing.
         self.failed = 0
@@ -130,7 +153,23 @@ class ObservationLog:
         line = observation.to_json()
         with self._lock:
             try:
-                with open(self.path, "a", encoding="utf-8") as handle:
+                if os.path.getsize(self.path) >= self.max_bytes:
+                    self.capped += 1
+                    now = time.monotonic()
+                    if now - self._last_cap_warning >= 60:
+                        self._last_cap_warning = now
+                        _log.error(
+                            "%s is at its %d-byte cap; %d observation(s) "
+                            "dropped so far. Rotate it.",
+                            self.path, self.max_bytes, self.capped)
+                    return False
+            except OSError:
+                pass  # not there yet: the open below creates it
+            try:
+                # errors="replace": a lone surrogate in a decoded field must
+                # cost a character, not the record.
+                with open(self.path, "a", encoding="utf-8",
+                          errors="replace") as handle:
                     handle.write(line + "\n")
             except OSError as exc:
                 self.failed += 1

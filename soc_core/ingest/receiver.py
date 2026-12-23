@@ -77,6 +77,69 @@ def _uid(*parts: Any) -> str:
     ).hexdigest()[:32]
 
 
+#: Same cap the emitting side applies; the receiver cannot assume the sender did.
+MAX_PAYLOAD_CHARS = 2048
+
+
+def _number(value: Any) -> Optional[float]:
+    """A finite int/float, else None. Booleans are ints in Python; not here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def _message_time(value: Any) -> int:
+    """A message's time_ms: an int, or a float with no fraction; else now.
+
+    A float used to pass straight through and fail validation, dropping the
+    event, while socd stored the same message at "now". Both collectors now
+    read it the same way (socd: ocsf::message_time_ms). Out-of-range values
+    are still clamped and flagged downstream by clamp_event_time.
+    """
+    if isinstance(value, bool):
+        return _now_ms()
+    if isinstance(value, float) and value == value and abs(value) < 9e15 \
+            and value.is_integer():
+        value = int(value)
+    if isinstance(value, int) and value != 0:
+        return value
+    return _now_ms()
+
+
+def _status(value: Any) -> Optional[int]:
+    """An integer HTTP status in 100..599, else None. A string "200" used to
+    raise TypeError in the OCSF builder and drop the event."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 100 <= value <= 599 else None
+
+
+def _port(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 65535 else None
+
+
+#: The other rules an IPS packet matched (the sensor reports one primary rule
+#: plus these). Sensor-supplied, so typed and bounded like every other field.
+MAX_ALSO_MATCHED = 16
+
+
+def _also_matched(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    names = [_text(v, 200) for v in value[:MAX_ALSO_MATCHED] if isinstance(v, str)]
+    return [n for n in names if n]
+
+
+def _text(value: Any, cap: int) -> Optional[str]:
+    return value[:cap] if isinstance(value, str) else None
+
+
 def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Convert one ingest message into an OCSF event, or None for non-events.
 
@@ -85,7 +148,7 @@ def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     tests compare full OCSF documents and not just verdicts.
     """
     kind = message.get("kind")
-    time_ms = message.get("time_ms") or _now_ms()
+    time_ms = _message_time(message.get("time_ms"))
 
     if kind == protocol.KIND_HELLO:
         return None
@@ -93,27 +156,36 @@ def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     if kind == protocol.KIND_IPS_DETECTION:
         rule = message.get("rule") or {}
         attack = taxonomy.classify_ips_rule(rule.get("name"))
-        blocked = bool(message.get("blocked"))
-        response_time_s = message.get("response_time_s")
-        return build_detection_finding(
+        blocked = message.get("blocked") is True
+        # Every field below reaches the stored document. Untyped, a 60 KB
+        # string in response_time_s became a 60 MB string via `* 1000` and was
+        # stored twice -- one line grew the database by 120 MB.
+        response_time_s = _number(message.get("response_time_s"))
+        dst_port = _port(message.get("dst_port"))
+        payload = _text(message.get("payload"), MAX_PAYLOAD_CHARS)
+        event = build_detection_finding(
             time_ms=time_ms,
             finding_uid=identity.detection_uid(
                 source="ips", rule_name=rule.get("name"),
-                src_ip=message.get("src_ip"), dst_port=message.get("dst_port"),
-                time_ms=time_ms, payload=message.get("payload")),
+                src_ip=message.get("src_ip"), dst_port=dst_port,
+                time_ms=time_ms, payload=payload),
             title=rule.get("name") or "IPS detection",
             attack=attack,
             src_ip=message.get("src_ip"),
-            dst_port=message.get("dst_port"),
+            dst_port=dst_port,
             rule_name=rule.get("name"),
             rule_pattern=rule.get("pattern"),
-            payload=message.get("payload"),
+            payload=payload,
             blocked=blocked,
             response_time_ms=(response_time_s * 1000) if response_time_s is not None else None,
             firewall_rule=(f"DROP {message['src_ip']}"
                            if blocked and message.get("src_ip") else None),
             source="ips",
         )
+        also = _also_matched(message.get("also_matched"))
+        if also:
+            event.setdefault("unmapped", {})["also_matched"] = also
+        return event
 
     if kind == protocol.KIND_HTTP_ACTIVITY:
         attack = taxonomy.classify_labctl_label(message.get("attack_label"))
@@ -128,7 +200,7 @@ def message_to_event(message: dict[str, Any]) -> Optional[dict[str, Any]]:
             src_ip=message.get("src_ip"),
             method=message.get("method"),
             path=message.get("path"),
-            status_code=message.get("status_code"),
+            status_code=_status(message.get("status_code")),
             response_size=message.get("response_size") or 0,
             user_agent=message.get("user_agent") or "",
             referrer=message.get("referrer") or "",
@@ -176,6 +248,9 @@ class IngestReceiver:
         self._accept_thread: Optional[threading.Thread] = None
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
+        #: Open connection -> monotonic time it last sent anything. Used to
+        #: evict the idlest client when every slot is taken.
+        self._last_data: dict[socket.socket, float] = {}
 
         self.received = 0
         self.stored = 0
@@ -223,11 +298,26 @@ class IngestReceiver:
                 conn, peer = self._server.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # Closed by stop(): leave. Anything else (EMFILE is the
+                # likely one) is transient; breaking here ended the accept
+                # loop for good while `cmd_listen` kept printing counters,
+                # and the kernel backlog kept the healthcheck passing.
+                if self._stop.is_set() or self._server is None:
+                    break
+                _log.error("accept failed: %s", exc.strerror or type(exc).__name__)
+                time.sleep(0.1)
+                continue
             self._threads = [t for t in self._threads if t.is_alive()]
             cid = new_correlation_id()
             log = bind(_log, cid)
+            if len(self._threads) >= self.max_clients and self._evict_idlest(log):
+                # Give the evicted handler a moment to leave its slot.
+                deadline = time.monotonic() + 1.5
+                while (time.monotonic() < deadline and
+                       len([t for t in self._threads if t.is_alive()]) >= self.max_clients):
+                    time.sleep(0.02)
+                self._threads = [t for t in self._threads if t.is_alive()]
             if len(self._threads) >= self.max_clients:
                 # Shedding a sensor is a loss of telemetry, so it is a
                 # warning rather than a note: whatever that client was about
@@ -243,6 +333,29 @@ class IngestReceiver:
                                       daemon=True)
             thread.start()
             self._threads.append(thread)
+
+    #: A client silent this long may be evicted -- only when every slot is
+    #: taken. Without it, eight connections that never sent anything held
+    #: every slot forever and locked every real sensor out. Not a plain idle
+    #: timeout: a quiet sensor's first send after the server closed its
+    #: socket is lost without an error, so idle sensors are left alone until
+    #: the slots are actually needed.
+    EVICT_IDLE_SECONDS = 30.0
+
+    def _evict_idlest(self, log) -> bool:
+        now = time.monotonic()
+        candidates = [(seen, conn) for conn, seen in list(self._last_data.items())
+                      if now - seen >= self.EVICT_IDLE_SECONDS]
+        if not candidates:
+            return False
+        seen, conn = min(candidates, key=lambda pair: pair[0])
+        log.warning("all %d client slots in use; evicting a connection idle "
+                    "for %.0fs", self.max_clients, now - seen)
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return True
 
     def start(self) -> int:
         port = self.bind()
@@ -301,6 +414,7 @@ class IngestReceiver:
         store = EventStore(self.db_path)
         buffer = b""
         lines = 0
+        self._last_data[conn] = time.monotonic()
         try:
             conn.settimeout(1.0)
             while not self._stop.is_set():
@@ -312,6 +426,7 @@ class IngestReceiver:
                     break
                 if not chunk:
                     break
+                self._last_data[conn] = time.monotonic()
                 buffer += chunk
 
                 # A client that never sends a newline would otherwise grow this
@@ -334,6 +449,7 @@ class IngestReceiver:
                     lines += 1
         finally:
             log.debug("connection closed after %d line(s)", lines)
+            self._last_data.pop(conn, None)
             store.close()
             conn.close()
 
@@ -361,16 +477,30 @@ class IngestReceiver:
             return
 
         if message.get("kind") == protocol.KIND_OPS:
-            store.insert_ops({
-                "uid": _uid("ops", message.get("message"), message.get("time_ms")),
-                "time_ms": message.get("time_ms") or _now_ms(),
-                "source": "ips",
-                "level": message.get("level", "INFO"),
-                "kind": message.get("ops_kind", "info"),
-                "src_ip": message.get("src_ip"),
-                "message": message.get("message", ""),
-                "raw": line.decode("utf-8", "replace"),
-            })
+            # Typed and guarded like the event path below. Unguarded, a
+            # time_ms of 1e30 (OverflowError) or a list in `message`
+            # (sqlite3.ProgrammingError) killed this connection's thread, and
+            # the next valid line on the socket was never stored.
+            time_ms = message.get("time_ms")
+            if isinstance(time_ms, bool) or not isinstance(time_ms, int) \
+                    or not 0 < time_ms < 2**62:
+                time_ms = _now_ms()
+            src_ip = message.get("src_ip")
+            try:
+                store.insert_ops({
+                    "uid": _uid("ops", message.get("message"), message.get("time_ms")),
+                    "time_ms": time_ms,
+                    "source": "ips",
+                    "level": str(message.get("level", "INFO"))[:16],
+                    "kind": str(message.get("ops_kind", "info"))[:64],
+                    "src_ip": src_ip[:64] if isinstance(src_ip, str) else None,
+                    "message": str(message.get("message", ""))[:4096],
+                    "raw": line.decode("utf-8", "replace"),
+                })
+            except Exception as exc:  # noqa: BLE001 - one bad message must not kill the receiver
+                self.rejected += 1
+                log.warning("store refused an ops record: %s", type(exc).__name__)
+                return
             self.stored += 1
             return
 

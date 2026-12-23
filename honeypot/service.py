@@ -9,9 +9,11 @@ stops recording while appearing to run.
 So every resource is bounded before it is used:
 
 * connections per listener, enforced at accept time
+* connections per source address, so one address cannot take every slot
 * bytes per connection, enforced during the read rather than after
-* seconds per connection, via a socket timeout
-* a cap on per-source connection records, so one address cannot fill the disk
+* seconds per connection, as a deadline across all reads -- not a per-read
+  idle timeout, which a client trickling one byte at a time never trips
+* bytes per log file, enforced in ObservationLog, so the disk cannot fill
 
 None of this is hypothetical. The IPS in this same project had an unbounded
 per-source table that 200,000 spoofed addresses turned into 145 MB in 0.7
@@ -52,6 +54,11 @@ DRAIN_SECONDS = 2.0
 #: and costs nothing.
 MAX_CONCURRENT_PER_LISTENER = 64
 
+#: Simultaneous connections one source address may hold on a listener.
+#: Without it a single address could occupy all 64 slots and the listener
+#: recorded nobody else.
+MAX_CONCURRENT_PER_SOURCE = 8
+
 #: Default service for each port. Overridable; these are the conventions.
 DEFAULT_PORTS = {
     22: "ssh",
@@ -68,7 +75,8 @@ class Listener:
 
     def __init__(self, port: int, service: str, log: ObservationLog,
                  host: str = "0.0.0.0",
-                 max_concurrent: int = MAX_CONCURRENT_PER_LISTENER) -> None:
+                 max_concurrent: int = MAX_CONCURRENT_PER_LISTENER,
+                 max_per_source: int = MAX_CONCURRENT_PER_SOURCE) -> None:
         if service not in HANDLERS:
             raise ValueError(
                 f"no handler for service {service!r}; have {sorted(HANDLERS)}")
@@ -77,6 +85,7 @@ class Listener:
         self.host = host
         self.log = log
         self.max_concurrent = max_concurrent
+        self.max_per_source = max_per_source
 
         self.accepted = 0
         self.refused = 0
@@ -88,6 +97,7 @@ class Listener:
         self._server: Optional[socket.socket] = None
         self._stop = threading.Event()
         self._active = 0
+        self._per_source: dict[str, int] = {}
         self._active_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
@@ -133,32 +143,70 @@ class Listener:
                 conn, addr = self._server.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # Closed by stop(): leave. Anything else -- EMFILE under a
+                # connection flood is the likely one -- is transient, and
+                # breaking here killed the listener for good while the
+                # process (and so systemd) carried on as if healthy.
+                if self._stop.is_set() or self._server is None:
+                    break
+                _log.error("%s:%d accept failed: %s", self.service, self.port,
+                           exc.strerror or type(exc).__name__)
+                time.sleep(0.1)
+                continue
 
+            source = addr[0]
             with self._active_lock:
-                over_capacity = self._active >= self.max_concurrent
+                over_capacity = (
+                    self._active >= self.max_concurrent
+                    or self._per_source.get(source, 0) >= self.max_per_source)
                 if not over_capacity:
                     self._active += 1
+                    self._per_source[source] = self._per_source.get(source, 0) + 1
 
             self.accepted += 1
             if over_capacity:
-                # Still worth a record: a flood is itself the observation.
+                # Logged and counted, not recorded: no observation is written
+                # for a refused connection.
                 self.refused += 1
                 _log.warning(
-                    "%s:%d at the concurrency cap (%d), closed %s immediately",
-                    self.service, self.port, self.max_concurrent, addr[0])
+                    "%s:%d at a concurrency cap (listener %d, per source "
+                    "%d), closed %s immediately",
+                    self.service, self.port, self.max_concurrent,
+                    self.max_per_source, addr[0])
                 try:
                     conn.close()
                 except OSError:
                     pass
                 continue
 
-            threading.Thread(target=self._handle, args=(conn, addr),
-                             daemon=True).start()
+            try:
+                threading.Thread(target=self._handle, args=(conn, addr),
+                                 daemon=True).start()
+            except RuntimeError:
+                # Cannot start a thread: give the slot back and drop the
+                # connection rather than leaking the slot and the loop.
+                self._release(source)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _release(self, source: str) -> None:
+        with self._active_lock:
+            self._active -= 1
+            left = self._per_source.get(source, 1) - 1
+            if left > 0:
+                self._per_source[source] = left
+            else:
+                self._per_source.pop(source, None)
 
     def _handle(self, conn: socket.socket, addr) -> None:
         started = time.monotonic()
+        #: One deadline for the whole connection. The socket timeout alone
+        #: is per `recv`, so a client sending a byte every 29 seconds held a
+        #: slot for as long as its 4 KB budget lasted: about 33 hours.
+        deadline = started + CONNECTION_TIMEOUT_SECONDS
         # A connection id, so the lines this connection produces -- a handler
         # error and a failed write are two separate lines -- can be joined
         # under a port scan that has fifty connections open at once. Short
@@ -183,7 +231,12 @@ class Listener:
             chunks = bytearray()
             while len(buffer) + len(chunks) < MAX_PAYLOAD_BYTES:
                 remaining = MAX_PAYLOAD_BYTES - len(buffer) - len(chunks)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    observation.detail["timed_out"] = "true"
+                    break
                 try:
+                    conn.settimeout(left)
                     chunk = conn.recv(min(2048, remaining))
                 except (socket.timeout, OSError):
                     break
@@ -249,8 +302,7 @@ class Listener:
                 conn.close()
             except OSError:
                 pass
-            with self._active_lock:
-                self._active -= 1
+            self._release(addr[0])
 
         observation.bytes_captured = len(buffer)
         observation.bytes_received = len(buffer) + discarded[0]

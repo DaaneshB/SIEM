@@ -27,8 +27,16 @@
 # A honeypot sharing a host, a volume or a bridge network with the collector
 # that reads it would invert that: an attacker who got out of the honeypot
 # would be on the machine holding the event store. The collector pulls from
-# it over SSH (`soc-ingest pull`), which works fine against a VPS from a
-# container on this network, and is the only coupling there should be.
+# it over SSH (`soc-ingest pull`), and the `puller` service below does that
+# on an interval. It is the only coupling there should be.
+#
+# Optional services, off by default (profiles):
+#
+#   docker compose --profile vps up      + puller: honeypot and IPS logs from
+#                                          the VPS every 5 minutes. Needs
+#                                          SOC_PULL_HOST and SOC_PULL_KEY_FILE.
+#   docker compose --profile browser up  + proxy: the React UI in a browser at
+#                                          http://127.0.0.1:5101
 
 services:
 
@@ -107,11 +115,8 @@ services:
       # cannot attach that header to its own fetch calls, and EventSource
       # cannot send headers at all, so the React UI and /api/stream do not
       # work from a browser against this container. What works is `curl -H`,
-      # or a reverse proxy that terminates TLS and injects the header. For a
-      # browser console with no token, run `soc-dashboard` on the host
-      # against the same store -- that is the loopback case the default
-      # exists for, and it is genuinely simpler than making a container
-      # pretend to be loopback.
+      # or a reverse proxy that injects the header: `--profile browser`
+      # starts one (the `proxy` service) on 127.0.0.1:5101.
       SOC_DASHBOARD_TOKEN: ${SOC_DASHBOARD_TOKEN:?set SOC_DASHBOARD_TOKEN -- a dashboard published off loopback refuses to serve without one; see the comment in docker-compose.yml}
       SOC_DASHBOARD_PORT: "5100"
     ports:
@@ -127,6 +132,55 @@ services:
       # claimed, not in the filesystem.
       - soc-store:/var/lib/soc
     restart: unless-stopped
+
+  # The VPS pull, on an interval. The image has ssh; the key is a secret, and
+  # offsets and the known_hosts entry live on the store volume, so they
+  # survive a rebuild.
+  puller:
+    image: soc-platform:dev
+    profiles: ["vps"]
+    depends_on:
+      collector:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/opt/soc/pull-loop.sh"]
+    environment:
+      # Checked by pull-loop.sh, not here: a `:?` here would stop the default
+      # `docker compose up`, which does not start this service, too.
+      SOC_PULL_HOST: ${SOC_PULL_HOST:-}
+      SOC_PULL_SSH_PORT: ${SOC_PULL_SSH_PORT:-2222}
+      SOC_PULL_INTERVAL: ${SOC_PULL_INTERVAL:-300}
+    secrets:
+      - vps_key
+      - vps_known_hosts
+    volumes:
+      - soc-store:/var/lib/soc
+      - ./deploy/compose/pull-loop.sh:/opt/soc/pull-loop.sh:ro
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  # Browser access: injects the bearer token the dashboard requires off
+  # loopback. Published on loopback only. See deploy/compose/Caddyfile.
+  proxy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    profiles: ["browser"]
+    depends_on:
+      - dashboard
+    environment:
+      SOC_DASHBOARD_TOKEN: ${SOC_DASHBOARD_TOKEN:-}
+    ports:
+      - "127.0.0.1:5101:5101"
+    volumes:
+      - ./deploy/compose/Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
+
+secrets:
+  vps_key:
+    file: ${SOC_PULL_KEY_FILE:-./.secrets/vps_key}
+  # Optional: `ssh-keyscan -p 2222 <vps>` output, checked against the
+  # fingerprints deploy/honeypot-vps.sh printed. Empty file = trust on first use.
+  vps_known_hosts:
+    file: ${SOC_PULL_KNOWN_HOSTS:-./.secrets/vps_known_hosts}
 
 volumes:
   # Named, so `docker compose down` keeps it and `docker compose down -v`

@@ -248,3 +248,145 @@ def test_event_uid_matches_across_languages(tmp_path):
     # Python side so a change to it is a visible, reviewed change.
     assert event_uid("ips", "line", 1) == event_uid("ips", "line", 1)
     assert len(event_uid("ips", "line", 1)) == 32
+
+
+# --- review finding 9: the two collectors read times and types alike --------
+
+def test_receiver_reads_message_times_like_socd():
+    from soc_core.ingest.receiver import _message_time, _status
+
+    assert _message_time(1_780_000_000_000) == 1_780_000_000_000
+    assert _message_time(1.78e12) == 1_780_000_000_000
+    now_like = _message_time(1.5)
+    assert now_like > 1_700_000_000_000
+    assert _message_time("1780000000000") > 1_700_000_000_000
+    assert _message_time(True) > 1_700_000_000_000
+    assert _status(200) == 200 and _status("200") is None and _status(700) is None
+
+
+def test_a_float_time_and_string_status_no_longer_drop_the_event():
+    from soc_core.ingest.receiver import message_to_event
+
+    event = message_to_event({
+        "kind": "http_activity", "time_ms": 1.78e12, "src_ip": "192.0.2.4",
+        "method": "GET", "path": "/", "status_code": "200",
+    })
+    assert event is not None
+    assert event["time"] == 1_780_000_000_000
+    assert "http_response" not in event
+
+
+#: Edge-case messages both collectors must store identically. Each is one
+#: NDJSON line, sent over a real socket to each collector.
+INGEST_EDGE_CASES = [
+    {"kind": "ips_detection", "time_ms": 1_734_000_000, "src_ip": "192.0.2.10",
+     "dst_port": 80, "payload": "GET /?q=1 union select 1", "blocked": False,
+     "rule": {"name": "SQL Injection (Union Based)", "pattern": "union select"}},
+    {"kind": "ips_detection", "time_ms": 99_999_999_999_999, "src_ip": "192.0.2.11",
+     "dst_port": 80, "payload": "x", "rule": {"name": "XSS", "pattern": "<script"}},
+    {"kind": "http_activity", "time_ms": 1.78e12, "src_ip": "192.0.2.12",
+     "method": "GET", "path": "/", "status_code": 200, "target": "lab"},
+    {"kind": "http_activity", "time_ms": 1_780_000_000_000, "src_ip": "192.0.2.13",
+     "method": "GET", "path": "/", "status_code": "200", "target": "lab"},
+    # Labels of rules socd has no matcher for, which a sensor still sends.
+    {"kind": "http_activity", "time_ms": 1_780_000_000_000, "src_ip": "192.0.2.14",
+     "method": "GET", "path": "/?page=http://198.51.100.9/x", "status_code": 404,
+     "target": "lab", "attack_label": "Remote File Inclusion by Host Shape"},
+    {"kind": "http_activity", "time_ms": 1_780_000_000_000, "src_ip": "192.0.2.15",
+     "method": "GET", "path": "/", "status_code": 200, "target": "lab",
+     "attack_label": "AWS Access Key ID in Request"},
+]
+
+
+def _free_port() -> int:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _send(port: int, messages: list[dict]) -> None:
+    import socket
+    import time
+
+    for _ in range(100):
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=2)
+            break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise RuntimeError(f"nothing listening on {port}")
+    with conn:
+        for m in messages:
+            conn.sendall((json.dumps(m) + "\n").encode())
+
+
+def _stored(db: Path) -> dict[str, tuple]:
+    import sqlite3
+
+    try:
+        with sqlite3.connect(db) as conn:
+            rows = conn.execute("SELECT uid, time_ms, ocsf FROM events").fetchall()
+    except sqlite3.OperationalError:
+        return {}  # not created yet
+    out = {}
+    for uid, time_ms, doc in rows:
+        doc = json.loads(doc)
+        flags = sorted(e.get("name") for e in doc.get("enrichments", [])
+                       if e.get("name") == "time_out_of_range")
+        original = (doc.get("unmapped") or {}).get("original_time")
+        out[uid] = (time_ms, flags, original,
+                    (doc.get("http_response") or {}).get("code"),
+                    doc.get("severity_id"))
+    return out
+
+
+@requires_socd
+def test_both_collectors_store_the_same_rows_for_the_same_wire_input(tmp_path):
+    """Review finding: no parity test drove the ingest path, so socd stored a
+    1970 time, a year-5138 time and a string status that the Python receiver
+    clamped, flagged or dropped. Same NDJSON in, same rows out."""
+    import threading
+    import time
+
+    from soc_core.ingest.receiver import IngestReceiver
+
+    py_db, rs_db = tmp_path / "py.db", tmp_path / "rs.db"
+    receiver = IngestReceiver(str(py_db), host="127.0.0.1", port=0)
+    py_port = receiver.bind()
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+
+    rs_port = _free_port()
+    proc = subprocess.Popen(
+        [str(SOCD), "run", "--listen", f"127.0.0.1:{rs_port}",
+         "--rulepack", str(RULEPACK), "--db", str(rs_db)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _send(py_port, INGEST_EDGE_CASES)
+        _send(rs_port, INGEST_EDGE_CASES)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if (py_db.exists() and rs_db.exists()
+                    and len(_stored(py_db)) >= len(INGEST_EDGE_CASES)
+                    and len(_stored(rs_db)) >= len(INGEST_EDGE_CASES)):
+                break
+            time.sleep(0.1)
+    finally:
+        receiver.stop()
+        proc.terminate()
+        proc.wait(timeout=10)
+
+    py, rs = _stored(py_db), _stored(rs_db)
+    assert len(py) == len(INGEST_EDGE_CASES), py
+    # Clamped times depend on each collector's "now" for the future case,
+    # so that one is compared by its flag and original value only.
+    def comparable(rows):
+        return {uid: (t if o is None or o < 10**13 else "future", f, o, c, s)
+                for uid, (t, f, o, c, s) in rows.items()}
+    assert comparable(py) == comparable(rs)
+    assert sum(1 for row in py.values() if row[4] >= 4) >= 2, py

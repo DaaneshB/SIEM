@@ -17,13 +17,13 @@ description: >
   count. The rate logic is real and it works -- but it escalates
   tool-identified candidates, it does not discover unidentified ones.
 
-  What the honest version needs: the threshold scope must accept a set of
-  attack classes rather than one, so `credential_access` (single-pair
-  honeypot sessions, which is what an unidentified brute force looks like)
-  is counted alongside `brute_force`. That is a change to
-  `soc_core/detect/threshold.py` and `EventStore.threshold_candidates`,
-  both of which currently take a single optional class. Until then this
-  rule is what it is, and the description says so.
+  The threshold scope now accepts a set of attack classes
+  (soc_core/detect/threshold.py), and "Honeypot Credential Stuffing"
+  (honeypot_credential_stuffing.yml) uses it to count credential_access and
+  brute_force together for honeypot traffic -- which is what an unidentified
+  brute force looks like there. This rule's own scope is unchanged, because
+  outside the honeypot credential_access also covers secret-file reads that
+  are not login attempts.
 
   Week 3 shipped this as `experimental` because it matched client libraries
   and called that brute force. The threshold made it better. It did not make
