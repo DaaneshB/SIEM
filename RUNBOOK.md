@@ -223,12 +223,13 @@ rather than dropped, so the map is never quietly narrower than the data.
 cd CLI_lab
 .\.venv\Scripts\labctl.exe list
 .\.venv\Scripts\labctl.exe up juice-shop         # loopback only
-.\.venv\Scripts\labctl.exe status                # shows the real binding
+.\.venv\Scripts\labctl.exe status                # the real binding, and whether it is contained
 .\.venv\Scripts\labctl.exe down --all
 ```
 
 `up` binds to 127.0.0.1 and has no option to publish anywhere else: these are
-deliberately vulnerable services. `down --all` also finds a container whose
+deliberately vulnerable services. Each one runs on a network of its own, with
+no route to the internet or to other targets. `down --all` also finds a container whose
 catalog entry was removed, and asks first if its image is not in the catalog
 either.
 

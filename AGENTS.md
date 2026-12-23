@@ -145,6 +145,7 @@ generated *now*. The full scan costs about a tenth of a second.
 
 **CI runs the matrix**, so this is enforced rather than remembered:
 `.github/workflows/ci.yml` runs the suite on `ubuntu-latest` and
-`windows-latest` across Python 3.10 and 3.13, the guard on both platforms,
-and each sensor on both — 13 jobs. `fail-fast` is off on purpose: which cells
+`windows-latest` across Python 3.10 and 3.14, the guard on both platforms,
+and each sensor on both, and checks that both sensors still match `rules/`
+(`tests/test_contract.py`). `fail-fast` is off on purpose: which cells
 fail is the information.

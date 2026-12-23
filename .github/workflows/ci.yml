@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Nothing here runs when a sensor's repository changes; `contract` would
+  # otherwise see that only at the next change of this one.
+  schedule:
+    - cron: "0 12 * * 1"
+  workflow_dispatch:
 
 env:
   # The sample logs are UTC. Pinning this here is the same guard the test suite
@@ -183,11 +188,39 @@ jobs:
         shell: bash
         run: |
           pip install pytest
-          [ -f "${{ matrix.sensor.deps }}" ] && pip install -r "${{ matrix.sensor.deps }}" || true
+          pip install -r "${{ matrix.sensor.deps }}"
       - name: Test with the SIEM hook disabled
         working-directory: sensor
         shell: bash
         run: pytest -q
+
+  # --------------------------------------------------------------------------
+  # The three repositories agree: each sensor ships what rules/ compiles to,
+  # and labctl's attacks trip the rules they were written for. It compares
+  # with the sensors' main branches, so after a rule change merge the
+  # recompiled files there first. Until then this job is meant to fail.
+  # --------------------------------------------------------------------------
+  contract:
+    name: contract (rules, IPS, labctl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: DaaneshB/IPS
+          path: IPS
+      - uses: actions/checkout@v4
+        with:
+          repository: DaaneshB/CLI_lab
+          path: CLI_lab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,detect]" pyahocorasick
+      - name: Sensors match the rules
+        env:
+          SOC_REQUIRE_SENSORS: "1"   # a missing checkout fails instead of skipping
+        run: pytest -q tests/test_contract.py
 
   # --------------------------------------------------------------------------
   rust:

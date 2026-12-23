@@ -315,7 +315,7 @@ soc_core/
 pytest                                    # 196 passed, 8 skipped
 cd socd && cargo test                     # once the crate builds
 IPS_RULES_PATH=../IPS/Configurations/rules.json pytest   # validate against live rules
-PYTHONPATH=../CLI_lab pytest              # validate against live labctl signatures
+pytest tests/test_contract.py             # both sensors still match rules/ (needs IPS/ and CLI_lab/ in here)
 ```
 
 The load-bearing ones:

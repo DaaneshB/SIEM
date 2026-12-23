@@ -148,9 +148,11 @@ def render_labctl_py(rules: Iterable[SigmaRule]) -> tuple[str, list[str]]:
     rules = list(rules)
     table, skipped = compile_labctl(rules)
 
+    # Only labctl's own, or adding a rule for another sensor makes this stale.
+    ours = [r for r in rules if "labctl" in r.compiles_to]
     lines = [HEADER.format(
-        count=len(rules),
-        classes=len({r.attack_class for r in rules}),
+        count=len(ours),
+        classes=len({r.attack_class for r in ours}),
     )]
     lines.append("\nSIGNATURES: list[tuple[str, tuple[str, ...]]] = [")
     for label, patterns in table["signatures"]:
