@@ -48,14 +48,17 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - `ipsd` counts every packet it captures by outcome, warns within 5 seconds
   when it misses any, and writes a `Health:` line a minute. `ipsd status`
   gives the same with an exit code, and the VPS health check asks it.
-- `ipsd` writes at most 200 alert lines a second and folds repeats into one
-  line a minute with their number, with a share that forged UDP cannot use up
-  (forged TCP can). The log stops taking alerts at 512 MB.
+- `ipsd` writes at most 300 alert lines a second and folds repeats into one
+  line a minute with their number, with a share for connections whose
+  handshake it saw, which forged packets cannot use up. The log stops taking alerts at 512 MB.
 - Sigma rules can set the action of one pattern (`pattern_actions`).
 - `ipsd` can block through a table of its own in nftables
   (`IPS_FIREWALL=nftables`; the VPS, its service file and its image use it).
   The allowlist is in the kernel too, a flushed firewall is repaired within
   10 seconds, bans survive a restart, and an open connection is cut as well.
+- `ipsd` follows connections: a keyword cut over two packets or by HTTP chunk
+  sizes is found. `ipsd replay --no-reassembly` looks at single
+  packets, as the Python sensor does.
 
 ### Changed
 - IPS rules are no longer compiled for 443, 636 and 8443, and on 22 only the
@@ -71,13 +74,17 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - `ipsd` writes `BLOCK` only after the firewall accepted the block. One that
   failed is an error with the reason, and the source's next hit after 2
   seconds tries again.
-- `ipsd` asks conntrack about the exact connection that matched. In block mode
+- On Linux `ipsd` blocks a source only after a completed handshake (unless
+  `IPS_CONNTRACK_CHECK=off`): one it saw itself, or else conntrack is asked
+  about the exact connection. In block mode
   it does not start without a working `conntrack`: `IPS_CONNTRACK_CHECK=auto`
   no longer falls back to the ACK flag alone.
 - IPS, both sensors: a connection that was reset no longer proves its source.
   With about 70,000 forged packets anyone could get an address that does not
-  answer blocked. An attacker who resets right behind the attack is now only
-  logged.
+  answer blocked. `ipsd` sees handshakes itself and still blocks an attacker
+  who resets right behind the attack, on an ordinary Ethernet interface and
+  unless the connection was silent for 30 seconds before; the Python sensor
+  only logs one.
 - IPS: `IPS_BLOCK_TIMEOUT` is at most 2147483 (24 days), and an allowlist
   entry such as `::ffff:192.0.2.9` covers the IPv4 address it names.
 - `ipsd list` and `ipsd unblock --all` do what they can when one firewall tool
