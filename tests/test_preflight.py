@@ -24,6 +24,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import preflight  # noqa: E402
 
 HUMAN = ("Daanesh Bogale", "dbogale@uci.edu")
+#: The same person's address on a merge made on github.com.
+HUMAN_FORGE = "156383131+DaaneshB@users.noreply.github.com"
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -186,8 +188,13 @@ def test_the_real_repo_is_clean():
     `git config user.email`, which meant the test passed on the author's
     machine and failed everywhere else, including CI -- which is precisely the
     "self-test that only passes on the author's machine" lesson.
+
+    A pull request is tested on a merge commit GitHub makes, and a merge on
+    github.com leaves one on main: GitHub is the committer, and the author
+    has the noreply address.
     """
-    code, out = run(ROOT, "--email", HUMAN[1], "--name", HUMAN[0])
+    code, out = run(ROOT, "--email", f"{HUMAN[1]},{HUMAN_FORGE}",
+                    "--name", HUMAN[0], "--allow-forge-committer")
     assert code == 0, out
 
 

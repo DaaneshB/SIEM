@@ -1,3 +1,5 @@
 *.sh text eol=lf
 # Copied to Linux from Windows; some have no extension.
 deploy/** text eol=lf
+# Checked against a pinned hash, so the bytes must not change on Windows.
+soc_core/dashboard/static/vendor/** -text

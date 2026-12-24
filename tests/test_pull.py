@@ -1178,6 +1178,7 @@ def test_a_save_does_not_resurrect_a_stale_offset(tmp_path):
 
 # --- symlinked log path ---------------------------------------------------
 
+@shell_only
 def test_a_symlinked_log_is_not_re_read_on_every_run(tmp_path, state):
     """`[ -f ]`, `head` and `tail` follow a symlink; bare `stat` does not.
 

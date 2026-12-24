@@ -81,10 +81,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The second address and the flag are for merges made on github.com,
+      # which this job sees on main.
       - name: Pre-push guard
         run: >
           python scripts/preflight.py --quick
-          --email dbogale@uci.edu --name "Daanesh Bogale"
+          --email dbogale@uci.edu,156383131+DaaneshB@users.noreply.github.com
+          --name "Daanesh Bogale" --allow-forge-committer
 
   # --------------------------------------------------------------------------
   # Windows and Linux, oldest and newest supported Python.

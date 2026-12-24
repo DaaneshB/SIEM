@@ -799,8 +799,9 @@ def test_the_package_ships_every_static_file_the_dashboard_needs():
 
     packaged = set()
     for pattern in patterns:
-        packaged.update(
-            globmod.glob(pattern, root_dir=str(package), recursive=True))
+        # as_posix: glob answers with backslashes on Windows.
+        packaged.update(Path(p).as_posix() for p in globmod.glob(
+            pattern, root_dir=str(package), recursive=True))
 
     required = [
         "dashboard/static/index.html",
