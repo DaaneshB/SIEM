@@ -4,6 +4,7 @@ import {
   Activity, Crosshair, Globe2, Grid3x3, HeartPulse, Layers,
   Menu, Moon, Radar, Search, Server, Sun, X,
 } from "lucide-react";
+import { RANGES, openView, setRange, useRoute } from "@/lib/route";
 import { useTheme } from "@/lib/useTheme";
 
 export interface ViewDef {
@@ -42,9 +43,8 @@ export const VIEWS: ViewDef[] = [
 
 const GROUP_ORDER = ["Monitor", "Detect", "Investigate", "Operate"];
 
-export function Shell({ view, onView, children }: {
-  view: string; onView: (id: string) => void; children: ReactNode;
-}) {
+export function Shell({ view, children }: { view: string; children: ReactNode }) {
+  const { range } = useRoute();
   const [theme, toggleTheme] = useTheme();
   // Below `md` the list of views slides over the page instead of standing
   // beside it, where it took more than half of a phone's width.
@@ -116,7 +116,7 @@ export function Shell({ view, onView, children }: {
               {VIEWS.filter((v) => v.group === groupId).map((v) => (
                 <button
                   key={v.id}
-                  onClick={() => { setMenuOpen(false); onView(v.id); }}
+                  onClick={() => { setMenuOpen(false); openView(v.id); }}
                   aria-current={v.id === view ? "page" : undefined}
                   className={clsx("nav-item", v.id === view && "nav-item-active")}
                 >
@@ -155,6 +155,14 @@ export function Shell({ view, onView, children }: {
             <Menu size={18} />
           </button>
           <h2 className="text-[15px] font-medium">{current.label}</h2>
+          <select
+            value={range.id}
+            onChange={(event) => setRange(event.target.value)}
+            aria-label="Time range"
+            className="input ml-auto min-w-0 h-11 md:h-auto -my-2 md:-my-1"
+          >
+            {RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+          </select>
         </header>
         <div className="p-4 md:p-6">{children}</div>
       </main>

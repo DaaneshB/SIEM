@@ -60,7 +60,23 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   sizes is found. `ipsd replay --no-reassembly` looks at single
   packets, as the Python sensor does.
 
+- One time range for every dashboard page (1 hour, 24 hours, 7 days, 30 days,
+  all), kept in the page address. `/api/attack-matrix`, `/api/correlations`
+  and `/api/health` take `window` in minutes like the other routes.
+- `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
+  the rest, as three numbers that add up to `total_alerts`.
+
 ### Changed
+- The dashboard opens on the last 24 hours, not on everything. Older data,
+  the bundled samples included, is under "All time".
+- Correlation, on the page and in `soc-ingest correlate`, gives one row for
+  each address instead of one for each minute it was seen in. Findings written
+  by the threshold rules no longer count as a second sensor.
+- Stats for one sensor take 1.8 s at 500,000 events, was 8 s, and 0.06 s for
+  the last 24 hours. Stats over everything take about 0.1 s longer. The new
+  index costs ingest about 10% and 5% more disk. It is built when an existing
+  store is first opened, a second for 500,000 events, and nothing can be
+  stored meanwhile: with many millions, stop the collector first.
 - IPS rules are no longer compiled for 443, 636 and 8443, and on 22 only the
   SSH banner rules remain. `'--`, `|id` and `;id` alert and never block. The
   honeypot's 443 is plain HTTP, so the deploy script adds it back there with
@@ -113,6 +129,10 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   no route sent. It now reads `/api/geo`. The image has the `geoip` extra.
 - The honeypot page's "Unique sources" stopped at 10, and its ports were
   counted over the newest 200 events only.
+- Detections could miss alerts: it took the newest 200 events and hid the ones
+  that were not alerts. Correlation always said 0 single-sensor sources were
+  hidden. The live feed could lose an event that arrived while it loaded. A
+  filter change could show the old filter's rows under the new one.
 - The dashboard is usable on a phone: the list of views is behind a button.
 - `ipsd` kept running when a worker, blocker or SIEM thread died. It now stops
   with exit code 3 and is restarted.

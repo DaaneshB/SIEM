@@ -1,6 +1,7 @@
 import { ReactNode } from "react";
 import { clsx } from "clsx";
 import { toneClass } from "@/lib/format";
+import { useRoute } from "@/lib/route";
 
 export function Card({ title, action, children, className }: {
   title?: string; action?: ReactNode; children: ReactNode; className?: string;
@@ -52,11 +53,14 @@ export function Stat({ label, value, delta, tone = "accent" }: {
  * Empty, loading and error are three different things and must not look the
  * same. "No events" and "the query failed" lead to opposite next actions,
  * and a spinner that never resolves reads as "no events" if they share a
- * component.
+ * component. An empty view names the time range, because a longer one may not
+ * be empty; `emptyText` is for the few that do not depend on it.
  */
-export function State({ loading, error, empty, children }: {
-  loading?: boolean; error?: string | null; empty?: boolean; children: ReactNode;
+export function State({ loading, error, empty, emptyText, children }: {
+  loading?: boolean; error?: string | null; empty?: boolean; emptyText?: string;
+  children: ReactNode;
 }) {
+  const { range } = useRoute();
   if (error) {
     return (
       <div className="flex flex-col items-center justify-center py-10 gap-1 text-center">
@@ -75,7 +79,7 @@ export function State({ loading, error, empty, children }: {
   if (empty) {
     return (
       <div className="flex items-center justify-center py-10">
-        <span className="text-[13px] text-faint">Nothing to show yet</span>
+        <span className="text-[13px] text-faint">{emptyText ?? `Nothing ${range.phrase}`}</span>
       </div>
     );
   }

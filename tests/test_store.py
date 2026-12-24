@@ -144,6 +144,44 @@ def test_cross_sensor_correlation(store, sample_ips_log, sample_access_log):
     assert "192.0.2.14" not in rows
 
 
+def _alert(src_ip, time_ms, source="ips", attack="sqli"):
+    from soc_core import taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    return build_detection_finding(
+        time_ms=time_ms, source=source, src_ip=src_ip, title=attack,
+        finding_uid=f"{source}-{src_ip}-{time_ms}", attack=taxonomy.BY_UID[attack])
+
+
+def test_an_address_correlates_once_however_many_minutes_it_was_seen_in(store):
+    """It used to be one row a minute, each with that minute's counts."""
+    start = 1796000000000 // 60000 * 60000
+    for minute in (0, 1, 5):
+        store.insert_many([_alert("203.0.113.7", start + minute * 60000 + n, source)
+                           for n, source in enumerate(("ips", "honeypot"))])
+    # Both sensors, but never in the same minute.
+    store.insert_many([_alert("203.0.113.8", start, "ips"),
+                       _alert("203.0.113.8", start + 120000, "honeypot")])
+    # Alone in its minute, and still part of what the address did.
+    store.insert_many([_alert("203.0.113.7", start + 600000, "ips")])
+
+    rows = store.correlate_by_source_ip()
+    assert [(r["src_ip"], r["sensors"], r["events"]) for r in rows] == [
+        ("203.0.113.7", 2, 7)]
+    assert (rows[0]["first_ms"], rows[0]["last_ms"]) == (start, start + 600000)
+    assert store.correlate_by_source_ip(since_ms=start + 300000)[0]["events"] == 3
+    assert store.correlate_by_source_ip(since_ms=start + 300001) == []
+
+    # What a threshold rule concluded from one sensor is not a second sensor.
+    store.insert_many([_alert("203.0.113.9", start, "ips"),
+                       _alert("203.0.113.9", start + 1, "correlation")])
+    assert len(store.correlate_by_source_ip()) == 1
+    store.insert_many([_alert("203.0.113.10", start + n, source)
+                       for n, source in enumerate(("ips", "honeypot"))])
+    assert len(store.correlate_by_source_ip()) == 2
+    assert len(store.correlate_by_source_ip(limit=1)) == 1
+
+
 def test_store_survives_reopen(tmp_path, sample_ips_log):
     from soc_core.store import EventStore
 
@@ -164,6 +202,7 @@ T5_INDEXES = (
     "idx_events_class",
     "idx_events_attack_matrix",
     "idx_events_correlate",
+    "idx_events_facets",
 )
 
 
@@ -239,6 +278,42 @@ def test_the_aggregates_are_index_only(tmp_path, sql, expected):
         assert expected in plan, plan
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("filters", [
+    {"source": "honeypot"}, {"since_ms": 1}, {"min_severity": 4},
+    {"alerts_only": True}, {"attack_class": "sqli"},
+    {"source": "ips", "since_ms": 1, "min_severity": 2},
+])
+def test_a_filtered_aggregate_never_reads_the_documents(store, filters):
+    """One sensor's stats took 8 s at 500,000 events: the planner took the
+    index on the filter and read the table for every other column."""
+    statements = []
+    store._conn.set_trace_callback(statements.append)
+    store.stats(**filters)
+    store.timeline(**filters)
+    store.attack_matrix(**filters)
+    store.source_totals(**filters)
+    store._conn.set_trace_callback(None)
+
+    # The list of paths is the documented exception.
+    statements = [s for s in statements if "http_path" not in s]
+    assert len(statements) >= 12
+    for sql in statements:
+        plan = " ".join(row["detail"] for row in
+                        store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "COVERING INDEX idx_events_facets" in plan, (sql, plan)
+
+
+def test_unfiltered_alert_counts_never_read_the_documents(store):
+    statements = []
+    store._conn.set_trace_callback(statements.append)
+    store.stats()
+    store._conn.set_trace_callback(None)
+    sql, = [s for s in statements if "'scans'" in s]
+    plan = " ".join(row["detail"] for row in
+                    store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+    assert "COVERING INDEX" in plan, plan
 
 
 # ---------------------------------------------------------------------------
@@ -745,3 +820,44 @@ def test_a_comment_in_the_schema_cannot_invent_an_object():
         "CREATE INDEX IF NOT EXISTS idx_real ON events(id);  -- CREATE INDEX IF NOT EXISTS idx_ghost\n"
     )
     assert _declared_schema_objects(sql) == {"events", "idx_real"}
+
+
+def test_a_time_range_limits_the_health_counts_and_nothing_else(tmp_path):
+    """One of everything two hours ago, one a minute ago."""
+    from soc_core import taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    now_ms = int(time.time() * 1000)
+    ages = {"old": 7_200_000, "new": 60_000}
+    kinds = {"startup": "INFO", "packet_drop": "WARNING", "block_failure": "ERROR"}
+    with EventStore(str(tmp_path / "health.db")) as store:
+        store.insert_ops_many(
+            {"uid": f"{source}-{age}-{kind}", "time_ms": now_ms - ms, "source": source,
+             "level": level, "kind": kind, "src_ip": None, "message": f"{kind} {age}",
+             "ingested_at_ms": now_ms, "raw": ""}
+            for age, ms in ages.items()
+            for source, kind, level in [
+                *(("ips", kind, level) for kind, level in kinds.items()),
+                ("cowrie", "check", "INFO")])
+        store.insert_many(
+            build_detection_finding(
+                time_ms=now_ms - ms, finding_uid=age, title="login", dst_port=22,
+                source="honeypot", src_ip="203.0.113.5",
+                attack=taxonomy.BY_UID["brute_force"])
+            for age, ms in ages.items())
+
+        def health(since_ms):
+            return {h["sensor"]: h for h in store.sensor_health(since_ms=since_ms)}
+
+        whole, hour, none = health(None), health(now_ms - 3_600_000), health(now_ms + 1)
+
+    for counts, n in ((whole, 2), (hour, 1), (none, 0)):
+        ips, cowrie = counts["ips"], counts["cowrie"]
+        assert {ips[key] for key in (
+            "errors", "block_failures", "packet_drops", "restarts")} == {n}
+        assert ips["ops_events"] == 3 * n
+        assert (cowrie["events"], cowrie["alerts"]) == (n, n)
+        for sensor, entry in counts.items():
+            for key in ("status", "detail", "last_event_ms", "last_ops_ms"):
+                assert entry[key] == whole[sensor][key], (sensor, key)
+    assert whole["ips"]["status"] == "degraded"

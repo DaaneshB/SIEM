@@ -116,6 +116,9 @@ for label, fn in [
     ("count",                 lambda: store.count()),
     ("stats (no filter)",     lambda: store.stats()),
     ("stats (filtered)",      lambda: store.stats(attack_class="xss")),
+    ("stats (one sensor)",    lambda: store.stats(source="ips")),
+    ("stats (one sensor, 24h)", lambda: store.stats(
+        source="ips", since_ms=max(e["time"] for e in events) - 86_400_000)),
     ("timeline",              lambda: store.timeline()),
     ("distinct attack_class", lambda: store.distinct_values("attack_class")),
     ("attack_matrix",         lambda: store.attack_matrix()),

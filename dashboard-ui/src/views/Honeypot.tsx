@@ -1,5 +1,6 @@
 import { api, EventRow, Stats } from "@/lib/api";
-import { usePoll } from "@/lib/usePoll";
+import { openView, useRoute } from "@/lib/route";
+import { useRangePoll } from "@/lib/usePoll";
 import { useState } from "react";
 import { BarRow, Card, State, Stat, Table } from "@/components/ui";
 import { EventDrawer } from "@/components/EventDrawer";
@@ -23,10 +24,12 @@ const PORT_NAMES: Record<number, string> = {
  * someone might screenshot, and a reused password is still someone's.
  */
 export function Honeypot() {
+  const { range } = useRoute();
   const [selected, setSelected] = useState<string | null>(null);
-  const stats = usePoll<Stats>(() => api.stats({ source: "honeypot" }), 15000);
-  const events = usePoll<EventRow[]>(
-    () => api.events({ source: "honeypot", limit: 25 }), 15000);
+  const stats = useRangePoll<Stats>(
+    (window) => api.stats({ source: "honeypot", window }), 15000);
+  const events = useRangePoll<EventRow[]>(
+    (window) => api.events({ source: "honeypot", limit: 25, window }), 15000);
 
   const rows = events.data ?? [];
   // Counted by the server over every event, not over the page of rows above.
@@ -43,20 +46,22 @@ export function Honeypot() {
         {!stats.data?.total_events ? (
           <Card title="Honeypot">
             <div className="flex flex-col items-center gap-2 py-10 text-center">
-              <p className="text-[13px] text-muted">No honeypot observations ingested</p>
+              <p className="text-[13px] text-muted">No honeypot observations {range.phrase}</p>
               <p className="text-xxs text-faint max-w-md">
-                The listeners run on a disposable host, never on this machine.
-                Observations reach the collector through <code>soc-ingest collect</code>,
-                which reads the remote logs over SSH and resumes where it
-                stopped. Until that has run, this view is empty by design.
+                If a longer time range is empty too, nothing has been collected
+                yet. The listeners run on a disposable host, never on this
+                machine; <code>soc-ingest collect</code> reads their logs over
+                SSH and resumes where it stopped.
               </p>
             </div>
           </Card>
         ) : (
           <>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <Stat label="Connections" value={compact(stats.data.total_events)} />
-              <Stat label="Findings" value={compact(stats.data.total_alerts)} tone="danger" />
+              <Stat label="High and critical" value={compact(stats.data.alert_counts.high)} tone="danger" />
+              <Stat label="Other alerts" value={compact(stats.data.alert_counts.other)} tone="warn" />
+              <Stat label="Routine scans" value={compact(stats.data.alert_counts.scans)} tone="ink" />
               <Stat label="Unique sources" value={compact(stats.data.unique_sources)} />
               <Stat label="Last seen"
                     value={<span className="text-[15px]">{dateTimeOf(stats.data.last_event_ms)}</span>} />
@@ -110,7 +115,8 @@ export function Honeypot() {
               {/* Every row here is one event, so every row opens its record.
                   Top sources below is an aggregate and deliberately does
                   not -- it drills into the explorer instead. */}
-              <State empty={rows.length === 0}>
+              <State loading={events.loading && !events.data} error={events.error}
+                     empty={rows.length === 0}>
                 <Table head={["Time", "Source IP", "Port", "Attack class", ...REQUEST_HEAD]}>
                   {rows.map((row) => (
                     <tr key={row.uid} onClick={() => setSelected(row.uid)}
@@ -137,7 +143,7 @@ export function Honeypot() {
                 <Table head={["Source IP", "Connections", "Findings"]}>
                   {(stats.data.top_sources ?? []).slice(0, 20).map((s) => (
                     <tr key={s.src_ip}
-                        onClick={() => { window.location.hash = `/explorer?src_ip=${s.src_ip}`; }}
+                        onClick={() => { openView("explorer", { src_ip: s.src_ip }); }}
                         className="hover:bg-raised/60 cursor-pointer">
                       <td className="td font-mono text-xxs">{s.src_ip}</td>
                       <td className="td tabular-nums">{compact(s.events)}</td>

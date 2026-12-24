@@ -9,6 +9,9 @@
 export interface Stats {
   total_events: number;
   total_alerts: number;
+  /** Every alert is in one of these. `high` is High and Critical; `scans` is
+   * port and web scans below that. */
+  alert_counts: { high: number; scans: number; other: number };
   /** Distinct source addresses. `top_sources` is only the first ten. */
   unique_sources: number;
   first_event_ms: number | null;
@@ -118,6 +121,8 @@ export type Filters = {
   source?: string;
   attack_class?: string;
   min_severity?: number;
+  alerts_only?: 1;
+  /** Minutes back from now. */
   window?: number;
   src_ip?: string;
 };
@@ -128,9 +133,14 @@ export const api = {
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
   event: (uid: string) => get<Record<string, unknown>>(`/api/event/${encodeURIComponent(uid)}`),
   geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
-  correlations: () => get<Correlation[] | { correlations: Correlation[] }>("/api/correlations"),
-  attackMatrix: () => get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix"),
-  health: () => get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health"),
+  // Without a window this route answers for 24 hours, so "all" is ten years.
+  correlations: (window = 5_256_000) =>
+    get<Correlation[] | { correlations: Correlation[] }>("/api/correlations", { window }),
+  attackMatrix: (f: Filters = {}) =>
+    get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix", f),
+  /** `window` limits the counts. Status and times are always the latest. */
+  health: (window?: number) =>
+    get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health", { window }),
   ops: (f: { limit?: number } = {}) => get<unknown[]>("/api/ops", f),
   filters: () => get<Record<string, string[]>>("/api/filters"),
 };

@@ -109,7 +109,7 @@ Six processes, in an order that matters:
 | | Process | Role |
 |---|---|---|
 | 1 | `soc-ingest listen` | collector, TCP 5140, writes the event store |
-| 2 | `soc-ingest backfill` | the bundled samples, so the dashboard opens with history |
+| 2 | `soc-ingest backfill` | the bundled samples, so the dashboard has history under "All time" |
 | 3 | `soc-dashboard` | HTTP 5100 |
 | 4 | `labctl watch` | CLI_lab's live push into the collector |
 | 5 | `soc-ingest tail` | the IPS log into the store |
@@ -201,11 +201,20 @@ gated on a build-time flag and is absent from `npm run build` output.
 | Monitor | Threat map | `/api/geo` |
 | Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
 | Detect | ATT&CK matrix | `/api/attack-matrix` |
-| Detect | Detections | `/api/events` filtered to alerts |
+| Detect | Detections | `/api/events`, `alerts_only=1` |
 | Investigate | Correlation | `/api/correlations` |
 | Investigate | Event explorer | `/api/events`, `/api/event/<uid>`, `/api/filters` |
 | Operate | Sensor health | `/api/health` |
 | Operate | Honeypot | `/api/stats` and `/api/events`, `source=honeypot` |
+
+One time range, chosen at the top right, applies to every view: the last hour,
+24 hours (the default), 7 days, 30 days, or all time. It is part of the
+address, as in `#/detections?range=7d`, and so are the filters on Detections
+and the Event explorer, so a reload or a bookmark keeps them.
+The bundled samples are from July 2026: choose **All time** to see them. On
+Sensor health the range limits the counts; status and times are always the
+latest. Every alert is counted once: as High and critical, as a routine scan
+(a port or web scan below High), or as another alert.
 
 The threat map draws nothing without a GeoLite2 database — see
 *Geolocation* below. That is deliberate: an empty map is honest, and
@@ -742,7 +751,8 @@ To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
 ```
 
 `correlate` is the thing neither sensor can do alone: source addresses seen
-by the network sensor *and* the application log inside the same window.
+by the network sensor *and* the application log inside the same window, one
+line for each address with everything it did in the last 24 hours of data.
 
 ## 8. Clean up after a live run
 

@@ -153,7 +153,7 @@ Six processes start, in an order that matters:
 | | Process | Role |
 |---|---|---|
 | 1 | `soc-ingest listen` | the collector, TCP 5140, writes the event store |
-| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard opens with history rather than empty |
+| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard has history under "All time" |
 | 3 | `soc-dashboard` | HTTP 5100 |
 | 4 | `labctl watch` | CLI_lab's live push: follows the access log, pushes each request to the collector |
 | 5 | `soc-ingest tail` | the IPS log into the store |
@@ -205,7 +205,7 @@ soc-ingest stats
 soc-ingest health
 soc-ingest correlate
 
-soc-dashboard                       # http://127.0.0.1:5100
+soc-dashboard                       # http://127.0.0.1:5100, choose "All time": the samples are from July
 
 soc-sigma validate                  # structure, ATT&CK tags, taxonomy agreement
 soc-sigma test                      # 12 rules, 56 positive + 52 negative vectors
@@ -254,9 +254,9 @@ sensors watching the same request.
 $ soc-ingest correlate
 cross-sensor correlations (window=60s)
 
-  198.51.100.23  12:00:03  sensors=ips+labctl  events=10  alerts=10  classes=sqli,scanner
-  203.0.113.77   12:00:31  sensors=ips+labctl  events=4   alerts=4   classes=path_traversal,credential_access
-  203.0.113.9    12:00:44  sensors=ips+labctl  events=3   alerts=2   classes=exploit_public_app
+  198.51.100.23  07-03 12:00:03 to 07-03 12:00:06  sensors=ips+labctl  events=10  alerts=10  classes=sqli,scanner
+  203.0.113.77   07-03 12:00:31 to 07-03 12:00:32  sensors=ips+labctl  events=4   alerts=4   classes=path_traversal,credential_access
+  203.0.113.9    07-03 12:00:44 to 07-03 12:00:44  sensors=ips+labctl  events=3   alerts=3   classes=exploit_public_app
 ```
 
 Three attackers, each independently confirmed by an inline network sensor and

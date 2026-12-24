@@ -1,5 +1,5 @@
 import { api, GeoTotals } from "@/lib/api";
-import { usePoll } from "@/lib/usePoll";
+import { useRangePoll } from "@/lib/usePoll";
 import { Card, State, Table } from "@/components/ui";
 import { compact } from "@/lib/format";
 
@@ -18,7 +18,7 @@ import { compact } from "@/lib/format";
  * (which is how dashboards end up with a marker in the Gulf of Guinea).
  */
 export function ThreatMap() {
-  const { data: geo, error, loading } = usePoll<GeoTotals>(() => api.geo(), 30000);
+  const { data: geo, error, loading } = useRangePoll<GeoTotals>((window) => api.geo({ window }), 30000);
 
   const countries = geo?.countries ?? [];
   const scopes = geo?.scopes ?? [];
@@ -47,7 +47,8 @@ export function ThreatMap() {
 
         <div className="flex flex-col gap-4">
           <Card title="Countries">
-            <State empty={countries.length === 0}>
+            <State empty={countries.length === 0}
+                   emptyText={geo?.available ? undefined : "No geolocation database loaded"}>
               <div className="-m-4 p-4 max-h-[480px] overflow-y-auto">
                 <Table head={["Country", "Events", "Alerts"]}>
                   {countries.map((c) => (

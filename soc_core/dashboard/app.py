@@ -332,6 +332,12 @@ def _int_arg(name: str, default: Optional[int] = None,
     return value
 
 
+def _since_ms() -> Optional[int]:
+    """Start of the `window` (minutes) the client asked for, if any."""
+    minutes = _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
+    return int(time.time() * 1000) - minutes * 60_000 if minutes else None
+
+
 def _filters() -> dict[str, Any]:
     """Query-string filters, shared by /api/events and /api/stats.
 
@@ -339,18 +345,13 @@ def _filters() -> dict[str, Any]:
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
     """
-    window_minutes = _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
-    since_ms = None
-    if window_minutes:
-        since_ms = int(time.time() * 1000) - window_minutes * 60_000
-
     return {
         "source": request.args.get("source") or None,
         "attack_class": request.args.get("attack_class") or None,
         "src_ip": request.args.get("src_ip") or None,
         "min_severity": _int_arg("min_severity", minimum=1, maximum=99),
         "alerts_only": request.args.get("alerts_only") == "1",
-        "since_ms": since_ms,
+        "since_ms": _since_ms(),
     }
 
 
@@ -444,7 +445,8 @@ def api_geo():
 def api_correlations():
     store = _store()
     return jsonify(store.correlate_by_source_ip(
-        window_seconds=_int_arg("window_seconds", 60, minimum=1, maximum=86_400 * 30) or 60
+        window_seconds=_int_arg("window_seconds", 60, minimum=1, maximum=86_400 * 30) or 60,
+        since_ms=_since_ms(),
     ))
 
 
@@ -457,7 +459,7 @@ def api_attack_matrix():
     either the rule set doesn't cover it or nobody has tried it yet.
     """
     store = _store()
-    observed = store.attack_matrix()
+    observed = store.attack_matrix(**_filters())
     return jsonify({
         "observed": observed,
         "taxonomy": [
@@ -480,7 +482,8 @@ def api_attack_matrix():
 def api_health():
     store = _store()
     return jsonify({
-        "sensors": store.sensor_health(stale_after_seconds=STALE_AFTER),
+        "sensors": store.sensor_health(stale_after_seconds=STALE_AFTER,
+                                       since_ms=_since_ms()),
         "recent_errors": store.ops_events(level="ERROR", limit=10),
         "stale_after_seconds": STALE_AFTER,
     })

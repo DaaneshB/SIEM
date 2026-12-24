@@ -675,7 +675,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
             found.append(src[start + 2:k - 1])
             i = k
 
-    safe_calls = ("esc(", "num(", "sevClass(", "safeUrl(", "fmtTime(",
+    safe_calls = ("esc(", "num(", "sevClass(", "safeUrl(", "fmtTime(", "fmtDateTime(",
                   "timeLabel(", "bucketLabel(", "lagLabel(")
     # Interpolations that are safe for a reason other than escaping: each is
     # a literal chosen by the expression itself, a fragment assembled from
@@ -1345,6 +1345,70 @@ def test_unique_sources_and_ports_count_every_event(client):
     assert stats["unique_sources"] == 230
     assert [(p["port"], p["events"]) for p in stats["top_ports"]] == [(23, 230), (445, 5)]
     assert len(stats["top_sources"]) == 10
+
+
+@pytest.mark.parametrize("query", [
+    "", "source=honeypot", "min_severity=4", "alerts_only=1", "src_ip=203.0.113.1"])
+def test_every_alert_is_counted_as_one_of_three_kinds(client, query):
+    import soc_core.dashboard.app as app_module
+
+    import soc_core.taxonomy as taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    app_module._store().insert_many(_honeypot_events(20) + [
+        build_detection_finding(
+            time_ms=1796000000000, finding_uid=attack, title=attack, severity_id=3,
+            source="honeypot", src_ip="203.0.113.1", attack=taxonomy.BY_UID[attack])
+        for attack in ("scanner", "network_discovery", "xss")])
+    stats = client.get(f"/api/stats?{query}").get_json()
+    alerts = client.get(f"/api/events?limit=500&alerts_only=1&{query}").get_json()
+    high = [a for a in alerts if a["severity_id"] >= 4]
+    scans = [a for a in alerts if a["severity_id"] < 4
+             and a["attack_class"] in ("scanner", "network_discovery")]
+    assert high or scans
+    assert stats["alert_counts"] == {
+        "high": len(high), "scans": len(scans),
+        "other": len(alerts) - len(high) - len(scans)}
+    assert sum(stats["alert_counts"].values()) == stats["total_alerts"]
+
+
+def test_the_time_range_reaches_every_view(client):
+    """The bundled logs are months old, so an hour holds only what is new."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+
+    fresh = _honeypot_events(3)
+    for event in fresh:
+        event["time"] = int(time.time() * 1000) - 60_000
+    app_module._store().insert_many(fresh)
+
+    def get(path):
+        return client.get(path).get_json()
+
+    ten_years = 10 * 525_600
+    assert get("/api/stats?window=60")["total_events"] == 3
+    assert len(get("/api/events?window=60")) == 3
+    assert sum(c["n"] for c in get("/api/attack-matrix?window=60")["observed"]) == 3
+    assert len(get("/api/attack-matrix")["observed"]) > 1
+    assert get("/api/correlations?window=60") == []
+    assert get(f"/api/correlations?window={ten_years}")
+
+    before = {s["sensor"]: s for s in get("/api/health")["sensors"]}
+    for sensor in get("/api/health?window=60")["sensors"]:
+        old = before[sensor["sensor"]]
+        assert sensor["events"] == (3 if sensor["sensor"] == "honeypot" else 0)
+        if sensor["sensor"] != "honeypot":
+            assert old["events"] and not sensor["alerts"] and not sensor["errors"]
+        # The range is about the counts. A dead sensor is dead in every range.
+        for key in ("last_event_ms", "last_ops_ms"):
+            assert sensor[key] == old[key]
+
+
+@pytest.mark.parametrize("path", ["attack-matrix", "correlations", "health"])
+def test_a_bad_time_range_is_refused(client, path):
+    assert client.get(f"/api/{path}?window=soon").status_code == 400
+    assert client.get(f"/api/{path}?window=0").status_code == 400
 
 
 @pytest.mark.parametrize("query", ["", "source=ips", "alerts_only=1"])

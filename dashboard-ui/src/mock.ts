@@ -50,6 +50,7 @@ const EVENTS = rows(240);
 const STATS = {
   total_events: 48_213,
   total_alerts: 3_104,
+  alert_counts: { high: 612, scans: 1_842, other: 650 },
   unique_sources: 1_274,
   first_event_ms: NOW - 86_400_000,
   last_event_ms: NOW - 12_000,
@@ -119,7 +120,6 @@ const CORRELATIONS = [
   { src_ip: "192.0.2.14", sensors: 3, sources: SOURCES, attack_classes: ["brute_force", "scanner", "sql_injection"], events: 4210, alerts: 610, first_ms: NOW - 72_000_000, last_ms: NOW - 40_000 },
   { src_ip: "198.51.100.23", sensors: 2, sources: ["honeypot", "ips"], attack_classes: ["network_discovery", "credential_access"], events: 1890, alerts: 240, first_ms: NOW - 50_000_000, last_ms: NOW - 180_000 },
   { src_ip: "203.0.113.5", sensors: 2, sources: ["ips", "labctl"], attack_classes: ["path_traversal"], events: 740, alerts: 96, first_ms: NOW - 20_000_000, last_ms: NOW - 900_000 },
-  { src_ip: "192.0.2.201", sensors: 1, sources: ["honeypot"], attack_classes: ["scanner"], events: 120, alerts: 4, first_ms: NOW - 9_000_000, last_ms: NOW - 600_000 },
 ];
 
 const HEALTH = {
@@ -149,6 +149,7 @@ export function installMocks(): void {
       if (source === "honeypot") {
         return json({
           ...STATS, total_events: 31_002, total_alerts: 2_104, unique_sources: 1_102,
+          alert_counts: { high: 344, scans: 1_420, other: 340 },
           by_source: { honeypot: 31_002 },
         });
       }
@@ -162,7 +163,10 @@ export function installMocks(): void {
       const minSeverity = Number(path.searchParams.get("min_severity") ?? 0);
       const attackClass = path.searchParams.get("attack_class");
       const srcIp = path.searchParams.get("src_ip");
+      const minutes = Number(path.searchParams.get("window") ?? 0);
       let list = EVENTS;
+      if (minutes) list = list.filter((r) => r.time_ms >= NOW - minutes * 60_000);
+      if (path.searchParams.get("alerts_only") === "1") list = list.filter((r) => r.is_alert);
       if (source) list = list.filter((r) => r.source === source);
       if (minSeverity) list = list.filter((r) => r.severity_id >= minSeverity);
       if (attackClass) list = list.filter((r) => r.attack_class === attackClass);

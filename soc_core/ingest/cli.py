@@ -645,9 +645,10 @@ def cmd_correlate(args: argparse.Namespace) -> int:
 
     print(f"cross-sensor correlations (window={args.window}s)\n")
     for row in rows:
-        when = datetime.fromtimestamp(row["first_ms"] / 1000, tz=timezone.utc)
+        first, last = (datetime.fromtimestamp(row[key] / 1000, tz=timezone.utc)
+                       for key in ("first_ms", "last_ms"))
         print(
-            f"  {_printable(row['src_ip']):<18} {when:%H:%M:%S}  "
+            f"  {_printable(row['src_ip']):<18} {first:%m-%d %H:%M:%S} to {last:%m-%d %H:%M:%S}  "
             f"sensors={'+'.join(sorted(row['sources']))}  "
             f"events={row['events']}  alerts={row['alerts']}  "
             f"classes={','.join(row['attack_classes']) or '-'}"

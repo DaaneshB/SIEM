@@ -3,10 +3,17 @@ import { Pause, Play } from "lucide-react";
 import { api, EventRow, subscribe } from "@/lib/api";
 import { Card, Pill, State } from "@/components/ui";
 import { EventDrawer } from "@/components/EventDrawer";
+import { useRoute } from "@/lib/route";
 import { sensorStyle } from "@/lib/sensors";
 import { SEVERITY, severityTone, timeOf, titleOf } from "@/lib/format";
 
 const MAX_ROWS = 300;
+
+/** Newest first, capped, and each event once: the seed and the stream overlap. */
+function merge(newer: EventRow[], older: EventRow[]): EventRow[] {
+  const known = new Set(newer.map((row) => row.uid));
+  return [...newer, ...older.filter((row) => !known.has(row.uid))].slice(0, MAX_ROWS);
+}
 
 /**
  * Streaming feed over SSE, seeded with one REST page so the view is not
@@ -19,6 +26,7 @@ const MAX_ROWS = 300;
  * much arrived behind the pause.
  */
 export function LiveFeed() {
+  const { range } = useRoute();
   const [rows, setRows] = useState<EventRow[]>([]);
   const [paused, setPaused] = useState(false);
   const [behind, setBehind] = useState(0);
@@ -32,24 +40,31 @@ export function LiveFeed() {
 
   useEffect(() => {
     let alive = true;
-    api.events({ limit: 60 })
-      .then((seed) => { if (alive) { setRows(seed); setLoading(false); } })
+    setRows([]);
+    setError(null);
+    setLoading(true);
+    buffer.current = [];
+    setBehind(0);
+    api.events({ limit: 60, window: range.window })
+      .then((seed) => { if (alive) { setRows((prev) => merge(prev, seed)); setLoading(false); } })
       .catch((err) => { if (alive) { setError(String(err.message ?? err)); setLoading(false); } });
 
     const stop = subscribe((row) => {
       if (!alive) return;
+      // The stream sends what was just stored, which can be an old log.
+      if (range.window && row.time_ms < Date.now() - range.window * 60_000) return;
       if (pausedRef.current) {
-        buffer.current = [row, ...buffer.current].slice(0, MAX_ROWS);
+        buffer.current = merge([row], buffer.current);
         setBehind(buffer.current.length);
         return;
       }
-      setRows((prev) => [row, ...prev].slice(0, MAX_ROWS));
+      setRows((prev) => merge([row], prev));
     });
     return () => { alive = false; stop(); };
-  }, []);
+  }, [range]);
 
   const resume = () => {
-    setRows((prev) => [...buffer.current, ...prev].slice(0, MAX_ROWS));
+    setRows((prev) => merge(buffer.current, prev));
     buffer.current = [];
     setBehind(0);
     setPaused(false);

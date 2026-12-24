@@ -1,5 +1,6 @@
 import { api, SensorHealth } from "@/lib/api";
-import { usePoll } from "@/lib/usePoll";
+import { useRoute } from "@/lib/route";
+import { useRangePoll } from "@/lib/usePoll";
 import { Card, State, Table } from "@/components/ui";
 import { compact, dateTimeOf, sinceOf } from "@/lib/format";
 import { sensorStyle } from "@/lib/sensors";
@@ -24,7 +25,8 @@ const TONE: Record<SensorHealth["status"], string> = {
  * for exactly that reason.
  */
 export function Sensors() {
-  const { data, error, loading } = usePoll(() => api.health(), 10000);
+  const { data, error, loading } = useRangePoll((window) => api.health(window), 10000);
+  const { range } = useRoute();
   const sensors = data?.sensors ?? [];
 
   return (
@@ -69,7 +71,8 @@ export function Sensors() {
       </div>
 
       <Card title="Sensor detail">
-        <State loading={loading && !data} error={error} empty={sensors.length === 0}>
+        <State loading={loading && !data} error={error} empty={sensors.length === 0}
+               emptyText="No sensor has reported yet">
           <Table head={["Sensor", "Status", "Silent", "Last event", "Events", "Alerts", "Errors", "Block failures", "Packet drops", "Restarts"]}>
             {sensors.map((s) => (
               <tr key={s.sensor} className="hover:bg-raised/60">
@@ -88,6 +91,10 @@ export function Sensors() {
               </tr>
             ))}
           </Table>
+          <p className="text-xxs text-faint mt-6">
+            Counts cover what is {range.phrase}. Status and times are always
+            the latest.
+          </p>
         </State>
       </Card>
     </div>

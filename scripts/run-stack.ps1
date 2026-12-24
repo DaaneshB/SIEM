@@ -7,7 +7,7 @@
 
       1. soc-ingest listen     the collector, TCP 5140, writes the event store
       2. soc-ingest backfill    the bundled sample logs, so the dashboard has
-                                history on first load instead of an empty page
+                                history under "All time" (they are from July)
       3. soc-dashboard          HTTP 5100, reads the store
       4. labctl watch           CLI_lab's live push -- follows the access log
                                 and pushes each request to the collector

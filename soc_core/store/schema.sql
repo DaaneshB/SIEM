@@ -99,6 +99,15 @@ CREATE INDEX IF NOT EXISTS idx_events_attack_matrix
 CREATE INDEX IF NOT EXISTS idx_events_correlate
     ON events (src_ip, time_ms, source, is_alert, attack_class);
 
+-- Every column an aggregate groups or filters on, by time. One sensor, or one
+-- time range, had no index holding the other columns, so each of the eight
+-- aggregates in stats() read the documents: 8 s at 500,000 events, now 1.8 s
+-- (0.8 s of it the list of paths), and 60 ms for the last 24 hours. It costs
+-- ingest about 10% and 5% more disk. See _events() in sqlite_store.py.
+CREATE INDEX IF NOT EXISTS idx_events_facets
+    ON events (time_ms, source, is_alert, severity_id, attack_class,
+               technique_uid, tactic_uid, class_uid, dst_port, src_ip);
+
 -- Sensor operational events: the IPS's INFO/ERROR lines (startup banners,
 -- firewall failures, shutdown). Deliberately a *separate table* rather than
 -- low-severity rows in `events`.

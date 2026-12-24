@@ -339,6 +339,7 @@ const isoOf = ms => {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
 
+const fmtDateTime = ms => { const iso = isoOf(ms); return iso === null ? '-' : iso.slice(0,19).replace('T',' '); };
 const fmtTime = ms => { const iso = isoOf(ms); return iso === null ? '-' : iso.slice(11,19); };
 
 // Labels shorten as buckets widen: HH:MM is meaningless on a 1-second bucket
@@ -519,7 +520,7 @@ function drawCorrelations(rows){
     <div class="corr">
       <div><span class="ip">${esc(r.src_ip)}</span>
         ${r.sources.map(s=>`<span class="tag src-${esc(s)}">${esc(s)}</span>`).join(' ')}</div>
-      <div class="meta">${fmtTime(r.first_ms)}&ndash;${fmtTime(r.last_ms)} &middot;
+      <div class="meta">${fmtDateTime(r.first_ms)} &ndash; ${fmtDateTime(r.last_ms)} &middot;
         ${num(r.events)} events &middot; ${num(r.alerts)} alerts &middot;
         ${esc(r.attack_classes.join(', ') || '-')}</div>
     </div>`).join('');

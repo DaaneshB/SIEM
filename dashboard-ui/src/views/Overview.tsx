@@ -1,8 +1,8 @@
 import { api, Stats } from "@/lib/api";
-import { usePoll } from "@/lib/usePoll";
+import { useRangePoll } from "@/lib/usePoll";
 import { BarRow, Card, Stat, State, Table } from "@/components/ui";
 import { sensorStyle } from "@/lib/sensors";
-import { SEVERITY, compact, titleOf } from "@/lib/format";
+import { SEVERITY, compact, dateTimeOf, titleOf } from "@/lib/format";
 import {
   Area, AreaChart, Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
@@ -18,7 +18,7 @@ function toneOfSensor(name: string): string {
 }
 
 export function Overview() {
-  const { data, error, loading } = usePoll<Stats>(() => api.stats(), 5000);
+  const { data, error, loading } = useRangePoll<Stats>((window) => api.stats({ window }), 5000);
 
   const classes = Object.entries(data?.by_attack_class ?? {})
     .filter(([name]) => name !== "(benign)")
@@ -27,23 +27,22 @@ export function Overview() {
     .map(([name, n]) => ({ name: titleOf(name), n }));
 
   const timeline = (data?.timeline ?? []).map((b) => ({
-    t: new Date(b.bucket_ms).toLocaleTimeString([], {
-      hour: "2-digit", minute: "2-digit", hour12: false,
-    }),
-    events: b.total,
-    alerts: b.alerts,
+    t: b.bucket_ms, events: b.total, alerts: b.alerts,
   }));
-
-  const benign = data?.by_attack_class?.["(benign)"] ?? 0;
-  const classified = (data?.total_events ?? 0) - benign;
+  // A time of day names nothing once the chart covers more than a day.
+  const days = timeline.length > 0
+    && timeline[timeline.length - 1].t - timeline[0].t > 36 * 3_600_000;
+  const tick = (ms: number) => new Date(ms).toLocaleString([], days
+    ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }
+    : { hour: "2-digit", minute: "2-digit", hour12: false });
 
   return (
     <State loading={loading && !data} error={error}>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
         <Stat label="Events" value={compact(data?.total_events ?? 0)} />
-        <Stat label="Alerts" value={compact(data?.total_alerts ?? 0)} tone="danger" />
-        <Stat label="Classified" value={compact(classified)} tone="warn" />
-        <Stat label="Sensors" value={Object.keys(data?.by_source ?? {}).length} tone="ok" />
+        <Stat label="High and critical" value={compact(data?.alert_counts.high ?? 0)} tone="danger" />
+        <Stat label="Other alerts" value={compact(data?.alert_counts.other ?? 0)} tone="warn" />
+        <Stat label="Routine scans" value={compact(data?.alert_counts.scans ?? 0)} tone="ink" />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -58,10 +57,11 @@ export function Overview() {
                       <stop offset="100%" stopColor="rgb(var(--accent))" stopOpacity={0.02} />
                     </linearGradient>
                   </defs>
-                  <XAxis dataKey="t" tick={{ fontSize: 11 }} stroke="rgb(var(--faint))"
+                  <XAxis dataKey="t" tickFormatter={tick} tick={{ fontSize: 11 }} stroke="rgb(var(--faint))"
                          tickLine={false} minTickGap={28} />
                   <YAxis tick={{ fontSize: 11 }} stroke="rgb(var(--faint))" tickLine={false} axisLine={false} />
                   <Tooltip
+                    labelFormatter={dateTimeOf}
                     contentStyle={{
                       background: "rgb(var(--surface))", border: "1px solid rgb(var(--line))",
                       borderRadius: 10, fontSize: 12, color: "rgb(var(--ink))",
