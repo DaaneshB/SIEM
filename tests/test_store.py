@@ -1,8 +1,17 @@
 """Store tests. The idempotency test is the important one."""
 from __future__ import annotations
 
+import time
+from pathlib import Path
+
+import pytest
+
+from soc_core import taxonomy
 from soc_core.mappers import ips, labctl
 from soc_core.ocsf.constants import Severity
+from soc_core.store import EventStore
+
+SAMPLE_IPS = Path(__file__).resolve().parents[1] / "samples" / "ips_events.log"
 
 
 def _load(store, sample_ips_log, sample_access_log):
@@ -89,6 +98,38 @@ def test_stats_aggregate_across_both_sensors(store, sample_ips_log, sample_acces
     assert "T1190" in stats["by_technique"]
 
 
+def _request(path, status=200):
+    return labctl.map_line(f'198.51.100.7 - - [15/Mar/2026:10:00:00 +0000] '
+                           f'"GET {path} HTTP/1.1" {status} 10 "-" "curl/8"')
+
+
+def test_top_paths_ignore_the_query_string(store):
+    """A scanner that varies one parameter must not fill the whole list, and
+    a request line with no usable path is not a path."""
+    malformed = labctl.map_line('198.51.100.7 - - [15/Mar/2026:10:00:00 +0000] '
+                                '"-" 408 0 "-" "-"')
+    assert malformed["http_request"]["url"]["path"] == "-"
+    store.insert_many([_request(f"/item?id={n}") for n in range(12)]
+                      + [_request("/item"), _request("/login", 404),
+                         _request("?id=1"), malformed])
+    assert store.stats()["top_paths"] == [
+        {"path": "/item", "requests": 13, "alerts": 0},
+        {"path": "/login", "requests": 1, "alerts": 0},
+    ]
+
+
+def test_top_paths_are_limited_filtered_and_count_alerts(store, sample_ips_log):
+    store.insert_many(ips.map_file(sample_ips_log))
+    assert store.stats()["top_paths"] == []
+
+    store.insert_many([_request(f"/page{n:02}") for n in range(12)]
+                      + [_request("/x?q=1%20UNION%20SELECT%20password")])
+    top = store.stats()["top_paths"]
+    assert [row["path"] for row in top] == [f"/page{n:02}" for n in range(10)]
+    assert store.stats(alerts_only=True)["top_paths"] == [
+        {"path": "/x", "requests": 1, "alerts": 1}]
+
+
 def test_cross_sensor_correlation(store, sample_ips_log, sample_access_log):
     """The payoff: an attacker independently confirmed by both sensors."""
     _load(store, sample_ips_log, sample_access_log)
@@ -112,3 +153,595 @@ def test_store_survives_reopen(tmp_path, sample_ips_log):
         count = first.count()
     with EventStore(path) as second:
         assert second.count() == count
+
+
+# ---------------------------------------------------------------------------
+# T5: the index set, and the query plans that justify it
+# ---------------------------------------------------------------------------
+
+T5_INDEXES = (
+    "idx_events_source_alert",
+    "idx_events_class",
+    "idx_events_attack_matrix",
+    "idx_events_correlate",
+)
+
+
+def test_the_dashboard_indexes_exist(tmp_path):
+    """Each of these was kept because leave-one-out measurement showed it
+    paying for itself; the numbers are in soc_core/store/schema.sql. They
+    cost 22% of ingest throughput, so a future reader deciding they look
+    redundant should see this test and go read why."""
+    store = EventStore(str(tmp_path / "idx.db"))
+    try:
+        names = {row[0] for row in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        for index in T5_INDEXES:
+            assert index in names, index
+    finally:
+        store.close()
+
+
+def test_an_existing_database_gains_the_indexes_on_open(tmp_path):
+    """An existing store picks a new index up next time it is opened.
+
+    Worth pinning, because the alternative design was a migration script and
+    this is only safe while every statement in schema.sql is idempotent --
+    and because opening no longer replays the schema unconditionally, so
+    this property now rests on the `sqlite_master` probe rather than on
+    `IF NOT EXISTS` doing the work."""
+    path = str(tmp_path / "old.db")
+    store = EventStore(path)
+    try:
+        store._conn.execute("DROP INDEX idx_events_correlate")
+        store._conn.commit()
+        names = {row[0] for row in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "idx_events_correlate" not in names
+    finally:
+        store.close()
+    reopened = EventStore(path)
+    try:
+        names = {row[0] for row in reopened._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "idx_events_correlate" in names
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("sql,expected", [
+    ("SELECT source, COUNT(*), SUM(is_alert), MAX(time_ms) FROM events "
+     "GROUP BY source", "COVERING INDEX"),
+    ("SELECT class_uid, COUNT(*) FROM events GROUP BY class_uid",
+     "COVERING INDEX"),
+    ("SELECT tactic_uid, technique_uid, attack_class, COUNT(*), "
+     "SUM(is_alert), MAX(severity_id) FROM events "
+     "WHERE technique_uid IS NOT NULL "
+     "GROUP BY tactic_uid, technique_uid, attack_class", "COVERING INDEX"),
+    ("SELECT src_ip, time_ms / 60000 AS bucket, COUNT(DISTINCT source), "
+     "COUNT(*), SUM(is_alert) FROM events WHERE src_ip IS NOT NULL "
+     "GROUP BY src_ip, bucket", "COVERING INDEX"),
+])
+def test_the_aggregates_are_index_only(tmp_path, sql, expected):
+    """"The index exists" is not the property that matters -- "the planner
+    uses it without touching the table" is.
+
+    Every row carries the full OCSF document, 887 bytes on average, so an
+    aggregate that falls back to a table scan reads 67 MB to count 50,000
+    rows. That is the entire reason these indexes are wide enough to cover
+    their queries, and a plan that stops saying COVERING is the regression.
+    """
+    store = EventStore(str(tmp_path / "plan.db"))
+    try:
+        plan = " ".join(
+            row["detail"] for row in
+            store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert expected in plan, plan
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Opening the store: schema versioning
+#
+# `__init__` used to run `executescript(schema.sql)` and `commit()` every
+# single time, which is a write transaction on every open -- measured at
+# 2.53 ms against 0.013 ms for a bare `sqlite3.connect`, and under WAL it
+# serialises against the ingest writer.
+# ---------------------------------------------------------------------------
+
+def _statements_during_open(monkeypatch, path, **kwargs):
+    """Every SQL statement an `EventStore(path)` executes while opening.
+
+    A trace callback on the connection, which is the only way to assert
+    "the schema was not written" rather than inferring it from a timing.
+    """
+    import sqlite3 as _sqlite3
+
+    from soc_core.store import sqlite_store
+
+    seen: list[str] = []
+    real_connect = _sqlite3.connect
+
+    def connect(*args, **kw):
+        conn = real_connect(*args, **kw)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", connect)
+    store = sqlite_store.EventStore(path, **kwargs)
+    store.close()
+    monkeypatch.undo()
+    return seen
+
+
+def test_opening_an_up_to_date_store_does_not_write_anything(tmp_path, monkeypatch):
+    """The fix. A reopen of a current store must take no write transaction.
+
+    Measured at 50,000 events, best of 50: 2.164 ms per open before,
+    0.124 ms after, against 0.011 ms for a bare `sqlite3.connect`.
+    """
+    from soc_core.store.sqlite_store import SCHEMA_VERSION, EventStore
+
+    path = str(tmp_path / "versioned.db")
+    first = _statements_during_open(monkeypatch, path)
+    assert any("CREATE TABLE" in s.upper() for s in first), (
+        "a fresh database still has to be created")
+
+    again = _statements_during_open(monkeypatch, path)
+    assert not [s for s in again if "CREATE" in s.upper()], (
+        f"the schema was replayed on reopen: {again}")
+
+    store = EventStore(path)
+    try:
+        assert store.schema_version() == SCHEMA_VERSION
+        assert store.schema_applied is False
+    finally:
+        store.close()
+
+
+def test_a_read_only_consumer_can_refuse_to_touch_the_schema(tmp_path, monkeypatch):
+    """`apply_schema=False` for a consumer that must never take a write
+    lock. A missing table then surfaces as the query failing, which is
+    honest, rather than as a reader quietly becoming a writer."""
+    import sqlite3
+
+    from soc_core.store.sqlite_store import EventStore
+
+    path = str(tmp_path / "readonly.db")
+    statements = _statements_during_open(monkeypatch, path, apply_schema=False)
+    assert not [s for s in statements if "CREATE" in s.upper()]
+
+    store = EventStore(path, apply_schema=False)
+    try:
+        assert store.schema_applied is False
+        with pytest.raises(sqlite3.OperationalError):
+            store.count()
+    finally:
+        store.close()
+
+    # And it still refuses on a database that merely needs an upgrade.
+    EventStore(path).close()
+    store = EventStore(path, apply_schema=False)
+    try:
+        store._conn.execute("PRAGMA user_version = 0")
+        store._conn.commit()
+    finally:
+        store.close()
+    assert not [s for s in _statements_during_open(
+        monkeypatch, path, apply_schema=False) if "CREATE" in s.upper()]
+
+
+def test_an_unversioned_database_is_upgraded_and_stamped(tmp_path):
+    """Every store written before `user_version` existed reports 0.
+
+    That is not an unknown schema: it is exactly the schema.sql baseline of
+    the generation where versioning was introduced, because the strategy
+    then was replaying `CREATE ... IF NOT EXISTS` on every open. So it is
+    brought up to date and stamped, not rebuilt from scratch and not left
+    unversioned forever.
+    """
+    from soc_core.store.sqlite_store import SCHEMA_VERSION, EventStore
+
+    path = str(tmp_path / "unversioned.db")
+    store = EventStore(path)
+    try:
+        store.insert_many(ips.map_file(str(SAMPLE_IPS)))
+        rows = store.count()
+        # Rewind it to exactly what a pre-versioning store looks like: the
+        # schema present, no version stamp, and one index never built.
+        store._conn.execute("DROP INDEX idx_events_correlate")
+        store._conn.execute("PRAGMA user_version = 0")
+        store._conn.commit()
+        assert store.schema_version() == 0
+    finally:
+        store.close()
+
+    reopened = EventStore(path)
+    try:
+        assert reopened.schema_applied is True
+        assert reopened.schema_version() == SCHEMA_VERSION
+        assert reopened.count() == rows, "the data was not preserved"
+        names = {r[0] for r in reopened._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "idx_events_correlate" in names
+    finally:
+        reopened.close()
+
+
+def test_a_new_column_reaches_a_fresh_and_an_existing_database(tmp_path, monkeypatch):
+    """The gap `CREATE ... IF NOT EXISTS` on every open leaves open.
+
+    The replay is additive: a new table or index is picked up, and a new
+    *column* is silently skipped, because the CREATE TABLE is a no-op once
+    the table exists. So the column would exist on a fresh database and not
+    on anyone's existing one, with every read of it returning NULL and
+    nothing erroring. This drives the real mechanism -- schema.sql for the
+    fresh path, `_MIGRATIONS` against a bumped SCHEMA_VERSION for the
+    upgrade path -- and asserts both ends agree.
+    """
+    from soc_core.store import sqlite_store
+    from soc_core.store.sqlite_store import EventStore
+
+    existing = str(tmp_path / "existing.db")
+    EventStore(existing).close()            # a database at the current version
+
+    schema = sqlite_store._SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        "    ocsf            TEXT    NOT NULL\n",
+        "    ocsf            TEXT    NOT NULL,\n"
+        "    sensor_zone     TEXT\n",
+    )
+    patched = tmp_path / "schema_v2.sql"
+    patched.write_text(schema, encoding="utf-8")
+
+    monkeypatch.setattr(sqlite_store, "_SCHEMA_PATH", patched)
+    monkeypatch.setattr(sqlite_store, "SCHEMA_VERSION", 2)
+    monkeypatch.setattr(sqlite_store, "_MIGRATIONS", {
+        2: ("ALTER TABLE events ADD COLUMN sensor_zone TEXT",),
+    })
+
+    def columns(path):
+        store = EventStore(path)
+        try:
+            return {r[1] for r in store._conn.execute("PRAGMA table_info(events)")}
+        finally:
+            store.close()
+
+    assert "sensor_zone" in columns(str(tmp_path / "fresh.db")), (
+        "a fresh database must get the column from schema.sql")
+    assert "sensor_zone" in columns(existing), (
+        "an existing database must get the column from the migration -- "
+        "replaying CREATE TABLE IF NOT EXISTS cannot add it")
+
+    store = EventStore(existing)
+    try:
+        assert store.schema_version() == 2
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# threshold_candidates: bounds, and the plan
+# ---------------------------------------------------------------------------
+
+def _brute_force_event(src_ip, time_ms):
+    """One stored-shape event the threshold query will match."""
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    return build_detection_finding(
+        time_ms=time_ms,
+        finding_uid=f"{src_ip}-{time_ms}",
+        title="login attempt",
+        attack=taxonomy.get("brute_force"),
+        src_ip=src_ip,
+        dst_port=22,
+        source="labctl",
+    )
+
+
+NOW_MS = 1796000000000          # 2026-12-04T13:33:20Z, inside the clamp range
+
+
+def test_the_lookback_keeps_the_sliding_window_intact(store):
+    """The bound is a time window, never a bucketed count.
+
+    The docstring's own argument: 7 events at :59 plus 7 at :01 is 14 inside
+    one minute, and two quiet buckets to a GROUP BY. Bounding the scan must
+    not quietly turn it into that.
+    """
+    edge = NOW_MS - (NOW_MS % 60_000)          # a minute boundary
+    times = ([edge - 1000 + i for i in range(7)]           # :59
+             + [edge + 1000 + i for i in range(7)])        # :01
+    store.insert_many(_brute_force_event("198.51.100.7", t) for t in times)
+
+    got = store.threshold_candidates(field="src_ip", attack_class="brute_force")
+    assert sorted(got["198.51.100.7"]) == sorted(times), (
+        "individual timestamps must survive the bound, or the sliding "
+        "window degrades to a bucketed count")
+
+
+def test_history_older_than_the_lookback_is_not_rescanned(store):
+    """It used to materialise every timestamp for every matching group with
+    no time bound at all, re-scanning all history on each evaluation.
+
+    Measured on 200,000 events spread over 7 days, best of 7:
+    68.20 ms and 8.06 MB peak for 200,000 timestamps, against 10.60 ms and
+    1.16 MB for the 28,572 inside a one-day lookback.
+    """
+    recent = [NOW_MS + i * 1000 for i in range(5)]
+    ancient = [NOW_MS - 10 * 86_400_000 + i * 1000 for i in range(5)]
+    store.insert_many(
+        _brute_force_event("198.51.100.8", t) for t in recent + ancient)
+
+    got = store.threshold_candidates(field="src_ip", attack_class="brute_force")
+    assert sorted(got["198.51.100.8"]) == sorted(recent)
+
+    wide = store.threshold_candidates(
+        field="src_ip", attack_class="brute_force",
+        lookback_seconds=30 * 86_400)
+    assert sorted(wide["198.51.100.8"]) == sorted(recent + ancient), (
+        "the bound must be a parameter, not a ceiling on what can be asked")
+
+
+def test_the_lookback_is_anchored_on_event_time_not_the_wall_clock(store):
+    """`evaluate_threshold` promises a backfill of yesterday's logs gives
+    the same answer as having watched them live. An anchor on `time.time()`
+    would break that: a backfill of a week-old log would return nothing."""
+    old = [NOW_MS - 30 * 86_400_000 + i * 1000 for i in range(6)]
+    store.insert_many(_brute_force_event("198.51.100.9", t) for t in old)
+
+    got = store.threshold_candidates(field="src_ip", attack_class="brute_force")
+    assert sorted(got["198.51.100.9"]) == sorted(old)
+
+
+def test_a_clamped_timestamp_does_not_move_the_threshold_window(store):
+    """The two fixes meet here.
+
+    The lookback is anchored on the newest event in scope, so one event
+    claiming a time far in the future would slide the window past every
+    real one and silently empty the detection's input. `validate()` is what
+    stops that: a time outside the believable range is clamped to the
+    boundary and flagged rather than stored as given.
+    """
+    from soc_core.ocsf import base
+
+    real = [NOW_MS + i * 1000 for i in range(6)]
+    store.insert_many(_brute_force_event("198.51.100.10", t) for t in real)
+    skewed = _brute_force_event("198.51.100.10", 1796000000)   # seconds, not ms
+    assert [e for e in skewed["enrichments"] if e["name"] == base.TIME_FLAG]
+    store.insert(skewed)
+
+    got = store.threshold_candidates(field="src_ip", attack_class="brute_force")
+    assert set(real) <= set(got["198.51.100.10"]), (
+        "one event with an unbelievable time emptied the detection's input")
+
+
+def test_reaching_the_row_cap_is_logged(store, caplog):
+    """A silently truncated detection input is a detection gap, so the cap
+    says so rather than returning a confident short answer."""
+    import logging
+
+    times = [NOW_MS + i * 1000 for i in range(10)]
+    store.insert_many(_brute_force_event("198.51.100.11", t) for t in times)
+
+    with caplog.at_level(logging.WARNING, logger="soc_core.store.sqlite_store"):
+        got = store.threshold_candidates(
+            field="src_ip", attack_class="brute_force", max_rows=4)
+    # The one group was only partly read, so it is dropped rather than
+    # evaluated as though 4 of its 10 events were all of them.
+    assert got == {}
+    assert any("hit the 4-row cap" in r.getMessage() and "dropped" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_the_row_cap_keeps_whole_groups_it_finished(store):
+    first = [NOW_MS + i * 1000 for i in range(3)]
+    second = [NOW_MS + i * 1000 for i in range(10)]
+    store.insert_many(_brute_force_event("198.51.100.11", t) for t in first)
+    store.insert_many(_brute_force_event("198.51.100.12", t) for t in second)
+    got = store.threshold_candidates(
+        field="src_ip", attack_class="brute_force", max_rows=5)
+    assert got == {"198.51.100.11": first}
+
+
+def test_the_threshold_query_uses_the_covering_index(tmp_path):
+    """The plan the index set exists for.
+
+    `idx_events_correlate` is (src_ip, time_ms, source, is_alert,
+    attack_class) -- every column this query selects, filters on and orders
+    by. Left to itself the planner took `idx_events_attack_time` and added
+    `USE TEMP B-TREE FOR ORDER BY`: a non-covering index plus a sort, so it
+    read the 887-byte OCSF document the covering indexes exist to avoid.
+    Measured at 50,000 events, best of 5: 6.93 ms to 3.65 ms.
+    """
+    store = EventStore(str(tmp_path / "plan.db"))
+    try:
+        clauses = ["src_ip IS NOT NULL", "source != 'correlation'",
+                   "attack_class = :attack_class", "time_ms >= :since_ms"]
+        sql = store._threshold_sql("src_ip", clauses)
+        plan = " | ".join(
+            row["detail"] for row in store._conn.execute(
+                "EXPLAIN QUERY PLAN " + sql,
+                {"attack_class": "brute_force", "since_ms": 0}))
+        assert "COVERING INDEX idx_events_correlate" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
+    finally:
+        store.close()
+
+
+def test_a_sensor_dropping_packets_is_not_healthy(tmp_path):
+    """A sensor shedding packets is inspecting less traffic than arrives --
+    a silent detection gap. It used to report `healthy`, because the only
+    signal it emits for that (a WARNING line) was discarded by both mappers,
+    and `sensor_health` degraded only on block failures."""
+    import time
+
+    from soc_core.store import EventStore
+
+    now_ms = int(time.time() * 1000)
+    with EventStore(str(tmp_path / "health.db")) as store:
+        store.insert_ops_many([
+            {"uid": "a", "time_ms": now_ms, "source": "ips", "level": "INFO",
+             "kind": "startup", "src_ip": None, "message": "IPS started",
+             "ingested_at_ms": now_ms, "raw": "x"},
+            {"uid": "b", "time_ms": now_ms, "source": "ips",
+             "level": "WARNING", "kind": "packet_drop", "src_ip": None,
+             "message": "dropped 4812 packet(s)", "ingested_at_ms": now_ms,
+             "raw": "y"},
+        ])
+        health = {h["sensor"]: h for h in store.sensor_health()}
+
+    assert health["ips"]["packet_drops"] == 1
+    assert health["ips"]["status"] == "degraded", (
+        "a sensor dropping packets reported as healthy")
+
+
+@pytest.mark.parametrize("kind,level,age_hours,status", [
+    ("packet_drop", "WARNING", 1, "degraded"),
+    ("packet_drop", "WARNING", 25, "healthy"),
+    ("block_failure", "ERROR", 1, "degraded"),
+    ("block_failure", "ERROR", 25, "healthy"),
+    ("health", "WARNING", 1, "degraded"),
+    ("health", "WARNING", 25, "healthy"),
+    ("check", "WARNING", 0, "degraded"),
+    ("check", "ERROR", 0, "down"),
+])
+def test_losses_degrade_a_sensor_and_wear_off(tmp_path, kind, level, age_hours, status):
+    """`down` means it does not work. A sensor that lost a packet does, and
+    one that lost a packet last week has nothing wrong with it now."""
+    now_ms = int(time.time() * 1000)
+    row = {"source": "ips", "src_ip": None, "ingested_at_ms": now_ms, "raw": ""}
+    with EventStore(str(tmp_path / "health.db")) as store:
+        # Something recent, so neither `stale` nor `quiet` gets in the way.
+        store.insert_ops_many([
+            {**row, "uid": "a", "time_ms": now_ms - 60_000, "level": "INFO",
+             "kind": "health", "message": "Health: ok"},
+            {**row, "uid": "b", "time_ms": now_ms - age_hours * 3_600_000, "level": level,
+             "kind": kind, "message": "lost 1"}])
+        health = {h["sensor"]: h for h in store.sensor_health()}
+    assert health["ips"]["status"] == status
+    if status == "degraded":
+        assert health["ips"]["detail"] == "lost 1", "it has to say why"
+
+
+def test_an_event_without_a_uid_gets_a_deterministic_one(tmp_path):
+    """The fallback used to be `f"noraw-{time}-{id(event)}"` -- a memory
+    address. The same event mapped twice got two different primary keys, so
+    re-ingesting a log duplicated all of it.
+
+    Nothing reached it while every producer remembered to set metadata.uid.
+    The honeypot mapper did not, and the fallback turned a missing field
+    into silent duplication rather than an error. `id()` is also reused
+    after collection, so two different events could collide as easily as one
+    could split.
+    """
+    from soc_core.store.sqlite_store import _extract
+
+    def event():
+        return {
+            "class_uid": 2004, "type_uid": 200401, "activity_id": 1,
+            "severity_id": 3, "time": 1796000000000,
+            "metadata": {"log_provider": "test"},
+            "src_endpoint": {"ip": "198.51.100.5"},
+        }
+
+    first = _extract(event())["uid"]
+    second = _extract(event())["uid"]
+    assert first == second, "the same event produced two different ids"
+    assert "noraw" not in first
+
+    different = event()
+    different["time"] = 1796000009999
+    assert _extract(different)["uid"] != first
+
+
+def test_a_future_dated_event_cannot_empty_the_threshold_window(tmp_path):
+    """The interaction that neither fix saw on its own.
+
+    `TIME_MAX_SKEW_MS` and `DEFAULT_THRESHOLD_LOOKBACK_SECONDS` were written
+    in the same change and were the same 24 hours. The window is anchored on
+    the newest event time, so one record clamped to `now + 24h` moved it to
+    [now, now+24h] -- which by construction holds no real event. 25 brute
+    force events plus one record dated 2100 and the rule reported nothing,
+    silently, exit 0.
+
+    Both halves are asserted: the constants must stay far apart, AND the
+    anchor must refuse to move into the future regardless of them. A
+    constant chosen to be smaller than another constant is not a guarantee.
+    """
+    import time as _time
+    from soc_core.ocsf.base import TIME_MAX_SKEW_MS
+    from soc_core.ocsf.detection_finding import build_detection_finding
+    from soc_core import taxonomy
+
+    lookback_ms = EventStore.DEFAULT_THRESHOLD_LOOKBACK_SECONDS * 1000
+    assert TIME_MAX_SKEW_MS * 10 < lookback_ms, (
+        f"a clamped future event can reach {TIME_MAX_SKEW_MS}ms ahead while "
+        f"the threshold window is only {lookback_ms}ms wide; one such event "
+        f"moves the window off every real one")
+
+    attack = taxonomy.BY_UID["brute_force"]
+
+    def event(ip: str, when: int) -> dict:
+        return build_detection_finding(
+            time_ms=when, finding_uid=f"{ip}-{when}", title="x", attack=attack,
+            src_ip=ip, payload="y", severity_id=attack.severity_id,
+            source="honeypot")
+
+    now = int(_time.time() * 1000)
+    with EventStore(str(tmp_path / "poison.db")) as store:
+        store.insert_many([event("10.0.0.9", now - i * 1000) for i in range(25)])
+        before = store.threshold_candidates(field="src_ip",
+                                            attack_class="brute_force")
+        assert len(before["10.0.0.9"]) == 25
+
+        # One record claiming the year 2100, from a host the pull
+        # transport's own threat model assumes is compromised.
+        store.insert_many([event("203.0.113.7", 4_102_444_800_000)])
+
+        after = store.threshold_candidates(field="src_ip",
+                                           attack_class="brute_force")
+        assert len(after.get("10.0.0.9", [])) == 25, (
+            "one future-dated record emptied the detection window: "
+            f"{ {k: len(v) for k, v in after.items()} }")
+
+
+def test_a_newer_database_is_refused_rather_than_stamped_backwards(tmp_path):
+    """Any mismatch used to mean "write", including a *higher* version, and
+    the write ended with an unconditional stamp to SCHEMA_VERSION -- logged
+    as an upgrade. Harmless while _MIGRATIONS is empty; the moment it is
+    not, an old binary re-stamps a new store and the next new binary
+    re-runs migrations against an already-migrated database."""
+    from soc_core.store.sqlite_store import SCHEMA_VERSION, SchemaVersionError
+
+    path = tmp_path / "future.db"
+    with EventStore(str(path)):
+        pass
+    import sqlite3
+    conn = sqlite3.connect(str(path))
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 6}")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(SchemaVersionError):
+        EventStore(str(path))
+
+    conn = sqlite3.connect(str(path))
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 6, \
+        "the store was stamped backwards anyway"
+    conn.close()
+
+
+def test_a_comment_in_the_schema_cannot_invent_an_object():
+    """The probe's object list is parsed out of schema.sql, whose prose
+    discusses the syntax being matched. One reflowed comment line injected
+    a phantom object that can never exist, so every open reported "not
+    current" and the full write transaction came back silently."""
+    from soc_core.store.sqlite_store import _declared_schema_objects
+
+    sql = (
+        "-- additive: CREATE TABLE IF NOT EXISTS is a no-op when it exists\n"
+        "CREATE TABLE IF NOT EXISTS events (id INTEGER);\n"
+        "CREATE INDEX IF NOT EXISTS idx_real ON events(id);  -- CREATE INDEX IF NOT EXISTS idx_ghost\n"
+    )
+    assert _declared_schema_objects(sql) == {"events", "idx_real"}

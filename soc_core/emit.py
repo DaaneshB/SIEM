@@ -25,6 +25,7 @@ import time
 from typing import Any, Optional
 
 from soc_core import taxonomy
+from soc_core.ocsf import identity
 from soc_core.ocsf.constants import ActionId, DispositionId, Severity
 from soc_core.ocsf.detection_finding import build_detection_finding
 from soc_core.ocsf.http_activity import build_http_activity
@@ -68,6 +69,7 @@ def emit_ips_detection(
     firewall_rule: Optional[str] = None,
     time_ms: Optional[int] = None,
     store: Optional[EventStore] = None,
+    also_matched: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Emit an OCSF Detection Finding directly from the IPS detection path.
 
@@ -83,7 +85,9 @@ def emit_ips_detection(
 
     event = build_detection_finding(
         time_ms=now_ms,
-        finding_uid=_synthetic_uid("ips", rule_name, src_ip, dst_port, now_ms, payload),
+        finding_uid=identity.detection_uid(
+            source="ips", rule_name=rule_name, src_ip=src_ip,
+            dst_port=dst_port, time_ms=now_ms, payload=payload),
         title=rule_name or "IPS detection",
         attack=attack,
         src_ip=src_ip,
@@ -98,6 +102,9 @@ def emit_ips_detection(
     )
     # No raw log line exists on this path, so build_base did not derive a uid.
     event["metadata"]["uid"] = event["finding_info"]["uid"]
+    if also_matched:
+        # Other rules the same packet matched; same field the socket path sets.
+        event.setdefault("unmapped", {})["also_matched"] = [str(n) for n in also_matched][:16]
 
     (store or get_store()).insert(event)
     return event
@@ -149,8 +156,13 @@ def emit_http_activity(
         is_alert=is_alert,
         source="labctl",
     )
-    event["metadata"]["uid"] = _synthetic_uid(
-        "labctl", src_ip, method, path, status_code, user_agent, now_ms
+    # The shared definition, so this path and the TCP collector agree. They
+    # did not: the same request emitted both ways produced two different
+    # uids and stored twice.
+    event["metadata"]["uid"] = identity.http_activity_uid(
+        source="labctl", time_ms=now_ms, src_ip=src_ip, method=method,
+        path=path, status_code=status_code, user_agent=user_agent,
+        response_size=response_size, referrer=referrer, target=target,
     )
 
     (store or get_store()).insert(event)

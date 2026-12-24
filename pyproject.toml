@@ -4,7 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "soc-core"
-version = "0.1.0"
+# Read from soc_core/version.py, not written here. Two literals that have to
+# be edited together are two literals that get edited one at a time: the
+# package said 0.1.0 for 22 commits because nothing ever compared it to
+# anything. `tests/test_packaging.py` now checks the built wheel's metadata
+# against the module, so a divergence fails rather than ships.
+dynamic = ["version"]
 description = "OCSF-conformant normalization layer joining the IPS and labctl telemetry sources"
 requires-python = ">=3.10"
 dependencies = []
@@ -15,6 +20,13 @@ dependencies = []
 [project.optional-dependencies]
 detect = ["pyyaml>=6"]
 dashboard = ["flask>=3"]
+# The WSGI server the dashboard's own docstring tells you to use. An extra
+# rather than a dashboard dependency: running the Flask development server on
+# loopback is a supported way to use this, and `pip install soc-core[dashboard]`
+# should not drag in a server the operator may not want. The container image
+# installs this extra, because a container is by definition not the loopback
+# case.
+server = ["gunicorn>=21"]
 dev = ["pytest>=7", "flask>=3", "pyyaml>=6"]
 
 [project.scripts]
@@ -22,11 +34,21 @@ soc-ingest = "soc_core.ingest.cli:main"
 soc-dashboard = "soc_core.dashboard.app:main"
 soc-sigma = "soc_core.detect.cli:main"
 
+[tool.setuptools.dynamic]
+version = {attr = "soc_core.version.__version__"}
+
 [tool.setuptools.packages.find]
 include = ["soc_core*"]
 
 [tool.setuptools.package-data]
-soc_core = ["store/*.sql", "dashboard/static/*"]
+# Recursive. `dashboard/static/*` does not cross a directory separator, so
+# neither the vendored Chart.js under static/vendor/ nor the built React
+# bundle under static/ui/ was packaged. A `pip install` therefore shipped a
+# dashboard with UI_BUILT false -- falling back to the legacy page, which
+# then 404s its own chart library and renders every panel blank.
+soc_core = ["store/*.sql", "dashboard/static/**/*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# honeypot/tests too: they were never collected, so CI and preflight passed
+# without ever running the honeypot's own abuse tests.
+testpaths = ["tests", "honeypot/tests"]

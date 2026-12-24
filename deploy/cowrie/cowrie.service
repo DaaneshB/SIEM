@@ -1,0 +1,68 @@
+[Unit]
+Description=Cowrie SSH and Telnet honeypot
+After=network-online.target
+Wants=network-online.target
+# Without its own disk it must not run: it would fill the system disk.
+RequiresMountsFor=/var/log/cowrie
+StartLimitIntervalSec=0
+
+[Service]
+User=cowrie
+Group=cowrie
+Slice=sensors.slice
+WorkingDirectory=/var/log/cowrie/state
+Environment=TZ=UTC PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/cowrie/current/bin/twistd --umask=0027 -n --pidfile= \
+    --logger cowrie.python.logfile.stdoutLogger cowrie
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=200
+
+# An attacker who breaks out of the fake shell gets a user that can listen on
+# these ports, write to this one disk, and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/cowrie
+NoExecPaths=/var/log/cowrie /dev/shm
+ProtectHome=yes
+# Its own small /tmp in memory, not a folder on the system disk.
+TemporaryFileSystem=/tmp:size=64M,mode=1777,noexec /var/tmp:size=64M,mode=1777,noexec
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# No name lookups or service calls through a local socket: the firewall
+# cannot see those.
+# It may listen on its own ports only, not take over the admin SSH port.
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:22
+SocketBindAllow=ipv4:tcp:23
+SocketBindAllow=ipv4:tcp:2323
+InaccessiblePaths=-/run/dbus -/run/systemd/resolve
+UMask=0027
+
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=256
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

@@ -83,6 +83,11 @@ FIELD_MAP: dict[str, Callable[[dict[str, Any]], Any]] = {
     "src_ip": lambda e: (e.get("src_endpoint") or {}).get("ip") or "",
     "dst_port": lambda e: (e.get("dst_endpoint") or {}).get("port"),
     "rule_name": lambda e: ((e.get("finding_info") or {}).get("analytic") or {}).get("name") or "",
+    #: The command typed into the honeypot's fake shell. Sigma's own name for
+    #: a process command line.
+    "CommandLine": lambda e: (
+        ((e.get("evidences") or [{}])[0].get("process") or {}).get("cmd_line")
+    ),
     "payload": lambda e: (
         ((e.get("evidences") or [{}])[0].get("data") or {}).get("payload")
         or e.get("raw_data")
@@ -280,7 +285,14 @@ def evaluate_condition(condition: str, results: dict[str, bool]) -> bool:
 # ---------------------------------------------------------------------------
 
 def matches(rule: SigmaRule, event: dict[str, Any]) -> bool:
-    """True if a rule fires on one OCSF event."""
+    """True if a rule fires on one OCSF event.
+
+    An aggregate-only threshold rule (kind: threshold, no keywords) never
+    fires on a single event: its detection block only says what the rule is
+    about, and the count is evaluated over the store by soc-sigma thresholds.
+    """
+    if rule.custom.get("kind") == "threshold" and not rule.is_keyword_rule:
+        return False
     results = {
         name: _match_selection(event, selection)
         for name, selection in rule.detection.items()
@@ -320,6 +332,7 @@ def match_text(rule: SigmaRule, text: str) -> bool:
     path = rest.split(" ")[0] if rest else ""
     synthetic = {
         "raw_data": text,
+        "evidences": [{"process": {"cmd_line": text}}],
         "http_request": {
             "http_method": method if method.isupper() and method.isalpha() else "",
             "url": {"path": path or text},

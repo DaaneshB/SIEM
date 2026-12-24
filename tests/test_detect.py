@@ -208,8 +208,70 @@ def test_every_compiled_name_classifies(rules):
 def test_compiled_entries_match_the_ips_rules_json_shape(rules):
     entries = json.loads(render_ips_json(rules)[0])
     for entry in entries:
-        assert set(entry) == {"name", "pattern", "ports"}
+        assert set(entry) == {"name", "pattern", "ports", "action", "severity", "rule_id"}
         assert entry["pattern"] and isinstance(entry["ports"], list) and entry["ports"]
+        assert entry["action"] in ("block", "alert")
+
+
+def test_experimental_rules_compile_alert_only_and_stable_ones_may_block(rules):
+    """A rule that has not earned `stable` must not be able to firewall an
+    address; an explicit x-soc-platform.action wins over the status."""
+    entries = json.loads(render_ips_json(rules)[0])
+    status = {r.id: r.status for r in rules}
+    explicit = {r.id: r.custom.get("action") for r in rules}
+    by_pattern = {r.id: r.pattern_actions for r in rules}
+    for entry in entries:
+        want = by_pattern[entry["rule_id"]].get(entry["pattern"]) or explicit[entry["rule_id"]] or (
+            "alert" if status[entry["rule_id"]] == "experimental" else "block")
+        assert entry["action"] == want, entry["name"]
+    assert any(e["action"] == "alert" for e in entries)
+    assert any(e["action"] == "block" for e in entries)
+
+
+def test_ips_rules_stay_off_ports_whose_traffic_is_encrypted(rules):
+    """On 443 a keyword can only match ciphertext, by accident. A normal
+    upload to an HTTPS port used to get its sender blocked that way."""
+    entries = json.loads(render_ips_json(rules)[0])
+    for entry in entries:
+        assert not set(entry["ports"]) & {443, 636, 8443}, entry["name"]
+        if 22 in entry["ports"]:
+            assert entry["pattern"].startswith("SSH-"), entry["name"]
+    assert any(22 in e["ports"] for e in entries), "the SSH banner is clear text"
+    # The rules themselves keep the ports: the SIEM sees decrypted requests.
+    assert any(443 in r.ports for r in rules)
+
+
+def test_patterns_that_occur_by_chance_never_block(rules):
+    entries = json.loads(render_ips_json(rules)[0])
+    for entry in entries:
+        if len(entry["pattern"]) <= 3:
+            assert entry["action"] == "alert", entry["pattern"]
+
+
+@pytest.mark.parametrize("actions", [{"dup": "drop"}, {"not a keyword": "alert"}])
+def test_a_bad_pattern_action_is_a_validation_problem(actions):
+    from soc_core.detect.validate import validate_rules
+    rule = parse_rule(_minimal(detection={"keywords": ["dup"], "condition": "keywords"},
+                               **{"x-soc-platform": {"ports": [80], "pattern_actions": actions}}))
+    assert [p for p in validate_rules([rule]) if p.kind == "action"]
+
+
+def test_a_rule_on_encrypted_ports_only_is_reported_not_dropped():
+    rule = parse_rule(_minimal(detection={"keywords": ["dup"], "condition": "keywords"},
+                               **{"x-soc-platform": {"ports": [443]}}))
+    entries, skipped = compile_ips([rule])
+    assert entries == [] and any("encrypted" in note for note in skipped)
+
+
+def test_an_invalid_action_is_a_validation_problem(rules):
+    from soc_core.detect.validate import validate_rules
+    rule = next(r for r in rules if r.is_keyword_rule)
+    rule.custom["action"] = "drop"
+    try:
+        problems = [p for p in validate_rules([rule]) if p.kind == "action"]
+    finally:
+        rule.custom.pop("action")
+    assert problems
 
 
 def test_ips_backend_reports_field_bound_rules_rather_than_dropping_them(rules):
@@ -325,3 +387,139 @@ def test_the_emit_path_produces_a_backtestable_corpus(rules, tmp_path):
     assert {"Web Shell Upload or Invocation",
             "Public Application Exploitation",
             "Brute Force Indicator"} <= fired
+
+
+# --- vector quality -------------------------------------------------------
+#
+# A positive vector that contains its own rule's keyword as a literal
+# substring tests that a substring matcher finds a substring. 51 of 56
+# vectors were in that state when this was first measured, which is why
+# `soc-sigma test` could report 56 green assertions while the rule set
+# scored 18.6% false positives on traffic it had not been tuned against.
+
+def _all_rules():
+    """The shipped rule set, from the repository's own rules directory."""
+    from pathlib import Path
+    from soc_core.detect.sigma import load_rules as _load
+    return _load(Path(__file__).resolve().parents[1] / "rules")
+
+
+def _tautology_ratio():
+    """Fraction of positive vectors that literally contain a rule keyword."""
+    rules = _all_rules()
+    total = tautological = 0
+    offenders = []
+    for rule in rules:
+        keywords = [k.casefold() for k in (getattr(rule, "keywords", None) or [])]
+        if not keywords:
+            continue  # field-bound rules are matched differently
+        for vector in rule.custom.get("tests", {}).get("positive", []):
+            total += 1
+            low = vector.casefold()
+            if any(k in low for k in keywords):
+                tautological += 1
+                offenders.append((rule.title, vector))
+    return total, tautological, offenders
+
+
+def test_the_positive_vectors_are_not_all_tautological():
+    """Caps how much of the positive suite can be self-echoing.
+
+    Not zero, deliberately: for a literal-matching engine, *some* vectors
+    that contain the literal are the correct test of the compiled output,
+    and demanding zero would push the suite into contrivance. What is not
+    acceptable is a suite that is almost entirely self-echoing, because such
+    a suite stays green through any amount of false-positive damage.
+
+    The budget ratchets down as encoded, obfuscated and split-parameter
+    vectors are added. Lower it when the number drops; never raise it.
+    """
+    total, tautological, offenders = _tautology_ratio()
+    assert total > 0, "no keyword-rule positive vectors found"
+    ratio = tautological / total
+    assert ratio <= 0.90, (
+        f"{tautological}/{total} = {ratio:.0%} of positive vectors merely echo "
+        f"their own rule's keyword; budget is 90%. Add vectors that exercise "
+        f"normalisation (encoding, case, parameter splitting) rather than the "
+        f"matcher.\nExamples: {offenders[:3]}"
+    )
+
+
+def test_every_keyword_rule_has_at_least_one_non_tautological_positive():
+    """Per-rule, not just in aggregate.
+
+    An aggregate budget can be met while individual rules are tested
+    entirely by echo. Each rule needs at least one vector that reaches it
+    through normalisation rather than by containing the literal.
+    """
+    thin = []
+    for rule in _all_rules():
+        keywords = [k.casefold() for k in (getattr(rule, "keywords", None) or [])]
+        positives = rule.custom.get("tests", {}).get("positive", [])
+        if not keywords or not positives:
+            continue
+        if all(any(k in v.casefold() for k in keywords) for v in positives):
+            thin.append(rule.title)
+    assert not thin, (
+        "every positive vector for these rules contains the keyword verbatim, "
+        "so nothing tests normalisation: " + ", ".join(sorted(thin))
+    )
+
+
+# --- review finding 3: an installed soc_core has its rules ------------------
+
+def test_an_empty_rules_directory_is_an_error_not_an_empty_set(tmp_path):
+    """rglob on a missing or empty directory returns nothing, so an install
+    without its rules used to classify everything as benign, silently."""
+    import pytest
+    from soc_core.detect.sigma import SigmaError, load_rules
+
+    with pytest.raises(SigmaError):
+        load_rules(tmp_path)
+    with pytest.raises(SigmaError):
+        load_rules(tmp_path / "missing")
+
+
+def test_the_rules_directory_can_be_named(monkeypatch, tmp_path):
+    import importlib
+
+    import soc_core.detect.sigma as sigma
+
+    monkeypatch.setenv("SOC_RULES_DIR", str(tmp_path))
+    assert sigma._default_rules_dir() == tmp_path
+    monkeypatch.delenv("SOC_RULES_DIR")
+    importlib.reload(sigma)
+
+
+def test_the_wheel_ships_the_rules(tmp_path):
+    """Build the wheel and look inside: setup.py must copy rules/ in."""
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    import pytest
+
+    import shutil
+
+    root = Path(__file__).resolve().parents[1]
+    # Built from a copy, so the checkout gets no build/ or egg-info litter.
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("pyproject.toml", "setup.py", "LICENSE"):
+        shutil.copy2(root / name, src / name)
+    for name in ("soc_core", "rules"):
+        shutil.copytree(root / name, src / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(tmp_path), str(src)],
+        capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0 and "No matching distribution found" in proc.stderr:
+        pytest.skip("offline: pip could not fetch the build requirements")
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    wheel = next(tmp_path.glob("soc_core-*.whl"))
+    names = zipfile.ZipFile(wheel).namelist()
+    shipped = {n for n in names if n.startswith("soc_core/rules/") and n.endswith(".yml")}
+    expected = {f"soc_core/rules/{p.relative_to(root / 'rules').as_posix()}"
+                for p in (root / "rules").rglob("*.yml")}
+    assert shipped == expected

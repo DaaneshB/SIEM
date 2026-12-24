@@ -24,7 +24,14 @@ detection:
     - "'--"
     - "WAITFOR DELAY"
     - "; DROP TABLE"
-    - "sleep("
+    # Operator-qualified, for the same reason as system( above: bare
+    # "sleep(" matched an API reference anchor, /docs/api/reference#sleep(ms).
+    # A time-based injection arrives attached to a boolean or a statement
+    # separator.
+    - "or sleep("
+    - "and sleep("
+    - ";sleep("
+    - "||sleep("
     - "benchmark("
   condition: keywords
 falsepositives:
@@ -37,6 +44,9 @@ tags:
 x-soc-platform:
   attack_class: sqli
   ports: [80, 8080, 443, 3306, 5432]
+  # Three bytes: see rules/cmd_injection.yml.
+  pattern_actions:
+    "'--": alert
   legacy_rule_names:
     "union select": "SQL Injection (Union Based)"
     "' OR '1'='1": "SQL Injection (Boolean Blind)"

@@ -15,14 +15,20 @@ detection:
     - "file://"
     - "data://text/plain"
     - "expect://"
-    # Scoped to the parameter names actually used for inclusion, rather than a
-    # bare "=http://" -- that matched every OAuth redirect_uri on the internet.
-    - "page=http"
-    - "file=http"
-    - "include=http"
-    - "template=http"
-    - "path=http"
-    - "doc=http"
+    # The "<param>=http" family is REMOVED. Narrowing "=http://" to named
+    # parameters was an improvement that did not go far enough: passing an
+    # absolute URL in `path=`, `doc=`, `page=` or `file=` is the documented,
+    # normal interface of every image proxy, link-preview service and
+    # content unfurler (imgproxy, Cloudinary fetch, the Next.js image
+    # optimiser, oEmbed). Measured at 69 false positives on 1,800 held-out
+    # requests.
+    #
+    # Nothing distinguishes a benign proxy fetch from a malicious one *in the
+    # request string* -- the difference is whether the destination host is
+    # attacker-controlled, which is a reputation question this matcher has no
+    # access to. A literal pattern cannot express it, so the honest move is
+    # to stop claiming it can. The scheme handlers above remain: php://,
+    # expect:// and data:// in a URL have no benign interpretation.
   condition: keywords
 falsepositives:
   - Applications with a legitimate ?page= or ?doc= parameter that accepts an
@@ -38,9 +44,13 @@ x-soc-platform:
   legacy_rule_names: {}
   tests:
     positive:
+      # Reaches the rule through normalize_request() rather than by
+      # containing the keyword, so it exercises the decoder and not
+      # the substring matcher. See the tautology guard in
+      # tests/test_detect.py.
+      - "GET /view?src=php%3A%2F%2Ffilter%2Fconvert.base64-encode HTTP/1.1"
       - "GET /index.php?page=php://filter/convert.base64-encode/resource=index HTTP/1.1"
       - "GET /load?f=file:///etc/hosts HTTP/1.1"
-      - "GET /index.php?page=http://198.51.100.5/payload.txt HTTP/1.1"
       - "GET /i?p=data://text/plain,hello HTTP/1.1"
     negative:
       - "GET /index.html HTTP/1.1"

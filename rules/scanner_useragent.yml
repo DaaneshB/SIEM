@@ -24,7 +24,10 @@ detection:
       - "gobuster"
       - "wpscan"
       - "masscan"
-      - "hydra"
+      # Parenthesised, as Hydra's HTTP module actually presents it
+      # ("Mozilla/5.0 (Hydra)"). The bare token also matches Ory Hydra, a
+      # production OAuth2 server -- see rules/brute_force.yml.
+      - "(hydra)"
       - "feroxbuster"
       - "ffuf"
   condition: selection

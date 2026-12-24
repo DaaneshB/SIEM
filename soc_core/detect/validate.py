@@ -60,6 +60,18 @@ def validate_rules(rules: Iterable[SigmaRule]) -> list[Problem]:
             problems.append(Problem(name, "duplicate", "two rules share this title"))
         seen_titles.add(name)
 
+        action = rule.custom.get("action")
+        if action is not None and action not in ("block", "alert"):
+            problems.append(Problem(name, "action",
+                                    f"x-soc-platform.action must be block or alert, not {action!r}"))
+        for pattern, wanted in rule.pattern_actions.items():
+            if wanted not in ("block", "alert"):
+                problems.append(Problem(name, "action",
+                                        f"pattern_actions[{pattern!r}] must be block or alert, not {wanted!r}"))
+            if pattern not in rule.keywords:
+                problems.append(Problem(name, "action",
+                                        f"pattern_actions names {pattern!r}, which is not one of the rule's keywords"))
+
         if not rule.technique_uid:
             problems.append(Problem(name, "attack", "no attack.tNNNN tag"))
         if not rule.tactic_uid:
@@ -118,6 +130,18 @@ def validate_rules(rules: Iterable[SigmaRule]) -> list[Problem]:
             ))
 
         tests = rule.tests
+        if rule.custom.get("kind") == "threshold" and not rule.is_keyword_rule:
+            # An aggregate-only threshold rule matches no single line, so line
+            # vectors cannot test it. Its threshold block must parse, and its
+            # behaviour is pinned by a store-backed test instead
+            # (tests/test_threshold_scope.py).
+            from soc_core.detect.threshold import ThresholdSpec  # noqa: PLC0415
+            try:
+                if ThresholdSpec.from_rule(rule) is None:
+                    problems.append(Problem(name, "threshold", "kind: threshold with no threshold block"))
+            except ValueError as exc:
+                problems.append(Problem(name, "threshold", str(exc)))
+            continue
         if len(tests["positive"]) < MIN_POSITIVES:
             problems.append(Problem(
                 name, "tests",
@@ -194,7 +218,10 @@ def coverage(rules: Iterable[SigmaRule]) -> dict:
             by_technique.setdefault(rule.technique_uid, []).append(rule.title)
 
     declared_classes = {
-        c.uid for c in taxonomy.all_classes() if c.uid != taxonomy.UNKNOWN_UID
+        c.uid for c in taxonomy.all_classes()
+        # `shell_command` is what a honeypot command is called when no rule
+        # matches it, so a rule for it cannot exist.
+        if c.uid not in (taxonomy.UNKNOWN_UID, "shell_command")
     }
     declared_techniques = {
         taxonomy.get(c).technique_uid for c in declared_classes

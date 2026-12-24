@@ -1,0 +1,102 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+  Both themes in one place. Components never name a colour -- they use the
+  semantic tokens below, so the light/dark switch is a class on <html> and
+  nothing else has to know.
+
+  "Soft" here means desaturated, not pale. Status colours in a SOC dashboard
+  carry meaning, and a washed-out critical is worse than an ugly one; these
+  are muted enough to sit calmly on a page you stare at for hours, and
+  separated enough that severity reads at a glance.
+*/
+@layer base {
+  :root {
+    --bg: 248 249 251;
+    --surface: 255 255 255;
+    --raised: 244 246 249;
+    --line: 226 230 237;
+    --ink: 24 31 42;
+    --muted: 94 105 122;
+    --faint: 142 152 168;
+    --accent: 59 110 190;
+    --ok: 46 134 104;
+    --warn: 183 128 30;
+    --danger: 193 76 58;
+    --critical: 158 48 60;
+  }
+
+  .dark {
+    --bg: 15 18 24;
+    --surface: 22 26 34;
+    --raised: 29 34 44;
+    --line: 44 52 66;
+    --ink: 226 232 240;
+    --muted: 148 160 178;
+    --faint: 103 115 134;
+    --accent: 106 160 240;
+    --ok: 86 184 148;
+    --warn: 222 170 74;
+    --danger: 227 118 98;
+    --critical: 232 106 120;
+  }
+
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-bg text-ink antialiased;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 14px;
+  }
+  /* A scrollbar that does not fight the theme. */
+  * { scrollbar-width: thin; scrollbar-color: rgb(var(--line)) transparent; }
+  *::-webkit-scrollbar { width: 10px; height: 10px; }
+  *::-webkit-scrollbar-thumb {
+    background: rgb(var(--line)); border-radius: 6px;
+    border: 3px solid transparent; background-clip: content-box;
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-surface border border-line rounded-xl;
+  }
+  .card-head {
+    @apply flex items-center justify-between px-4 py-3 border-b border-line;
+  }
+  .card-title {
+    @apply text-[13px] font-medium text-ink;
+  }
+  .stat {
+    @apply text-[26px] font-medium tabular-nums leading-none text-ink;
+  }
+  .label {
+    @apply text-xxs uppercase tracking-wide text-faint;
+  }
+  .pill {
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xxs font-medium;
+  }
+  .rail-item {
+    @apply flex items-center justify-center w-10 h-10 rounded-lg text-faint
+           hover:text-ink hover:bg-raised transition-colors;
+  }
+  .rail-item-active {
+    @apply bg-raised text-accent;
+  }
+  .nav-item {
+    @apply flex items-center gap-2 px-3 py-1.5 rounded-lg text-[13px]
+           text-muted hover:text-ink hover:bg-raised transition-colors
+           cursor-pointer w-full text-left;
+  }
+  .nav-item-active {
+    @apply bg-raised text-ink font-medium;
+  }
+  .input {
+    @apply bg-raised border border-line rounded-lg px-2.5 py-1.5 text-[13px]
+           text-ink placeholder:text-faint outline-none
+           focus:border-accent/60 min-w-[140px];
+  }
+  .td { @apply px-3 py-2 border-b border-line/60 text-[13px]; }
+  .th-cell { @apply px-3 py-2 text-left label border-b border-line; }
+}

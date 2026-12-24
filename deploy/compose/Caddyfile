@@ -1,0 +1,20 @@
+# Browser access to the containerised dashboard, on loopback only.
+#
+# The dashboard requires a bearer token off loopback, and a browser cannot
+# attach one to its own fetch calls (EventSource cannot send headers at all),
+# so the React UI never worked against the container. This proxy adds the
+# header on the way through. It is published on 127.0.0.1 only: anyone who
+# can reach it is already on this machine, which is the same trust the
+# dashboard gives a loopback request when it runs on the host.
+{
+	admin off
+	auto_https off
+}
+
+:5101 {
+	reverse_proxy dashboard:5100 {
+		header_up Authorization "Bearer {$SOC_DASHBOARD_TOKEN}"
+		# /api/stream is server-sent events: deliver each one as it comes.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,159 @@
+/**
+ * Every call the UI makes to Flask, in one file.
+ *
+ * Same-origin throughout: Vite proxies /api to Flask in development, and in
+ * production Flask serves the built bundle, so there is no base URL to
+ * configure and no CORS to arrange.
+ */
+
+export interface Stats {
+  total_events: number;
+  total_alerts: number;
+  first_event_ms: number | null;
+  last_event_ms: number | null;
+  by_source: Record<string, number>;
+  by_attack_class: Record<string, number>;
+  by_technique: Record<string, number>;
+  by_severity: Record<string, number>;
+  by_class: Record<string, number>;
+  top_sources: { src_ip: string; events: number; alerts: number }[];
+  top_paths?: { path: string; requests: number; alerts: number }[];
+  bucket_seconds?: number;
+  timeline?: { bucket_ms: number; total: number; alerts: number }[];
+}
+
+export interface EventRow {
+  uid: string;
+  time_ms: number;
+  source: string;
+  src_ip: string | null;
+  dst_port: number | null;
+  attack_class: string | null;
+  technique_uid: string | null;
+  severity_id: number;
+  class_name: string;
+  class_uid: number;
+  is_alert: boolean;
+  action?: string;
+  disposition?: string;
+  rule_name?: string | null;
+  http_method?: string | null;
+  http_path?: string | null;
+  http_status?: number | null;
+  message?: string;
+}
+
+export interface Correlation {
+  src_ip: string;
+  sensors: number;
+  sources: string[];
+  attack_classes: string[];
+  events: number;
+  alerts: number;
+  first_ms: number;
+  last_ms: number;
+}
+
+export interface SensorHealth {
+  sensor: string;
+  status: "healthy" | "degraded" | "stale" | "unknown" | "down" | "unreachable" | "quiet";
+  last_event_ms: number | null;
+  last_ops_ms: number | null;
+  silent_seconds: number | null;
+  events: number;
+  alerts: number;
+  errors: number;
+  block_failures: number;
+  packet_drops?: number;
+  restarts: number;
+}
+
+export interface MatrixCell {
+  tactic_uid: string | null;
+  technique_uid: string | null;
+  attack_class: string | null;
+  n: number;
+  alerts: number;
+  max_sev: number;
+}
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+async function get<T>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+  const url = new URL(path, window.location.origin);
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
+  }
+  const response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
+  if (!response.ok) {
+    // The API returns {"error": "..."} with a 400 for a value it will not
+    // guess at. Surfacing that text beats "request failed".
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const body = await response.json();
+      if (body?.error) detail = body.error;
+    } catch {
+      /* a non-JSON error body is not worth a second failure */
+    }
+    throw new ApiError(detail, response.status);
+  }
+  return response.json() as Promise<T>;
+}
+
+export type Filters = {
+  source?: string;
+  attack_class?: string;
+  min_severity?: number;
+  window?: number;
+  src_ip?: string;
+};
+
+export const api = {
+  stats: (f: Filters = {}) => get<Stats>("/api/stats", f),
+  events: (f: Filters & { limit?: number; offset?: number } = {}) =>
+    get<EventRow[]>("/api/events", { limit: 100, ...f }),
+  event: (uid: string) => get<Record<string, unknown>>(`/api/event/${encodeURIComponent(uid)}`),
+  correlations: () => get<Correlation[] | { correlations: Correlation[] }>("/api/correlations"),
+  attackMatrix: () => get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix"),
+  health: () => get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health"),
+  ops: (f: { limit?: number } = {}) => get<unknown[]>("/api/ops", f),
+  filters: () => get<Record<string, string[]>>("/api/filters"),
+};
+
+/** Server-sent events, with the reconnect the dashboard needs overnight. */
+export function subscribe(onEvent: (row: EventRow) => void): () => void {
+  let source: EventSource | null = null;
+  let stopped = false;
+  let retry = 1000;
+
+  const connect = () => {
+    if (stopped) return;
+    source = new EventSource("/api/stream");
+    source.onmessage = (message) => {
+      retry = 1000;
+      try {
+        onEvent(JSON.parse(message.data) as EventRow);
+      } catch {
+        /* a malformed frame must not kill the stream */
+      }
+    };
+    source.onerror = () => {
+      source?.close();
+      if (stopped) return;
+      // Backoff, capped. A dashboard left open overnight against a
+      // restarted collector should reconnect, not hammer it.
+      setTimeout(connect, retry);
+      retry = Math.min(retry * 2, 30000);
+    };
+  };
+
+  connect();
+  return () => {
+    stopped = true;
+    source?.close();
+  };
+}

@@ -111,12 +111,16 @@ impl Matcher {
         } else {
             Some(
                 AhoCorasickBuilder::new()
-                    // LeftmostFirst so the reported hit is deterministic and
-                    // matches the Python side, which returns the pattern
-                    // ending earliest. Standard would report by automaton
-                    // state order, which is an implementation detail and would
-                    // make the two languages disagree on *which* rule fired.
-                    .match_kind(MatchKind::LeftmostFirst)
+                    // Standard, scanned with find_overlapping_iter below. A
+                    // leftmost (non-overlapping) scan consumes the text it
+                    // matched, so a keyword from one rule could hide an
+                    // overlapping keyword from another -- `../../etc/passwd`
+                    // reported path traversal and silently dropped the
+                    // credential rule's `/etc/passwd`. The parity harness
+                    // caught it the first time socd actually ran. Overlapping
+                    // matches are reported in order of end position, which is
+                    // the Python side's "pattern ending earliest" ordering.
+                    .match_kind(MatchKind::Standard)
                     .ascii_case_insensitive(false) // already folded, both sides
                     .build(&patterns)?,
             )
@@ -153,7 +157,7 @@ impl Matcher {
 
         if let Some(automaton) = &self.automaton {
             let haystack = request.searchable();
-            for found in automaton.find_iter(&haystack) {
+            for found in automaton.find_overlapping_iter(&haystack) {
                 let (rule_index, keyword) = &self.pattern_owners[found.pattern().as_usize()];
                 if fired[*rule_index] {
                     continue;
@@ -243,9 +247,7 @@ impl Matcher {
         let method = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("");
         let path = rest.split(' ').next().unwrap_or("");
-        let method = if !method.is_empty()
-            && method.chars().all(|c| c.is_ascii_uppercase())
-        {
+        let method = if !method.is_empty() && method.chars().all(|c| c.is_ascii_uppercase()) {
             method
         } else {
             ""
@@ -325,6 +327,28 @@ mod tests {
         let matcher = Matcher::build(&pack(SQLI)).unwrap();
         let hits = matcher.matches_text("GET /?a=union select&b=' or '1'='1 HTTP/1.1");
         assert_eq!(hits.len(), 1, "two patterns, one rule, one hit");
+    }
+
+    #[test]
+    fn overlapping_keywords_from_two_rules_both_fire() {
+        // `../../` belongs to one rule, `/etc/passwd` to another, and they
+        // share the slash between them. A non-overlapping scan reported only
+        // the first.
+        let matcher = Matcher::build(&pack(
+            r#"{
+          "version": 1, "rules": [
+            {"id": "t", "title": "Traversal", "attack_class": "path_traversal",
+             "severity_id": 4, "ports": [], "keywords": ["../../"]},
+            {"id": "c", "title": "Credential", "attack_class": "credential_access",
+             "severity_id": 4, "ports": [], "keywords": ["/etc/passwd"]}
+          ]
+        }"#,
+        ))
+        .unwrap();
+        let hits = matcher.matches_text("GET /ftp/../../etc/passwd HTTP/1.1");
+        let mut classes: Vec<&str> = hits.iter().map(|h| h.attack_class.as_str()).collect();
+        classes.sort();
+        assert_eq!(classes, vec!["credential_access", "path_traversal"]);
     }
 
     #[test]

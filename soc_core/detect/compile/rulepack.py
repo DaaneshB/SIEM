@@ -85,15 +85,29 @@ def compile_rulepack(rules: Iterable[SigmaRule]) -> tuple[dict[str, Any], list[s
     notes: list[str] = []
 
     for rule in rules:
+        if rule.custom.get("kind") == "command":
+            notes.append(f"{rule.title}: honeypot shell command rule -- runs in "
+                         f"soc_core.mappers.cowrie, socd never sees shell commands")
+            continue
         cls = taxonomy.get(rule.attack_class)
         selections, unsupported = _field_selections(rule)
-        notes.extend(unsupported)
+        # A gap socd cannot close, accepted and recorded in the rule itself
+        # (x-soc-platform.sensor_gaps). Anything else unsupported fails the
+        # compile: a rule that exists in source and is absent from the
+        # collector looks fine on every dashboard.
+        accepted = "socd" in (rule.custom.get("sensor_gaps") or [])
+        prefix = "accepted gap: " if accepted else "UNSUPPORTED: "
+        notes.extend(prefix + note for note in unsupported)
 
         kind = rule.custom.get("kind", "match")
         threshold = rule.custom.get("threshold")
 
         if kind == "threshold" and not threshold:
             notes.append(f"{rule.title}: kind=threshold but no threshold block")
+            continue
+        if kind == "threshold" and not rule.is_keyword_rule:
+            notes.append(f"{rule.title}: aggregate-only threshold rule, nothing for "
+                         f"a per-line matcher to do -- runs in soc-sigma thresholds")
             continue
 
         entry: dict[str, Any] = {
@@ -122,7 +136,7 @@ def compile_rulepack(rules: Iterable[SigmaRule]) -> tuple[dict[str, Any], list[s
 
         if kind == "match" and not entry["keywords"] and not selections:
             notes.append(
-                f"{rule.title}: nothing for the matcher to do -- no keywords "
+                f"{prefix}{rule.title}: nothing for the matcher to do -- no keywords "
                 f"and no supported field selections"
             )
             continue
@@ -142,6 +156,7 @@ def compile_rulepack(rules: Iterable[SigmaRule]) -> tuple[dict[str, Any], list[s
             }
             for c in taxonomy.all_classes()
         },
+        "label_aliases": taxonomy.label_aliases(),
         "rules": packed,
     }
     return pack, notes

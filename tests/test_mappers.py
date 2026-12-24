@@ -1,6 +1,7 @@
 """Mapper tests: real log lines from both projects in, valid OCSF out."""
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -224,3 +225,116 @@ def test_mapper_falls_back_when_the_rule_set_is_unavailable(monkeypatch):
     )
     assert labctl.classify(event) == "SQL Injection"
     labctl.reset_rule_cache()
+
+
+def test_an_unparseable_timestamp_is_dropped_not_stamped_with_zero():
+    """One bad line used to poison the whole time axis.
+
+    It fell back to epoch 0, putting the event in January 1970, which made
+    the store's span 56 years, which made `auto_bucket_seconds` jump from 1
+    second to 86,400 -- so the timeline chart collapsed to daily bars for
+    *every* event in the store, and the event itself was invisible to any
+    windowed query. `parse_line`'s comment promised to mark such a time as
+    "an assumption, not a fact", and nothing marked it.
+    """
+    from soc_core.mappers import labctl as labctl_mapper
+
+    bad = ('203.0.113.9 - - [not-a-timestamp] "GET /b HTTP/1.1" 200 10 '
+           '"-" "curl/8"')
+    assert labctl_mapper.map_line(bad, target="t") is None
+
+    good = ('203.0.113.9 - - [09/Dec/2026:19:00:01 +0000] "GET /a HTTP/1.1" '
+            '200 10 "-" "curl/8"')
+    event = labctl_mapper.map_line(good, target="t")
+    assert event is not None and event["time"] > 0
+
+
+def test_a_dropped_timestamp_does_not_move_the_bucket_ladder(tmp_path):
+    """The symptom, asserted end to end rather than at the mapper."""
+    from soc_core.mappers import labctl as labctl_mapper
+    from soc_core.store import EventStore
+
+    good = ('203.0.113.9 - - [09/Dec/2026:19:00:0{} +0000] "GET /p{} '
+            'HTTP/1.1" 200 1{} "-" "curl/8"\n')
+    lines = [good.format(i % 10, i, i) for i in range(5)]
+    lines.append('203.0.113.9 - - [not-a-timestamp] "GET /b HTTP/1.1" 200 10 '
+                 '"-" "curl/8"\n')
+    log = tmp_path / "access.log"
+    log.write_text("".join(lines), encoding="utf-8")
+
+    with EventStore(str(tmp_path / "bucket.db")) as store:
+        store.insert_many(labctl_mapper.map_file(str(log), target="t"))
+        assert store.auto_bucket_seconds() < 3600, (
+            "one unparseable line must not widen the span to decades")
+
+
+def test_a_dropped_packet_warning_reaches_the_ops_table():
+    """WARNING was in neither mapper, and it has exactly one producer:
+    the sniffer's packet-queue-full line. So a sensor shedding packets --
+    inspecting less traffic than arrives -- reported status: healthy."""
+    from soc_core.mappers import ops as ops_mapper
+
+    line = ("[2026-12-10 03:00:00.000] [WARNING] Packet queue full -- "
+            "dropped 4812 packet(s) in the last 5s (9001 total); the sensor "
+            "is inspecting less traffic than is arriving")
+    record = ops_mapper.map_line(line)
+    assert record is not None, "WARNING fell through both mappers"
+    assert record["kind"] == "packet_drop"
+    assert record["level"] == "WARNING"
+
+
+def _ipsd(level: str, message: str) -> str:
+    return f"[2026-12-23 03:00:00.000] [{level}] {message}"
+
+
+def test_ipsd_health_and_loss_lines_get_their_own_kinds():
+    """The health line names a mode and packets not inspected. Read as a
+    startup it would count a restart every minute, and as a loss it would
+    mark a healthy sensor degraded for good."""
+    from soc_core.mappers import ops as ops_mapper
+
+    health = ("Health: {}; mode alert on eth0; rules 112 (af6c5a70cf83d440); captured 9, "
+              "inspected 4, empty 5, other 0, waiting 0; not inspected: kernel 0, queue 0, "
+              "panics 0, fragments 0, unparsed 0; alerts written 1, folded 0, untold 0; log "
+              "lines lost 0; SIEM dropped 0; blocked 0; up 60s")
+    lost = "NOT INSPECTED: 12 packet(s) (since the start: kernel 0, queue 12, panics 0)"
+    for level, message, kind in (
+            ("INFO", health.format("ok"), "health"),
+            ("WARNING", health.format("12 packet(s) not inspected"), "health"),
+            ("WARNING", lost, "packet_drop"),
+            ("ERROR", "Log file is at its limit of 512 MB; alerts are not written until it is "
+                      "rotated", "log_write_failure"),
+            ("INFO", "Mode: alert | Threshold: 5 hits in 60s | Workers: 1", "startup")):
+        record = ops_mapper.map_line(_ipsd(level, message))
+        assert record is not None and record["kind"] == kind, message
+
+
+def test_ipsd_firewall_lines_get_their_own_kinds():
+    """A failed block degrades the sensor; the rest is not a failure of it."""
+    from soc_core.mappers import ops as ops_mapper
+
+    for level, message, kind in (
+            ("ERROR", "Failed to block IP: 192.0.2.9: nft: Error: Operation not permitted",
+             "block_failure"),
+            ("WARNING", "Block queue full; dropped 1 block request(s) so far", "block_failure"),
+            ("ERROR", "The firewall could not be checked: nft: timed out", "error"),
+            ("WARNING", "Firewall repaired: ipsd's nftables table was missing or changed; it is "
+                        "back with 3 ban(s)", "warning"),
+            ("INFO", "Firewall: nftables table inet ipsd is in place, 3 ban(s) carried over",
+             "info"),
+            ("INFO", "2 ban(s) were removed by hand and can be made again", "info"),
+            ("INFO", "Not blocking 192.0.2.9: no completed TCP connection (possible spoofed "
+                     "source)", "info")):
+        record = ops_mapper.map_line(_ipsd(level, message))
+        assert record is not None and record["kind"] == kind, message
+
+
+def test_a_folded_ipsd_alert_is_a_finding_like_any_other():
+    line = _ipsd("ALERT", "Detected SQL Injection (Union Based) from 192.0.2.9:80, 990 more since "
+                          "the last line | SRC_IP: 192.0.2.9 | ATTACK: SQL Injection (Union Based)"
+                          " | PORT: 80")
+    event = ips.map_line(line)
+    assert event is not None
+    text = json.dumps(event)
+    assert "192.0.2.9" in text and "990 more" in text
+

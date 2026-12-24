@@ -124,7 +124,8 @@ def _sigma_rules() -> Optional[list[Any]]:
     try:
         from soc_core.detect import load_rules
 
-        _SIGMA_RULES = load_rules()
+        # Command rules read a shell command line, which no web request has.
+        _SIGMA_RULES = [r for r in load_rules() if r.custom.get("kind") != "command"]
         SIGNATURES_SOURCE = "sigma"
     except Exception:  # noqa: BLE001 - missing PyYAML or rules dir, both survivable
         _SIGMA_RULES = None
@@ -195,7 +196,24 @@ def to_ocsf(parsed: dict[str, Any], raw: str) -> dict[str, Any]:
     not overhead.
     """
     epoch = parsed.get("epoch")
-    time_ms = int((epoch if epoch is not None else 0) * 1000)
+    if epoch is None:
+        # Dropped, not stamped with zero.
+        #
+        # This used to fall back to epoch 0, and `parse_line`'s own comment
+        # promised the opposite -- "mark it so the store can show that this
+        # event's time is an assumption, not a fact". Nothing marked it.
+        #
+        # One such line put an event in January 1970, which made the store's
+        # span 56 years, which made `auto_bucket_seconds` jump from 1 second
+        # to 86,400 -- so the timeline chart collapsed to daily bars for
+        # *every* event in the store. The event itself was then invisible to
+        # any windowed query. A parse failure had become a wrong answer
+        # everywhere, with no error.
+        #
+        # Returning None drops the line; `map_file` counts what it skipped,
+        # so the loss is reported rather than silent.
+        return None
+    time_ms = int(epoch * 1000)
 
     label = parsed.get("attack") if "attack" in parsed else classify(parsed)
     attack = taxonomy.classify_labctl_label(label)

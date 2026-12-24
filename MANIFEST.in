@@ -1,0 +1,3 @@
+# setup.py copies rules/ into the wheel, so the source distribution needs it
+# too: plain `python -m build` makes the wheel from the sdist.
+graft rules

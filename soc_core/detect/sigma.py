@@ -23,6 +23,7 @@ them would be a lie the compiler can't catch.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,27 @@ except ImportError as exc:  # pragma: no cover
         "parser is not optional. `pip install soc-core[detect]`"
     ) from exc
 
-RULES_DIR = Path(__file__).resolve().parents[2] / "rules"
+def _default_rules_dir() -> Path:
+    """Where the rule set lives: $SOC_RULES_DIR, else the copy packaged into
+    soc_core/rules by setup.py, else the repository's rules/.
+
+    This used to be the repository path alone. In an installed wheel or the
+    container that directory does not exist, `rglob` on a missing directory
+    returns nothing without an error, and the labctl/honeypot mappers then
+    classified every request as benign: detection was off and nothing said
+    so. `load_rules` now refuses an empty set, and the build ships the rules.
+    """
+    env = os.environ.get("SOC_RULES_DIR")
+    if env:
+        return Path(env)
+    here = Path(__file__).resolve()
+    packaged = here.parents[1] / "rules"
+    if packaged.is_dir():
+        return packaged
+    return here.parents[2] / "rules"
+
+
+RULES_DIR = _default_rules_dir()
 
 #: Field modifiers this implementation understands.
 SUPPORTED_MODIFIERS = frozenset({"contains", "startswith", "endswith", "all", "re", "cased"})
@@ -94,6 +115,12 @@ class SigmaRule:
         return dict(self.custom.get("legacy_rule_names", {}))
 
     @property
+    def pattern_actions(self) -> dict[str, str]:
+        """Keyword -> what the IPS may do on it, where that differs from the
+        rest of the rule."""
+        return dict(self.custom.get("pattern_actions") or {})
+
+    @property
     def tests(self) -> dict[str, list[str]]:
         raw = self.custom.get("tests", {}) or {}
         return {
@@ -139,9 +166,10 @@ class SigmaRule:
 
     @property
     def compiles_to(self) -> list[str]:
-        targets = list(self.custom.get("targets", []))
-        if targets:
-            return targets
+        # Present-but-empty means "no sensor": an aggregate-only rule that
+        # runs in the store. Only an absent key falls back to the default.
+        if "targets" in self.custom:
+            return list(self.custom.get("targets") or [])
         return ["ips", "labctl"] if self.is_keyword_rule else ["labctl"]
 
 
@@ -254,7 +282,13 @@ def load_rules(directory: Optional[Path] = None) -> list[SigmaRule]:
     real changes.
     """
     directory = Path(directory) if directory else RULES_DIR
+    if not directory.is_dir():
+        raise SigmaError(f"rules directory {directory} does not exist")
     rules = [load_rule(p) for p in sorted(directory.rglob("*.yml"))]
+    if not rules:
+        # An empty rule set is a broken install, not a quiet day: every
+        # request would classify as benign.
+        raise SigmaError(f"no Sigma rules (*.yml) under {directory}")
 
     seen: dict[str, Path] = {}
     for rule in rules:

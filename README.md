@@ -30,7 +30,7 @@ taxonomy mapped to MITRE ATT&CK.
               └──────────────┬───────────────────────┘
                              ▼
                   soc_core.taxonomy
-        (11 attack classes · MITRE ATT&CK techniques)
+        (16 attack classes · MITRE ATT&CK techniques)
                              ▼
                   soc_core.store.EventStore
               (SQLite · idempotent · queryable)
@@ -66,10 +66,135 @@ missing is a broken sensor.
 
 ---
 
-## Quick start
+## Setting up
+
+Three projects live here -- this one at the root, with `IPS/` and `CLI_lab/`
+as sibling working copies -- and each gets **its own** virtual environment at
+`<project>/.venv`. Not one shared environment: they are three separate
+repositories with three separate dependency sets, and sharing one would hide
+a missing dependency in whichever project failed to declare it.
+
+One command builds all three:
+
+```powershell
+.\scripts\setup-venvs.ps1            # Windows
+```
 
 ```bash
-pip install -e ".[dev]"
+./scripts/setup-venvs.sh              # macOS / Linux
+```
+
+Both are idempotent, so re-run after changing a dependency list. `-Recreate`
+/ `--recreate` rebuilds from scratch; `-Test` / `--test` also runs each test
+suite. The script installs, then verifies by importing each project's key
+modules, so it fails loudly rather than leaving a half-built environment that
+looks fine.
+
+Then activate the one you want:
+
+| Project | Activate | Dependencies |
+|---|---|---|
+| soc-platform (root) | `.venv\Scripts\Activate.ps1` | `-e ".[dev,detect,dashboard]"` |
+| `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
+| `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
+
+`.venv/` is gitignored in all three. Two notes worth knowing: the IPS needs
+[Npcap](https://npcap.com) for *live* capture but not for its tests or
+dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
+uses `cargo`, not a venv.
+
+### Quick option: one environment, one file
+
+For running everything rather than developing it, `requirements.txt` at the
+root installs every Python dependency of all three projects into a single
+environment:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1           # macOS / Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+That one environment runs all three test suites (`pytest` from the root,
+from `IPS/` and from `CLI_lab/`). It installs third-party packages only, not
+the projects themselves, so the console scripts (`soc-ingest`, `labctl`, ...)
+come from the per-project setup above. Use the module form instead:
+`python -m soc_core.ingest` (also `.detect`, `.dashboard`) from the root,
+`python -m labctl.cli` from `CLI_lab/`. The trade-off is the one described above: a shared
+environment can hide a dependency a project forgot to declare, so the
+separate environments stay the way to develop. `tests/test_requirements.py`
+fails if any `pyproject.toml` gains a dependency that `requirements.txt`
+does not install.
+
+## How it works
+
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — five rendered diagrams and a
+worked example following one SQL-injection attempt from the wire, through the
+matcher, the OCSF document and the store, to the pixel on the dashboard.
+
+## Running the whole thing
+
+Two commands from a clean checkout:
+
+```powershell
+.\scripts\setup-venvs.ps1        # three virtual environments, once
+.\scripts\run-stack.ps1          # the platform
+```
+
+```bash
+./scripts/setup-venvs.sh
+./scripts/run-stack.sh
+```
+
+Then open **<http://127.0.0.1:5100>**. `Ctrl+C` stops everything.
+
+Six processes start, in an order that matters:
+
+| | Process | Role |
+|---|---|---|
+| 1 | `soc-ingest listen` | the collector, TCP 5140, writes the event store |
+| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard opens with history rather than empty |
+| 3 | `soc-dashboard` | HTTP 5100 |
+| 4 | `labctl watch` | CLI_lab's live push: follows the access log, pushes each request to the collector |
+| 5 | `soc-ingest tail` | the IPS log into the store |
+| 6 | two traffic simulators | one per sensor, generating the traffic |
+
+The collector goes first because the sensors push fire-and-forget: start a
+sensor before the socket is bound and those events are gone, with no error
+anywhere. Both simulators get the same seed deliberately -- they draw source
+addresses from one pool, so some addresses land on **both** sensors, which is
+what the correlation view exists to find.
+
+Useful flags: `-Fresh` / `--fresh` clears the store first, `-Rate` / `--rate`
+sets events per second per sensor, and `-NoTraffic` / `--no-traffic` starts
+just the collector and dashboard so you can drive real Docker targets
+instead:
+
+```powershell
+.\scripts\run-stack.ps1 -NoTraffic
+cd CLI_lab; .\.venv\Scripts\Activate.ps1; labctl up juice-shop
+```
+
+Afterwards the store is still there:
+
+```powershell
+.\.venv\Scripts\python.exe -m soc_core.ingest stats
+.\.venv\Scripts\python.exe -m soc_core.ingest correlate     # the payoff
+.\.venv\Scripts\python.exe -m soc_core.ingest health
+```
+
+**What is not exercised:** live packet capture. The IPS sniffer needs
+administrator rights and [Npcap](https://npcap.com), so the stack runs its
+traffic simulator writing the same log format the sniffer writes. Everything
+downstream -- the matcher, the mappers, the store, the dashboard -- is the
+production path.
+
+## Quick start
+
+With the root venv active (`pip install -e ".[dev,detect,dashboard]"` is what
+the setup script runs):
+
+```bash
 
 export SOC_IPS_LOG_TZ=UTC          # sample logs are UTC; see docs/SCHEMA.md §4
 export SOC_STORE_PATH=soc_events.db
@@ -92,8 +217,8 @@ soc-sigma thresholds --db soc_events.db          # rate-based rules
 soc-sigma falsepositives --corpus samples/benign.log
 ```
 
-The dashboard runs on **5100**, so it sits alongside either per-sensor
-dashboard (both bind 5000) rather than replacing them.
+The dashboard runs on **5100**, so it sits alongside the IPS's own dashboard
+(5000) rather than replacing it.
 
 Against your own running systems:
 
@@ -170,7 +295,7 @@ soc_core/
     base.py               shared attributes, deterministic uid, validation
     http_activity.py      class 4002 builder
     detection_finding.py  class 2004 builder
-  taxonomy.py             11 attack classes, ATT&CK map, per-project aliases
+  taxonomy.py             16 attack classes, ATT&CK map, per-project aliases
   mappers/
     ips.py                ips_events.log  -> Detection Finding
     labctl.py             access.log      -> HTTP Activity
@@ -190,7 +315,7 @@ soc_core/
 pytest                                    # 196 passed, 8 skipped
 cd socd && cargo test                     # once the crate builds
 IPS_RULES_PATH=../IPS/Configurations/rules.json pytest   # validate against live rules
-PYTHONPATH=../CLI_lab pytest              # validate against live labctl signatures
+pytest tests/test_contract.py             # both sensors still match rules/ (needs IPS/ and CLI_lab/ in here)
 ```
 
 The load-bearing ones:

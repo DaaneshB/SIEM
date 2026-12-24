@@ -1,0 +1,349 @@
+#!/usr/bin/python3 -I
+"""Check every sensor on the VPS and write one line about it.
+
+Run by soc-health.timer every 5 minutes, as root. It opens a connection to
+each port and waits for a real answer, because a frozen sensor still accepts
+connections: only the missing reply shows it. Results go to
+/var/log/soc-health/health.ndjson, a folder no sensor can write to, and the
+SIEM fetches them with the logs.
+
+A sensor that fails 3 checks in a row is restarted, unless its port is at its
+connection limit: that is a flood, and a restart would only drop the sessions
+being recorded.
+
+It also keeps the log disks from filling (`--clean` does the daily part).
+
+Settings come from /etc/soc-vps/health.json, written by honeypot-vps.sh.
+"""
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+CONFIG = "/etc/soc-vps/health.json"
+OUT = "/var/log/soc-health/health.ndjson"
+STATE = "/var/lib/soc-health/state.json"
+
+#: Checks come from this address. The mappers drop records from it, and only
+#: from it: traffic from the internet cannot carry a loopback address, and
+#: the sensors cannot open connections themselves.
+CHECK_FROM = "127.0.0.77"
+
+TIMEOUT = 8.0
+FAILURES_BEFORE_RESTART = 3
+
+#: Remove the oldest finished log files above this share of the disk.
+DISK_HIGH = 0.85
+
+#: Finished logs older than this go in any case.
+KEEP_DAYS = 30
+
+#: Files attackers uploaded or fetched, all together.
+CAPTURES_BYTES = 1 << 30
+CAPTURES_FILES = 5000
+
+
+def connect(port):
+    return socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT,
+                                    source_address=(CHECK_FROM, 0))
+
+
+def reply(conn, wanted, send=b""):
+    """True if the peer answers with something that matches `wanted`."""
+    deadline = time.monotonic() + TIMEOUT
+    if send:
+        conn.sendall(send)
+    got = b""
+    while len(got) < 4096:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        conn.settimeout(left)
+        chunk = conn.recv(1024)
+        if not chunk:
+            return False
+        got += chunk
+        if re.search(wanted, got):
+            return True
+    return False
+
+
+HTTP = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+
+def check_port(port, service):
+    """(ok, what happened). Never raises."""
+    try:
+        with connect(port) as conn:
+            if service == "ssh":
+                ok = reply(conn, rb"SSH-2\.0-")
+            elif service == "telnet":
+                ok = reply(conn, rb".", b"")
+            elif service == "http":
+                ok = reply(conn, rb"HTTP/1\.", HTTP)
+            elif service == "https":
+                ok = reply(conn, rb"HTTP/1\.", HTTP)
+            else:
+                # SMB and RDP listeners say nothing first and share a process
+                # with HTTP, whose reply shows whether that process is alive.
+                return True, "connected"
+        return ok, "replied" if ok else "connected but no reply"
+    except socket.timeout:
+        return False, "timed out"
+    except OSError as exc:
+        return False, exc.strerror or type(exc).__name__
+
+
+def run(*argv):
+    """A command's result. One that hangs counts as failed: the other sensors
+    still need checking."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "")
+
+
+def connections(port):
+    out = run("ss", "-Htn", "state", "established", "sport = :%d" % port).stdout
+    return len(out.splitlines())
+
+
+def open_folder(path):
+    """Open a folder with no link anywhere on the way. A sensor owns some of
+    these folders and could swap one for a link to a folder of root's."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    for part in path.strip("/").split("/"):
+        try:
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
+
+
+def listing(folder_fd, pattern):
+    """Regular files matching `pattern`, oldest first. Links are skipped."""
+    found = []
+    for name in os.listdir(folder_fd):
+        if not re.match(pattern + r"\Z", name):
+            continue
+        try:
+            info = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append((info.st_mtime, name, info))
+    return sorted(found, key=lambda f: (f[0], f[1]))
+
+
+def disk_share(path):
+    info = os.statvfs(path)
+    return 1 - info.f_bavail / info.f_blocks if info.f_blocks else 0.0
+
+
+def remove(folder_fd, name):
+    """unlink by folder handle: never follows a link out of the folder."""
+    try:
+        os.unlink(name, dir_fd=folder_fd)
+        return True
+    except OSError:
+        return False
+
+
+def trim_captures(sensor):
+    """Captured files go first and never take more than their share: one
+    client uploading without end must not stop the recording."""
+    path = sensor.get("captures")
+    if not path:
+        return
+    try:
+        folder_fd = open_folder(path)
+    except OSError:
+        return
+    try:
+        files = listing(folder_fd, r"[^/]+")
+        total = sum(f[2].st_size for f in files)
+        for index, (_, name, info) in enumerate(files):
+            if (total <= CAPTURES_BYTES and len(files) - index <= CAPTURES_FILES
+                    and disk_share(sensor["log_dir"]) <= DISK_HIGH):
+                break
+            if remove(folder_fd, name):
+                total -= info.st_size
+    finally:
+        os.close(folder_fd)
+
+
+def make_room(sensor):
+    """Delete finished logs that are too old, and the oldest ones while the
+    sensor's disk is too full. Returns what was deleted, for the report: the
+    collector works out what it had not read yet."""
+    removed, more = [], 0
+    try:
+        folder_fd = open_folder(sensor["log_dir"])
+    except OSError:
+        return removed, more
+    too_old = time.time() - KEEP_DAYS * 86400
+    try:
+        # Rotated files only; the live one is matched by no pattern here.
+        for mtime, name, info in listing(folder_fd, sensor["rotated"]):
+            if mtime >= too_old and disk_share(sensor["log_dir"]) <= DISK_HIGH:
+                break
+            if remove(folder_fd, name):
+                # A sensor chooses how many files there are; not how long
+                # this report gets.
+                if len(removed) < 1000:
+                    removed.append({"inode": info.st_ino, "size": info.st_size})
+                else:
+                    more += info.st_size
+    finally:
+        os.close(folder_fd)
+    return removed, more
+
+
+def split_live(sensor):
+    """Cowrie starts a new file only at midnight. In a flood, start one now,
+    so that make_room() has finished files to delete. True if it did."""
+    name, limit = sensor.get("live"), sensor.get("split_above")
+    if not name or not limit:
+        return False
+    try:
+        folder_fd = open_folder(sensor["log_dir"])
+    except OSError:
+        return False
+    try:
+        if os.stat(name, dir_fd=folder_fd, follow_symlinks=False).st_size <= limit:
+            return False
+        os.rename(name, "%s-%d" % (name, time.time()), src_dir_fd=folder_fd,
+                  dst_dir_fd=folder_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(folder_fd)
+    # It keeps writing to the renamed file until it is restarted.
+    return run("systemctl", "restart", sensor["unit"]).returncode == 0
+
+
+def clean(config):
+    """The daily part: captured files and Cowrie's password cache."""
+    now = time.time()
+    for sensor in config["sensors"]:
+        for rule in sensor.get("clean", []):
+            try:
+                folder_fd = open_folder(rule["dir"])
+            except OSError:
+                continue
+            try:
+                for mtime, name, _ in listing(folder_fd, rule["match"]):
+                    if now - mtime > rule["days"] * 86400:
+                        remove(folder_fd, name)
+            finally:
+                os.close(folder_fd)
+
+
+def sensor_status(sensor):
+    """Counters our own listener writes. It may be compromised, so the file is
+    opened like any hostile file and only plain numbers are kept."""
+    path = sensor.get("status_file")
+    if not path:
+        return {}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return {}
+        try:
+            data = json.loads(handle.read(4096))
+        except ValueError:
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in ("accepted", "recorded", "refused", "lost")
+            if type(data.get(k)) is int and 0 <= data[k] < 1 << 53}
+
+
+def main():
+    with open(CONFIG, encoding="utf-8") as handle:
+        config = json.load(handle)
+    if "--clean" in sys.argv[1:]:
+        return clean(config)
+
+    try:
+        with open(STATE, encoding="utf-8") as handle:
+            failures = json.load(handle)
+    except (OSError, ValueError):
+        failures = {}
+
+    report = {"time_ms": int(time.time() * 1000), "sensors": []}
+    for sensor in config["sensors"]:
+        name = sensor["name"]
+        if not sensor.get("unit"):
+            # Switched off. What it recorded still ages and goes.
+            trim_captures(sensor)
+            removed, more = make_room(sensor)
+            report["sensors"].append({"name": name, "removed": removed,
+                                      "removed_more_bytes": more})
+            continue
+        active = run("systemctl", "is-active", sensor["unit"]).stdout.strip() == "active"
+        ports = []
+        for port, service in sensor["ports"]:
+            ok, detail = check_port(port, service) if active else (False, "service not running")
+            ports.append({"port": port, "service": service, "ok": ok, "detail": detail})
+        # A sensor without ports says itself how it is doing. Exit code 1 is
+        # "working, but losing packets": a restart would not help.
+        status = run(*sensor["status"]) if active and sensor.get("status") else None
+        silent = status is not None and status.returncode not in (0, 1)
+        ok = active and not silent and all(p["ok"] for p in ports)
+        full = any(connections(p["port"]) >= sensor.get("max_connections", 64)
+                   for p in ports if not p["ok"]) if active else False
+
+        failures[name] = 0 if ok else failures.get(name, 0) + 1
+        restarted = False
+        # ipsd cannot write its report to a full disk either, and works on.
+        pointless = full
+        if silent:
+            try:
+                pointless = disk_share(sensor["log_dir"]) > 0.98
+            except OSError:
+                pass
+        if failures[name] >= FAILURES_BEFORE_RESTART and not pointless:
+            run("systemctl", "reset-failed", sensor["unit"])
+            restarted = run("systemctl", "restart", sensor["unit"]).returncode == 0
+            failures[name] = 0
+
+        split = split_live(sensor)
+        trim_captures(sensor)
+        removed, more = make_room(sensor)
+        entry = {"name": name, "ok": ok, "active": active, "ports": ports,
+                 "at_limit": full, "restarted": restarted, "split": split, "removed": removed,
+                 "removed_more_bytes": more}
+        try:
+            entry["disk_used"] = round(disk_share(sensor["log_dir"]), 3)
+        except OSError:
+            entry["disk_used"] = None
+        if status is not None:
+            entry["report"] = {"code": status.returncode, "text": status.stdout[:300]}
+        entry.update(sensor_status(sensor))
+        report["sensors"].append(entry)
+
+    # This report's own finished logs, by the same rule.
+    removed, more = make_room({"log_dir": os.path.dirname(OUT),
+                               "rotated": r"health\.ndjson[.-][0-9-]+"})
+    report["sensors"].append({"name": "health", "removed": removed,
+                              "removed_more_bytes": more})
+
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".new", "w", encoding="utf-8") as handle:
+        json.dump(failures, handle)
+    os.replace(STATE + ".new", STATE)
+    with open(OUT, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(report, separators=(",", ":")) + "\n")
+
+
+if __name__ == "__main__":
+    main()

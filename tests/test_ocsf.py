@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from soc_core import taxonomy
+from soc_core.ocsf import base
 from soc_core.ocsf import constants as c
 from soc_core.ocsf.base import OcsfValidationError, build_base, event_uid, type_uid, validate
 from soc_core.ocsf.detection_finding import build_detection_finding
@@ -134,3 +135,124 @@ def test_raw_data_is_preserved():
         time_ms=T, src_ip="192.0.2.1", method="GET", path="/a", status_code=200, raw=raw,
     )
     assert event["raw_data"] == raw
+
+
+# ---------------------------------------------------------------------------
+# Numeric bounds
+#
+# validate() used to check `isinstance(time, int)` and nothing else, so
+# `time_ms: 10**18` -- year 31,690,708 -- constructed and stored cleanly, and
+# every MIN/MAX, bucket ladder, ORDER BY and sliding-window anchor computed
+# off `time_ms` inherited it. The other numeric fields had no bounds at all.
+# ---------------------------------------------------------------------------
+
+def _http(**kw):
+    args = dict(time_ms=T, src_ip="192.0.2.1", method="GET", path="/a",
+                status_code=200)
+    args.update(kw)
+    return build_http_activity(**args)
+
+
+@pytest.mark.parametrize("time_ms", [
+    0,                              # 1970: an unset clock
+    1,
+    1796000000,                     # seconds sent where milliseconds meant
+    946684799999,                    # one ms before the floor
+    4102444800000,                  # year 2100
+    253402300799999,                # the last expressible instant
+])
+def test_an_unbelievable_time_is_clamped_flagged_and_kept(time_ms):
+    """Record-and-flag, not reject and not silently clamp.
+
+    A sensor with a broken clock is still producing real attack evidence, so
+    dropping the event would make a clock bug into a silent outage. But the
+    indexed field must stay inside a range the rest of the store can reason
+    about, so it is clamped -- and the clamp has to be impossible to miss.
+    """
+    event = _http(time_ms=time_ms)
+
+    assert base.TIME_MIN_MS <= event["time"] <= (
+        int(__import__("time").time() * 1000) + base.TIME_MAX_SKEW_MS)
+    assert event["unmapped"]["original_time"] == time_ms, (
+        "the sensor's own claim must survive, or the clamp is just a lie")
+    flags = [e for e in event["enrichments"] if e["name"] == base.TIME_FLAG]
+    assert len(flags) == 1, "a clamped time with nothing on the event saying so"
+    assert flags[0]["value"] == str(time_ms)
+    assert flags[0]["data"]["clamped_to"] == event["time"]
+
+
+def test_a_believable_time_is_left_exactly_alone():
+    event = _http(time_ms=T)
+    assert event["time"] == T
+    assert "unmapped" not in event
+    assert not [e for e in event.get("enrichments", [])
+                if e["name"] == base.TIME_FLAG]
+
+
+def test_a_time_that_is_not_a_date_at_all_is_rejected():
+    """Above the last instant `datetime` can represent there is no clock that
+    could have produced the value and nothing downstream can render it. That
+    is a wrapped counter or the wrong bytes, not skew, so it is rejected --
+    which the collector counts and logs."""
+    for time_ms in (base.TIME_ABSURD_MAX_MS + 1,
+                    10 ** 18,        # year 31,690,708 -- the reported value
+                    2 ** 70,         # wider than SQLite can bind
+                    -1):
+        with pytest.raises(OcsfValidationError, match="not an expressible date"):
+            _http(time_ms=time_ms)
+
+
+@pytest.mark.parametrize("bad_time", ["1796000000000", None, 1.5, True])
+def test_a_time_that_is_not_an_int_is_rejected(bad_time):
+    """`True` included deliberately: bool is an int in Python, so the old
+    isinstance check accepted it as epoch millisecond 1."""
+    with pytest.raises(OcsfValidationError, match="time must be"):
+        _http(time_ms=bad_time)
+
+
+@pytest.mark.parametrize("severity_id", [7, 42, -1, 100, True, 2.0])
+def test_a_severity_outside_the_enum_is_rejected(severity_id):
+    """severity_id is a closed OCSF enumeration and it drives triage order.
+    A value outside it is a producer bug, not a broken clock, so there is
+    nothing to record and flag -- and `by_severity` would grow a bucket no
+    analyst can act on."""
+    with pytest.raises(OcsfValidationError, match="severity"):
+        _http(severity_id=severity_id)
+
+
+def test_every_severity_in_the_enum_is_accepted():
+    for severity_id in c.SEVERITY_NAMES:
+        assert _http(severity_id=severity_id)["severity_id"] == severity_id
+
+
+@pytest.mark.parametrize("port", [65536, -1, 10 ** 9, "80"])
+def test_a_port_outside_the_range_is_rejected(port):
+    with pytest.raises(OcsfValidationError, match="port"):
+        build_detection_finding(
+            time_ms=T, finding_uid="a", title="x", attack=taxonomy.get("sqli"),
+            src_ip="192.0.2.1", dst_port=port,
+        )
+
+
+@pytest.mark.parametrize("code", [99, 600, 0, 20000])
+def test_an_http_status_outside_the_range_is_rejected(code):
+    with pytest.raises(OcsfValidationError, match="http_response.code"):
+        _http(status_code=code)
+
+
+def test_a_category_that_does_not_match_the_class_is_rejected():
+    """category_uid and class_uid are redundant by construction, which means
+    they can disagree -- and a consumer routing on category would send the
+    event to the wrong pipeline with nothing erroring."""
+    event = _http()
+    event["category_uid"] = 2
+    with pytest.raises(OcsfValidationError, match="category_uid"):
+        validate(event)
+
+
+def test_an_unknown_class_uid_is_rejected():
+    event = _http()
+    event["class_uid"] = 9999
+    event["type_uid"] = type_uid(9999, event["activity_id"])
+    with pytest.raises(OcsfValidationError, match="class_uid"):
+        validate(event)

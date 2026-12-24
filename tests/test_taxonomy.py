@@ -9,67 +9,73 @@ import pytest
 
 from soc_core import taxonomy
 
-#: Vendored from DaaneshB/IPS Configurations/rules.json. If the IPS repo is
-#: checked out alongside this one, IPS_RULES_PATH points at the real file and
-#: the coverage test runs against the live rule set instead.
+#: The IPS rules.json is compiled from this repo's own rules/*.yml, so the
+#: names it carries are computed here rather than vendored. The hand-kept
+#: snapshot that used to live here went stale the day rules.json became a
+#: compiler output (34 names vs 96), and nothing noticed because the check
+#: against it only ran with IPS_RULES_PATH set.
 IPS_RULES_ENV = "IPS_RULES_PATH"
+_NESTED_IPS_RULES = Path(__file__).resolve().parents[1] / "IPS" / "Configurations" / "rules.json"
+
+
+def _compiled_rule_names() -> list[str]:
+    pytest.importorskip("yaml")
+    from soc_core.detect.compile.ips_json import render_ips_json
+    from soc_core.detect.sigma import load_rules
+
+    rendered, _ = render_ips_json(load_rules())
+    return [r["name"] for r in json.loads(rendered)]
 
 
 def _live_rule_names() -> list[str] | None:
-    path = os.environ.get(IPS_RULES_ENV)
-    if not path or not Path(path).exists():
+    """The sensor's checked-in rules.json: IPS_RULES_PATH, else the nested
+    IPS/ checkout when present."""
+    env = os.environ.get(IPS_RULES_ENV)
+    path = Path(env) if env else _NESTED_IPS_RULES
+    if not path.exists():
         return None
-    return [r["name"] for r in json.loads(Path(path).read_text())]
-
-
-#: Snapshot of every rule name in rules.json at the time of writing (34 rules).
-KNOWN_IPS_RULES = [
-    "SQL Injection (Union Based)", "SQL Injection (Boolean Blind)",
-    "SQL Injection (Time-Based)", "SQL Injection (Stacked Queries)",
-    "SQL Injection (Comment-Based)", "Cross-Site Scripting (XSS)",
-    "JavaScript Event Handler Injection", "SVG/XML Injection (XSS)",
-    "HTML5 Event Handler Injection", "Directory Traversal (Linux)",
-    "Directory Traversal (Windows)", "Path Traversal Dot-Dot",
-    "Password File Access (Linux)", "Automated SQL Scanner (sqlmap)",
-    "Nikto Web Scanner", "Nmap Service Scan", "Burp Suite Scanner",
-    "PHP Reverse Shell", "PHP Web Shell Upload",
-    "Remote Code Execution (Log4j)", "RCE (Bash Injection)",
-    "Command Injection (Linux)", "Command Injection (Windows)",
-    "Command Injection (Backtick)", "Perl Command Injection",
-    "Private Key Theft (RSA)", "Private Key Theft (OpenSSH)",
-    "AWS Credentials Exposure", "Database Connection String Leak",
-    "FTP Bounce Attack", "SSH Brute Force Indicator",
-    "XML External Entity (XXE)", "Path Traversal (Absolute Path)",
-    "LDAP Injection",
-]
+    return [r["name"] for r in json.loads(path.read_text(encoding="utf-8"))]
 
 
 def test_every_ips_rule_is_classified():
     """No IPS signature may resolve to 'unclassified'.
 
     This is the guardrail that keeps the taxonomy honest as the rule set
-    grows: add a signature to rules.json and forget to classify it, and CI
-    fails here rather than the dashboard quietly growing an 'unknown' wedge.
+    grows: add a signature and forget to classify it, and CI fails here
+    rather than the dashboard quietly growing an 'unknown' wedge.
     """
-    rule_names = _live_rule_names() or KNOWN_IPS_RULES
-    unclassified = [
+    rule_names = set(_compiled_rule_names()) | set(_live_rule_names() or [])
+    unclassified = sorted(
         name for name in rule_names
         if taxonomy.classify_ips_rule(name).uid == taxonomy.UNKNOWN_UID
-    ]
+    )
     assert not unclassified, f"unclassified IPS rules: {unclassified}"
 
 
-def test_rule_snapshot_matches_live_rules_when_available():
-    """If the IPS repo is present, the vendored snapshot must not be stale."""
+def test_sensor_rules_json_matches_the_compiler_when_available():
+    """If the IPS repo is present, its rules.json must be what rules/ compiles to."""
     live = _live_rule_names()
     if live is None:
-        pytest.skip(f"set {IPS_RULES_ENV} to check against the live rules.json")
-    assert sorted(live) == sorted(KNOWN_IPS_RULES)
+        pytest.skip(f"no IPS checkout; set {IPS_RULES_ENV} to check the live rules.json")
+    assert sorted(live) == sorted(_compiled_rule_names())
 
 
 def test_every_labctl_label_is_classified():
     for label in taxonomy.LABCTL_ALIASES:
         assert taxonomy.classify_labctl_label(label).uid != taxonomy.UNKNOWN_UID
+
+
+def test_every_rule_title_a_sensor_can_emit_is_classified():
+    """From the rules, not the alias table: labctl's regex rules label an
+    event with their title, and two of those were in no table, so a remote
+    file inclusion was stored as unclassified, low."""
+    from soc_core.detect.sigma import load_rules
+
+    for rule in load_rules():
+        got = taxonomy.classify_labctl_label(rule.title)
+        if rule.title == "Honeypot Credential Stuffing":
+            continue  # aggregate only; no sensor emits it
+        assert got.uid == rule.attack_class, rule.title
 
 
 def test_benign_request_has_no_attack_class():

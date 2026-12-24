@@ -37,6 +37,11 @@ x-soc-platform:
     "User-Agent: Mozilla/5.0 (compatible; burp": "Burp Suite Scanner"
   tests:
     positive:
+      # Reaches the rule through normalize_request() rather than by
+      # containing the keyword, so it exercises the decoder and not
+      # the substring matcher. See the tautology guard in
+      # tests/test_detect.py.
+      - "GET /?id=1 HTTP/1.1 User-Agent%3A+sqlmap%2F1.8.2"
       - "GET / HTTP/1.1 User-Agent: sqlmap/1.7.2#stable"
       - "GET /admin HTTP/1.1 User-Agent: Nikto/2.5.0"
       - "GET / HTTP/1.1 User-Agent: Mozilla/5.0 (compatible; burp suite)"

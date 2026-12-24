@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Nothing here runs when a sensor's repository changes; `contract` would
+  # otherwise see that only at the next change of this one.
+  schedule:
+    - cron: "0 12 * * 1"
+  workflow_dispatch:
 
 env:
   # The sample logs are UTC. Pinning this here is the same guard the test suite
@@ -52,36 +57,123 @@ jobs:
           fi
 
   # --------------------------------------------------------------------------
+  # The pre-push guard, run on every PR rather than when someone remembers.
+  # fetch-depth: 0 is required -- the authorship check walks every commit, and
+  # a shallow clone would let a violation in older history pass.
+  # --------------------------------------------------------------------------
+  preflight:
+    name: preflight (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # fetch-depth: 0 -- the authorship check walks every commit, and a
+          # shallow clone would let a violation in older history pass.
+          fetch-depth: 0
+          # The PR head, not the synthetic merge ref. That ref is authored by
+          # "GitHub <noreply@github.com>", so with --all the identity check
+          # would fail on every single pull request.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The second address and the flag are for merges made on github.com,
+      # which this job sees on main.
+      - name: Pre-push guard
+        run: >
+          python scripts/preflight.py --quick
+          --email dbogale@uci.edu,156383131+DaaneshB@users.noreply.github.com
+          --name "Daanesh Bogale" --allow-forge-committer
+
+  # --------------------------------------------------------------------------
+  # Windows and Linux, oldest and newest supported Python.
+  #
+  # This matrix exists because a single-platform, single-version job passed
+  # while two real bugs sat in the tree:
+  #
+  #   * The Unicode character classes were generated from `unicodedata` once
+  #     and frozen into source. On a newer interpreter they silently stopped
+  #     covering 9 format and 62 combining code points -- a live bypass of
+  #     the invisible-character stripping, invisible on the version they were
+  #     generated with. A Python-version axis is what catches that class of
+  #     bug; the suite is the same, the interpreter is not.
+  #
+  #   * Of the five POSIX-only tests, the fake-git shim took three attempts:
+  #     a shell script named `git` is not executable on Windows, and naming
+  #     it `git.bat` does not help either, because CreateProcess resolves a
+  #     bare command name by appending `.exe` only and cannot run a batch
+  #     file. The shim was ignored, the real git ran, and the test passed
+  #     with the wrong exit code. It now breaks git for real instead.
+  #
+  #   * Five tests were POSIX-only: a `#!/bin/sh` shim named `git`, a
+  #     colon-joined PATH, filenames with trailing spaces that Win32 strips,
+  #     a replaced subprocess environment that left Windows unable to start
+  #     Python, and binary fixtures hardcoded to /bin/sh that made the test
+  #     pass by iterating an empty list.
+  #
+  # fail-fast is off deliberately: when something is platform-specific, the
+  # useful information is which cells fail, not just that one did.
+  # --------------------------------------------------------------------------
   python:
-    name: python (soc-platform)
-    runs-on: ubuntu-latest
+    name: python (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # 3.10 is the floor declared in pyproject.toml; 3.14 is what the
+        # project is actually developed on. The pair is deliberately the two
+        # ends rather than a middle version -- the Unicode bug lived in the
+        # gap between the oldest and newest Unicode database, and a single
+        # mid-range version would have missed it exactly as 3.12 did.
+        python: ["3.10", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: pip install -e ".[dev,detect,dashboard]"
       - run: pytest -q
+
+      # The character classes are derived from the running interpreter, so
+      # this asserts the property directly rather than trusting the matrix to
+      # have covered the right version.
+      - name: Invisible-character classes match this interpreter's Unicode
+        run: |
+          python -c "import sys; sys.path.insert(0, 'scripts'); import preflight, unicodedata as ud; cf=[c for c in range(0x110000) if ud.category(chr(c))=='Cf' and preflight._INVISIBLE_RE.sub('',chr(c))]; cb=[c for c in range(0x110000) if ud.combining(chr(c)) and preflight._COMBINING_RE.sub('',chr(c))]; print(f'unicode {ud.unidata_version}: {len(cf)} Cf and {len(cb)} combining unstripped'); sys.exit(0 if not cf and not cb else 1)"
 
   # --------------------------------------------------------------------------
   # Both sensors must pass with soc_core absent. That is the integration
   # contract: soc-platform is an optional consumer, never a dependency.
   # --------------------------------------------------------------------------
   sensors:
-    name: sensors (standalone, no soc_core)
-    runs-on: ubuntu-latest
+    name: sensors (${{ matrix.sensor.dir }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        # A real second axis, not `include`. An `include` list whose objects
+        # all set the same new keys does not cross cleanly with an `os` axis,
+        # and the resulting job count is not obvious from reading it. This is.
+        os: [ubuntu-latest, windows-latest]
+        sensor:
           - repo: DaaneshB/IPS
             dir: IPS
             deps: REQUIREMENTS.txt
-            disable: IPS_SIEM_EMIT
           - repo: DaaneshB/CLI_lab
             dir: CLI_lab
             deps: requirements-dev.txt
-            disable: LABCTL_SIEM_EMIT
+    env:
+      PYTHONPATH: .
+      # Both are set for both sensors. A dynamic key -- `${{ matrix.x }}:` --
+      # is not valid here, env names cannot be expressions, and each sensor
+      # ignores the other's variable anyway.
+      IPS_SIEM_EMIT: "0"
+      LABCTL_SIEM_EMIT: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -90,18 +182,48 @@ jobs:
       - name: Check out the sensor
         uses: actions/checkout@v4
         with:
-          repository: ${{ matrix.repo }}
+          repository: ${{ matrix.sensor.repo }}
           path: sensor
+      # shell: bash on the Windows runners too -- `[ -f ... ]` is POSIX shell
+      # syntax and does not work in PowerShell, the default shell there.
       - name: Install sensor deps only
         working-directory: sensor
+        shell: bash
         run: |
           pip install pytest
-          [ -f "${{ matrix.deps }}" ] && pip install -r "${{ matrix.deps }}" || true
+          pip install -r "${{ matrix.sensor.deps }}"
       - name: Test with the SIEM hook disabled
         working-directory: sensor
+        shell: bash
+        run: pytest -q
+
+  # --------------------------------------------------------------------------
+  # The three repositories agree: each sensor ships what rules/ compiles to,
+  # and labctl's attacks trip the rules they were written for. It compares
+  # with the sensors' main branches, so after a rule change merge the
+  # recompiled files there first. Until then this job is meant to fail.
+  # --------------------------------------------------------------------------
+  contract:
+    name: contract (rules, IPS, labctl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: DaaneshB/IPS
+          path: IPS
+      - uses: actions/checkout@v4
+        with:
+          repository: DaaneshB/CLI_lab
+          path: CLI_lab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,detect]" pyahocorasick
+      - name: Sensors match the rules
         env:
-          PYTHONPATH: .
-        run: ${{ matrix.disable }}=0 pytest -q
+          SOC_REQUIRE_SENSORS: "1"   # a missing checkout fails instead of skipping
+        run: pytest -q tests/test_contract.py
 
   # --------------------------------------------------------------------------
   rust:

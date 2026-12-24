@@ -44,10 +44,13 @@ neither problem, and degradation is unchanged: socket -> log-only.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import select
 import socket
 from typing import Any, Optional
+
+_log = logging.getLogger(__name__)
 
 #: Bumped only on a breaking change to the line format. Sent in `hello` so a
 #: mismatched pair is visible in the collector's log instead of producing
@@ -145,8 +148,23 @@ class IngestClient:
             # Coalescing them buys nothing and delays the first event of a burst.
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.sendall(encode(hello(self.sensor)))
+            # INFO, because it is rare: the socket is held for the life of
+            # the process and reconnects only after the collector restarts.
+            # A line per connect is how "the sensor reconnected eleven times
+            # last night" becomes answerable at all.
+            _log.info("sensor %s connected to collector %s:%d",
+                      self.sensor, self.host, self.port)
             return sock
-        except OSError:
+        except OSError as exc:
+            # DEBUG, and the level is the whole decision here. This runs on
+            # the IPS packet path: with no collector listening, `send()`
+            # attempts a connect per message, so a WARNING here would be one
+            # line per inspected packet -- the sensor would spend more effort
+            # logging the collector's absence than inspecting traffic. The
+            # absence is visible anyway, as a sensor that stops reporting,
+            # which `soc-ingest health` is built to show.
+            _log.debug("sensor %s cannot reach collector %s:%d: %s",
+                       self.sensor, self.host, self.port, exc.strerror)
             return None
 
     def _peer_gone(self) -> bool:

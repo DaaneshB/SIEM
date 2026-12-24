@@ -23,8 +23,9 @@ from soc_core.detect.compile.labctl_py import render_labctl_py
 from soc_core.detect.compile.rulepack import render_rulepack
 from soc_core.detect.evaluate import matches
 from soc_core.detect.sigma import RULES_DIR, SigmaError, load_rules
-from soc_core.detect.threshold import hit_to_finding, is_threshold_rule, run_thresholds
+from soc_core.detect.threshold import is_threshold_rule, run_thresholds, store_hits
 from soc_core.detect.validate import coverage, cross_check, run_tests, validate_rules
+from soc_core.version import __version__
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
@@ -127,6 +128,19 @@ def cmd_compile(args: argparse.Namespace) -> int:
         # signature that exists in source, is absent in production, and looks
         # fine on every dashboard.
         print(f"  {YELLOW}skipped{RESET} {note}", file=sys.stderr)
+
+    # Printing was not enough: the skip went by in yellow, the exit code was
+    # 0, and CI stayed green while remote file inclusion and AWS-key rules
+    # never reached the sensor they named. A rule that targets this sensor
+    # and cannot be compiled for it is now a failure.
+    gaps = [n for n in skipped if n.startswith("UNSUPPORTED: ")]
+    if gaps and not getattr(args, "allow_unsupported", False):
+        print(f"{RED}error:{RESET} {len(gaps)} rule(s) target {args.target} but "
+              f"could not be compiled for it. Fix the rule, implement the "
+              f"construct, record an accepted gap in "
+              f"x-soc-platform.sensor_gaps, or pass --allow-unsupported.",
+              file=sys.stderr)
+        return 1
 
     if args.out:
         out = Path(args.out)
@@ -243,8 +257,10 @@ def cmd_thresholds(args: argparse.Namespace) -> int:
     with EventStore(args.db) as store:
         hits = run_thresholds(store, rules)
         if args.write:
-            written = sum(1 for h in hits if store.insert(hit_to_finding(h)))
-            print(f"{written} correlation finding(s) written to {args.db}")
+            outcomes = store_hits(store, hits)
+            print(f"{outcomes.count('inserted')} new and "
+                  f"{outcomes.count('updated')} updated correlation finding(s) "
+                  f"written to {args.db}")
 
     if args.json:
         print(json.dumps([h.__dict__ for h in hits], indent=2))
@@ -265,10 +281,29 @@ def cmd_falsepositives(args: argparse.Namespace) -> int:
     """Measure the rule set against a corpus asserted to be benign.
 
     Every line in the corpus is something a real site serves, so any hit is by
-    definition a false positive. The rate is only meaningful because the corpus
-    was written to be adversarial toward the rules -- paths containing `union`,
-    `system(`, `onload`, absolute URLs in query parameters, apostrophes in
-    search terms. Random benign noise would score 0% and prove nothing.
+    definition a false positive.
+
+    **What the number means depends entirely on which corpus you point this
+    at, and the two bundled corpora mean different things.**
+
+    `samples/benign.log` is a REGRESSION corpus. It was written alongside the
+    rules, and 27 of the 54 negative vectors in `rules/*.yml` appear in it
+    verbatim. It scores 0.00%, and that figure says only that previously
+    fixed false positives have not come back -- which is worth knowing, and
+    is not a measurement. Reporting it as one, which this docstring
+    previously did, was circular: the rules were tuned until this corpus was
+    clean, so of course it is clean.
+
+    `samples/benign-holdout.log` is the MEASUREMENT corpus. Its paths were
+    enumerated from documented product and protocol conventions without
+    reference to any rule, so a hit on it is information. On the rule set as
+    it stands it scores 3.44% -- the residue is `<script`, `javascript:` and
+    `union all select` appearing in search queries and documentation titles,
+    which substring matching on an unparsed request cannot separate from the
+    attacks they name. Fixing that needs field-aware matching, not tuning.
+
+    Quote the held-out figure. Quoting the regression figure as a
+    false-positive rate overstates the rule set by roughly five times.
     """
     from soc_core.mappers import labctl as labctl_mapper
 
@@ -323,9 +358,17 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
     Python's answer alongside the vector means the diff is a data comparison
     rather than two test suites that have to be kept in step by hand.
     """
+    from soc_core.detect.compile.rulepack import compile_rulepack
     from soc_core.detect.evaluate import match_text
 
-    rules = _load(args)
+    all_rules = _load(args)
+    # Only the rules that actually compile into the socd pack. Regex rules
+    # (AWS key shape, RFI host shape) are store-only by design and socd never
+    # sees them; computing Python's verdict over the full set made the parity
+    # harness demand that socd fire rules it was never given.
+    pack, _ = compile_rulepack(all_rules)
+    packed_ids = {entry["id"] for entry in pack["rules"]}
+    rules = [r for r in all_rules if r.id in packed_ids]
     vectors = []
     for rule in rules:
         tests = rule.tests
@@ -348,7 +391,7 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
 
     payload = {
         "rulepack_version": 1,
-        "generated_from": f"{len(rules)} Sigma rules",
+        "generated_from": f"{len(rules)} of {len(all_rules)} Sigma rules (socd-compiled only)",
         "vectors": vectors,
     }
     rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -371,6 +414,12 @@ def cmd_export_vectors(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="soc-sigma", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    # Compiled rule artefacts are checked into the sensors' repositories, so
+    # the question "which build emitted this rules.json" gets asked -- this
+    # flag is the answer. The rule pack carries its own format version
+    # (`rulepack_version`), which is not this number.
+    parser.add_argument("--version", action="version",
+                        version=f"soc-sigma {__version__}")
     parser.add_argument("--rules", default=None, help=f"rules directory (default: {RULES_DIR})")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -389,6 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
     comp = sub.add_parser("compile", help="emit a sensor's native rule format")
     comp.add_argument("--target", required=True, choices=["ips", "labctl", "socd"])
     comp.add_argument("--out", default=None, help="write here instead of stdout")
+    comp.add_argument("--allow-unsupported", action="store_true",
+                      help="exit 0 even when a rule targeting this sensor "
+                           "could not be compiled for it")
     comp.set_defaults(func=cmd_compile)
 
     export = sub.add_parser("export-vectors",

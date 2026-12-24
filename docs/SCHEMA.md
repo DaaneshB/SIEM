@@ -56,6 +56,11 @@ stream with an outcome field, rather than two incompatible pipelines.
 | labctl hostile request | 3 Observed | 1 Allowed | `true` |
 | labctl benign request | 1 Allowed | 1 Allowed | `false` |
 
+A `BLOCK` line is written after the firewall accepted the block. A message
+pushed to the collector is sent before that, so there `blocked` is the
+decision; a block that failed is an `ERROR` line in the log and a
+`block_failure` in the sensor's health.
+
 **labctl is never `Denied`.** It reads the target's access log after the fact;
 it is not inline and cannot block anything. Reporting `Denied` because the
 request looked hostile would misrepresent the sensor's capability, and would
@@ -219,7 +224,7 @@ every SIEM query is "X, recently".
 
 ## 7. The attack taxonomy
 
-11 classes plus `unclassified`. Full table in `WEEK1_PLAN.md` §3; the
+16 classes plus `unclassified`. Full table in `WEEK1_PLAN.md` §3; the
 authoritative source is `soc_core/taxonomy.py`.
 
 Alias lookup is case- and whitespace-insensitive, so a cosmetic rule rename
@@ -276,8 +281,8 @@ IPS `INFO` and `ERROR` lines land in a **separate table**, never in `events`.
 | Column | Notes |
 |---|---|
 | `uid` | `sha256("ips:ops" \0 time_ms \0 raw)[:32]` — namespaced apart from event uids |
-| `level` | `INFO` \| `ERROR` |
-| `kind` | `startup`, `shutdown`, `block_failure`, `block_timeout`, `log_write_failure`, `matcher_error`, `duplicate_block_skipped`, `info`, `error` |
+| `level` | `INFO` \| `WARNING` \| `ERROR` |
+| `kind` | `startup`, `shutdown`, `block_failure`, `block_timeout`, `log_write_failure`, `matcher_error`, `duplicate_block_skipped`, `packet_drop`, `health`, `info`, `warning`, `error` |
 | `src_ip`, `message`, `raw` | as logged |
 
 `kind` classification is deliberately coarse — substring matching against the
@@ -297,9 +302,12 @@ because it shows a reassuring zero.
 
 | Status | Meaning |
 |---|---|
-| `healthy` | reported within the window, no block failures |
-| `degraded` | reporting, but has block failures |
-| `stale` | silent longer than `SOC_SENSOR_STALE_SECONDS` (default 300) |
+| `healthy` | reported within the window, nothing lost in the last day |
+| `degraded` | reporting, but lost packets, alerts, log lines or blocks in the last day; for the collector: records lost in the last day, or a run cut short |
+| `down` | the VPS's own check of this sensor failed; for the collector: something on this computer stops it |
+| `unreachable` | the last collector run could not reach the VPS |
+| `quiet` | the VPS check passes, but no traffic for 12 hours |
+| `stale` | silent longer than `SOC_SENSOR_STALE_SECONDS` (default 900) |
 | `unknown` | never reported |
 
 `last_seen_ms` takes the newest of a sensor's detections *and* its ops lines.
@@ -377,10 +385,18 @@ which is not theoretical in a tool designed to load rules from a shared repo.
 | Key | Purpose |
 |---|---|
 | `attack_class` | taxonomy uid; validated against `soc_core.taxonomy` |
-| `ports` | capture scope for the IPS backend |
+| `ports` | capture scope for the IPS backend. 443, 636 and 8443 are left out there (encrypted on the wire), and 22 except for `SSH-` banner patterns |
+| `pattern_actions` | pattern → `alert` or `block`, for one pattern that is too short to block on |
 | `legacy_rule_names` | pattern → the name `rules.json` used before consolidation |
 | `targets` | override which backends a rule compiles to |
 | `tests.positive` / `tests.negative` | vectors, min 3 of each |
+
+### One ALERT line can stand for many packets
+
+`ipsd` writes the first 10 alerts for one source, port and set of rules, then
+one line a minute: `Detected ... from 192.0.2.9:80, 990 more since the last
+line`. That line becomes one event, so attack counts are lines, not packets.
+The number is in the event's message.
 
 ### Why legacy names are preserved for the IPS but not for labctl
 
