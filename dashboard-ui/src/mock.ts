@@ -78,6 +78,37 @@ const STATS = {
   })),
 };
 
+const OVERVIEW = (() => {
+  const step = 900_000;
+  const timeline = Array.from({ length: 96 }, (_, i) => ({
+    bucket_ms: Math.floor(NOW / step) * step - (95 - i) * step,
+    high: Math.max(0, Math.round(5 + 6 * Math.sin(i / 9) + (i % 7 === 0 ? 9 : 0))),
+    other: 5 + ((i * 5) % 7),
+    scans: Math.round(17 + 9 * Math.sin(i / 14 + 2)) + ((i * 3) % 5),
+    ips_detected: Math.max(0, Math.round(6 + 5 * Math.sin(i / 9)) + (i % 4)),
+    ips_blocked: i % 9 === 0 ? 2 : i % 13 === 0 ? 1 : 0,
+  }));
+  const sum = (key: "high" | "other" | "scans" | "ips_detected" | "ips_blocked") =>
+    timeline.reduce((n, b) => n + b[key], 0);
+  const source = (ip: string, i: number) => ({
+    src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44, high: 92 - i * 11,
+    total: IPS.length,
+  });
+  return {
+    counts: { events: 48_213, high: sum("high"), other: sum("other"), scans: sum("scans") },
+    previous: { high: 498, other: 802, scans: 1_610 },
+    ips: {
+      detected: sum("ips_detected"), blocked: sum("ips_blocked"), addresses_blocked: 17, failed: 2,
+    },
+    bucket_seconds: step / 1000,
+    timeline,
+    top_sources: IPS.map(source),
+    new_sources: [...IPS].reverse().slice(0, 5).map((ip, i) => ({
+      ...source(ip, i), events: 140 - i * 22, alerts: 31 - i * 6, high: 9 - i * 2, total: 5,
+    })),
+  };
+})();
+
 const GEO = {
   available: true,
   status: "GeoLite2-Country (sample)",
@@ -125,7 +156,7 @@ const CORRELATIONS = [
 const HEALTH = {
   sensors: [
     { sensor: "honeypot", status: "healthy", last_event_ms: NOW - 12_000, last_ops_ms: NOW - 30_000, silent_seconds: 12, events: 31_002, alerts: 2_104, errors: 0, block_failures: 0, packet_drops: 0, restarts: 1 },
-    { sensor: "ips", status: "degraded", last_event_ms: NOW - 190_000, last_ops_ms: NOW - 60_000, silent_seconds: 190, events: 11_890, alerts: 890, errors: 3, block_failures: 2, packet_drops: 1_204, restarts: 4 },
+    { sensor: "ips", status: "degraded", last_event_ms: NOW - 190_000, last_ops_ms: NOW - 60_000, silent_seconds: 190, events: 11_890, alerts: 890, errors: 3, block_failures: 2, packet_drops: 1_204, restarts: 4, detail: "dropped 1204 packet(s)" },
     { sensor: "labctl", status: "healthy", last_event_ms: NOW - 45_000, last_ops_ms: NOW - 45_000, silent_seconds: 45, events: 5_321, alerts: 110, errors: 0, block_failures: 0, packet_drops: 0, restarts: 0 },
     { sensor: "socd", status: "stale", last_event_ms: NOW - 9_600_000, last_ops_ms: NOW - 9_600_000, silent_seconds: 9_600, events: 402, alerts: 12, errors: 1, block_failures: 0, packet_drops: 0, restarts: 2 },
   ],
@@ -155,6 +186,7 @@ export function installMocks(): void {
       }
       return json(STATS);
     }
+    if (path.pathname === "/api/overview") return json(OVERVIEW);
     if (path.pathname === "/api/geo") return json(GEO);
     if (path.pathname === "/api/events") {
       const limit = Number(path.searchParams.get("limit") ?? 100);

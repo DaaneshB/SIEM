@@ -68,10 +68,18 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   and a timeline with one row for each sensor (`/api/source?src_ip=`).
 - An event opens with a summary in words, above its OCSF record: what
   happened, from where, which rule matched and what the IPS did.
+- Overview answers what needs attention now (`/api/overview`): sensors in
+  trouble, High and Critical alerts against the period before, one large chart
+  of attacks, what the IPS detected and blocked, the newest serious alerts,
+  addresses never seen before, top attackers and top countries.
 - `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
   the rest, as three numbers that add up to `total_alerts`.
 
 ### Changed
+- Overview no longer lists attack classes, severities, events by sensor or
+  requested paths. Attack classes are on the ATT&CK matrix and events by
+  sensor on Sensor health. Paths are on Honeypot, for the honeypot, and on the
+  page of each attacker. No page has the severity breakdown any more.
 - The dashboard opens on the last 24 hours, not on everything. Older data,
   the bundled samples included, is under "All time".
 - Correlation, on the page and in `soc-ingest correlate`, gives one row for
@@ -130,6 +138,9 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   often send the password in that field.
 
 ### Fixed
+- Sensor health listed the threshold rules as a sensor, which was "stale"
+  whenever nothing breached them. It also named only the newest loss of a
+  sensor, so a failed block hid dropped packets.
 - The dashboard's threat map never drew anything: it read a `geo` block that
   no route sent. It now reads `/api/geo`. The image has the `geoip` extra.
 - The honeypot page's "Unique sources" stopped at 10, and its ports were

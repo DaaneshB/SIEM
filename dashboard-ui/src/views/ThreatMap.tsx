@@ -1,4 +1,5 @@
 import { api, GeoTotals } from "@/lib/api";
+import { useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { Card, State, Table } from "@/components/ui";
 import { compact } from "@/lib/format";
@@ -18,6 +19,8 @@ import { compact } from "@/lib/format";
  * (which is how dashboards end up with a marker in the Gulf of Guinea).
  */
 export function ThreatMap() {
+  const { params } = useRoute();
+  const chosen = params.get("country");
   const { data: geo, error, loading } = useRangePoll<GeoTotals>((window) => api.geo({ window }), 30000);
 
   const countries = geo?.countries ?? [];
@@ -40,7 +43,7 @@ export function ThreatMap() {
             </div>
           ) : (
             <State empty={countries.length === 0}>
-              <WorldChoropleth countries={countries} max={max} />
+              <WorldChoropleth countries={countries} max={max} chosen={chosen} />
             </State>
           )}
         </Card>
@@ -52,7 +55,8 @@ export function ThreatMap() {
               <div className="-m-4 p-4 max-h-[480px] overflow-y-auto">
                 <Table head={["Country", "Events", "Alerts"]}>
                   {countries.map((c) => (
-                    <tr key={c.code} className="hover:bg-raised/60">
+                    <tr key={c.code} aria-current={c.code === chosen || undefined}
+                        className={c.code === chosen ? "bg-raised" : "hover:bg-raised/60"}>
                       <td className="td">
                         <span className="font-mono text-xxs text-faint mr-2">{c.code}</span>
                         {c.name}
@@ -103,8 +107,8 @@ export function ThreatMap() {
  * render with no network at all, and 300 KB of world borders is a poor
  * trade for a view whose only claim is "most of this came from here".
  */
-function WorldChoropleth({ countries, max }: {
-  countries: GeoTotals["countries"]; max: number;
+function WorldChoropleth({ countries, max, chosen }: {
+  countries: GeoTotals["countries"]; max: number; chosen: string | null;
 }) {
   const byCode = new Map(countries.map((c) => [c.code, c]));
   const cols = Math.max(...TILES.map((t) => t.c)) + 1;
@@ -139,6 +143,7 @@ function WorldChoropleth({ countries, max }: {
                 x={x} y={y} width={SIZE} height={SIZE} rx={4}
                 fill={hit ? "rgb(var(--danger))" : "rgb(var(--line))"}
                 fillOpacity={hit ? weight : 0.35}
+                stroke={tile.code === chosen ? "rgb(var(--ink))" : "none"} strokeWidth={2}
               />
               <text
                 x={x + SIZE / 2} y={y + SIZE / 2 + 3.5}

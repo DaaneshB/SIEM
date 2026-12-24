@@ -24,7 +24,10 @@ export function EventTable({ rows, ...state }: {
           {rows.map((row) => (
             <tr key={row.uid} onClick={() => setSelected(row.uid)}
                 className="hover:bg-raised/60 cursor-pointer">
-              <td className="td font-mono text-xxs whitespace-nowrap">{dateTimeOf(row.time_ms)}</td>
+              <td className="td font-mono text-xxs whitespace-nowrap">
+                {/* The row takes the click; this is for the keyboard. */}
+                <button type="button" aria-haspopup="dialog">{dateTimeOf(row.time_ms)}</button>
+              </td>
               <td className="td">
                 <Pill tone={severityTone(row.severity_id)}>
                   {SEVERITY[row.severity_id]?.label ?? "?"}

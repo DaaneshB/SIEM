@@ -59,11 +59,11 @@ export function Honeypot() {
         ) : (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <Stat label="Connections" value={compact(stats.data.total_events)} />
+              <Stat label="Connections" value={compact(stats.data.total_events)} tone="ink" />
               <Stat label="High and critical" value={compact(stats.data.alert_counts.high)} tone="danger" />
-              <Stat label="Other alerts" value={compact(stats.data.alert_counts.other)} tone="warn" />
+              <Stat label="Other alerts" value={compact(stats.data.alert_counts.other)} />
               <Stat label="Routine scans" value={compact(stats.data.alert_counts.scans)} tone="ink" />
-              <Stat label="Unique sources" value={compact(stats.data.unique_sources)} />
+              <Stat label="Unique sources" value={compact(stats.data.unique_sources)} tone="ink" />
               <Stat label="Last seen"
                     value={<span className="text-[15px]">{dateTimeOf(stats.data.last_event_ms)}</span>} />
             </div>
@@ -105,12 +105,26 @@ export function Honeypot() {
                     {classes.map(([name, n]) => (
                       <BarRow key={name} label={titleOf(name)} value={n}
                               max={Math.max(1, ...classes.map(([, v]) => v))}
-                              suffix={compact(n)} tone="danger" />
+                              suffix={compact(n)} />
                     ))}
                   </div>
                 </State>
               </Card>
             </div>
+
+            <Card title="Paths requested">
+              <State empty={!stats.data.top_paths?.length} emptyText={`No web request ${range.phrase}`}>
+                <Table head={["Path", "Requests", "Findings"]}>
+                  {(stats.data.top_paths ?? []).map((p) => (
+                    <tr key={p.path}>
+                      <td className="td font-mono w-full max-w-0 truncate" title={p.path}>{p.path}</td>
+                      <td className="td tabular-nums">{compact(p.requests)}</td>
+                      <td className="td tabular-nums text-danger">{compact(p.alerts)}</td>
+                    </tr>
+                  ))}
+                </Table>
+              </State>
+            </Card>
 
             <Card title="Recent observations">
               {/* Every row here is one event, so every row opens its record.

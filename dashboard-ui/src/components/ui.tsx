@@ -1,6 +1,5 @@
 import { ReactNode } from "react";
 import { clsx } from "clsx";
-import { toneClass } from "@/lib/format";
 import { useRoute } from "@/lib/route";
 
 export function Card({ title, action, children, className }: {
@@ -28,23 +27,14 @@ export function Card({ title, action, children, className }: {
  * -- the eye had nothing to land on first. Accent colour by default,
  * overridable per tone so "alerts" can be the colour of alerts everywhere.
  */
-export function Stat({ label, value, delta, tone = "accent" }: {
-  label: string; value: ReactNode; delta?: string; tone?: string;
+export function Stat({ label, value, note, tone = "accent" }: {
+  label: string; value: ReactNode; note?: string; tone?: string;
 }) {
   return (
     <div className="card px-5 py-4 flex flex-col justify-center gap-1.5 min-h-[104px]">
       <span className="label">{label}</span>
-      <div className="flex items-end gap-2">
-        <span className={clsx("stat", statTone[tone] ?? statTone.accent)}>{value}</span>
-        {delta && (
-          // toneClass, not a template literal: Tailwind generates classes by
-          // scanning source text, so `bg-${tone}/10` would never exist in the
-          // stylesheet and the pill would render unstyled.
-          <span className={clsx("pill mb-0.5", toneClass[tone] ?? toneClass.accent)}>
-            {delta}
-          </span>
-        )}
-      </div>
+      <span className={clsx("stat", statTone[tone] ?? statTone.accent)}>{value}</span>
+      {note && <span className="text-xxs text-muted">{note}</span>}
     </div>
   );
 }
@@ -102,13 +92,11 @@ const statTone: Record<string, string> = {
 /**
  * A labelled proportional bar.
  *
- * Replaces lists of small pills in cards sized for charts -- the severity
- * breakdown in particular was five short pills adrift in a tall box. A bar
- * uses the width the card already has and makes the proportions readable
- * without a second glance at the numbers.
+ * Instead of a list of pills: a bar uses the width the card already has and
+ * makes the proportions readable without a second glance at the numbers.
  */
-export function BarRow({ label, value, max, tone = "accent", suffix }: {
-  label: ReactNode; value: number; max: number; tone?: string; suffix?: ReactNode;
+export function BarRow({ label, value, max, suffix }: {
+  label: ReactNode; value: number; max: number; suffix?: ReactNode;
 }) {
   const pct = max > 0 ? Math.max(2, Math.round((value / max) * 100)) : 0;
   return (
@@ -118,21 +106,12 @@ export function BarRow({ label, value, max, tone = "accent", suffix }: {
         <span className="text-[13px] font-medium tabular-nums shrink-0">{suffix ?? value}</span>
       </div>
       <div className="h-2 rounded-full bg-raised overflow-hidden">
-        <div className={clsx("h-full rounded-full", barTone[tone] ?? barTone.accent)}
+        <div className="h-full rounded-full bg-danger"
              style={{ width: `${pct}%` }} />
       </div>
     </div>
   );
 }
-
-const barTone: Record<string, string> = {
-  accent: "bg-accent",
-  danger: "bg-danger",
-  warn: "bg-warn",
-  ok: "bg-ok",
-  critical: "bg-critical",
-  faint: "bg-faint",
-};
 
 export function Table({ head, children }: { head: string[]; children: ReactNode }) {
   return (

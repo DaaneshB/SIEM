@@ -197,7 +197,7 @@ gated on a build-time flag and is absent from `npm run build` output.
 
 | Group | View | Reads |
 |---|---|---|
-| Monitor | Overview | `/api/stats` |
+| Monitor | Overview | `/api/overview`, `/api/health`, `/api/geo`, and `/api/events` for the newest alerts |
 | Monitor | Threat map | `/api/geo` |
 | Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
 | Detect | ATT&CK matrix | `/api/attack-matrix` |
@@ -221,6 +221,14 @@ words first and the OCSF record below (`/api/event/<uid>?summary=1`).
 reports what it decided, before the firewall answers, and is shown as that.
 Every alert is counted once: as High and critical, as a routine scan
 (a port or web scan below High), or as another alert.
+
+Overview is the page to look at every day. Sensors that are silent, down, out
+of reach, quiet or missing traffic are named at the top; once the page has
+loaded and nothing is there, all of them are well. The three alert counts are
+compared with the equally long period before, if the store has it. New
+addresses are the ones with no event before the chosen range. The numbers
+renew every 10 seconds, the countries every 30. Click a name above the chart
+to hide that kind of alert.
 
 The threat map draws nothing without a GeoLite2 database — see
 *Geolocation* below. That is deliberate: an empty map is honest, and
@@ -298,6 +306,7 @@ Full chain, three windows:
 
 # 2  IPS, ELEVATED
 cd IPS; $env:IPS_MODE="alert"; $env:IPS_EXTRA_PORTS="3000"
+$env:IPS_SIEM_EMIT="0"                 # window 1 reads the log: sent as well, every alert counts twice
 .\.venv\Scripts\ips-sniffer.exe
 
 # 3  traffic

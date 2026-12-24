@@ -76,9 +76,9 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
       {data && data.last_ms !== null && (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <Stat label="Events" value={compact(data.stats.total_events)} />
+            <Stat label="Events" value={compact(data.stats.total_events)} tone="ink" />
             <Stat label="High and critical" value={compact(data.stats.alert_counts.high)} tone="danger" />
-            <Stat label="Other alerts" value={compact(data.stats.alert_counts.other)} tone="warn" />
+            <Stat label="Other alerts" value={compact(data.stats.alert_counts.other)} />
             <Stat label="Routine scans" value={compact(data.stats.alert_counts.scans)} tone="ink" />
           </div>
 
@@ -94,7 +94,7 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
                 <div className="flex flex-col gap-3.5">
                   {classes.map(([name, n]) => (
                     <BarRow key={name} label={titleOf(name)} value={n} max={classes[0][1]}
-                            suffix={compact(n)} tone="danger" />
+                            suffix={compact(n)} />
                   ))}
                 </div>
               </State>
@@ -198,7 +198,7 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
                 {b.blocked > 0 && <span className="w-1.5 h-1.5 mb-0.5 rounded-full bg-ink" />}
                 <span
                   className={clsx("w-full rounded-t-sm",
-                                  b.high > 0 ? "bg-danger" : b.alerts > 0 ? "bg-warn" : "bg-faint")}
+                                  b.high > 0 ? "bg-danger" : b.alerts > 0 ? "bg-accent" : "bg-faint")}
                   style={{ height: 4 + 40 * Math.sqrt(b.events / most) }}
                 />
               </div>
@@ -212,7 +212,7 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xxs text-faint">
         <Key className="bg-danger rounded-sm">High or critical</Key>
-        <Key className="bg-warn rounded-sm">Other alerts and scans</Key>
+        <Key className="bg-accent rounded-sm">Other alerts and scans</Key>
         <Key className="bg-faint rounded-sm">No alert</Key>
         <Key className="bg-ink rounded-full">Blocked by the IPS</Key>
       </div>

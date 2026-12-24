@@ -47,10 +47,15 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 
 ROUTES = [
-    "/", "/api/filters", "/api/stats", "/api/events", "/api/correlations",
+    "/", "/api/filters", "/api/stats", "/api/overview", "/api/events", "/api/correlations",
     "/api/attack-matrix", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
+
+
+def test_the_overview_window_is_in_minutes(client):
+    view = client.get("/api/overview?window=60").get_json()
+    assert view["bucket_seconds"] == 60 and len(view["timeline"]) == 61
 
 
 @pytest.mark.parametrize("route", ROUTES)

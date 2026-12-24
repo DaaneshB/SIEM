@@ -333,9 +333,14 @@ def _int_arg(name: str, default: Optional[int] = None,
     return value
 
 
+def _window_minutes() -> Optional[int]:
+    """The `window` (minutes) the client asked for, if any."""
+    return _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
+
+
 def _since_ms() -> Optional[int]:
-    """Start of the `window` (minutes) the client asked for, if any."""
-    minutes = _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
+    """Start of the `window` the client asked for, if any."""
+    minutes = _window_minutes()
     return int(time.time() * 1000) - minutes * 60_000 if minutes else None
 
 
@@ -453,12 +458,20 @@ def api_stats():
     return jsonify(stats)
 
 
+@app.route("/api/overview")
+def api_overview():
+    """The numbers on the first page. Sensors, countries and the newest
+    alerts come from the routes the other pages use."""
+    minutes = _window_minutes()
+    return jsonify(_store().overview(minutes * 60 if minutes else None))
+
+
 @app.route("/api/geo")
 def api_geo():
     """Events per country, for the threat map.
 
-    Its own route, not part of /api/stats: it reads every distinct source
-    address, and Overview polls /api/stats every five seconds.
+    Its own route, not part of /api/overview: it reads every distinct source
+    address, and Overview asks for the rest more often.
     """
     return jsonify(geoip.by_country(_store().source_totals(**_filters())))
 

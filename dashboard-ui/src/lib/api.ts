@@ -28,6 +28,36 @@ export interface Stats {
   timeline?: { bucket_ms: number; total: number; alerts: number }[];
 }
 
+type AlertCounts = Stats["alert_counts"];
+
+export interface SourceRow {
+  src_ip: string;
+  events: number;
+  alerts: number;
+  high: number;
+  /** Addresses there are in all. The list is only the first ten. */
+  total: number;
+}
+
+export interface OverviewData {
+  counts: AlertCounts & { events: number };
+  /** The period before, equally long. Null if it is not in the store. */
+  previous: AlertCounts | null;
+  ips: {
+    detected: number;
+    /** Only blocks the IPS log confirms. */
+    blocked: number;
+    addresses_blocked: number;
+    failed: number;
+  };
+  bucket_seconds: number;
+  /** Every bucket of the range, empty ones too. */
+  timeline: (AlertCounts & { bucket_ms: number; ips_detected: number; ips_blocked: number })[];
+  top_sources: SourceRow[];
+  /** Null if the store holds nothing older than the range. */
+  new_sources: SourceRow[] | null;
+}
+
 export interface GeoTotals {
   available: boolean;
   status: string;
@@ -78,6 +108,8 @@ export interface SensorHealth {
   errors: number;
   block_failures: number;
   packet_drops?: number;
+  /** What the last check, or the loss, said. */
+  detail?: string | null;
   restarts: number;
 }
 
@@ -176,6 +208,7 @@ export type Filters = {
 
 export const api = {
   stats: (f: Filters = {}) => get<Stats>("/api/stats", f),
+  overview: (window?: number) => get<OverviewData>("/api/overview", { window }),
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
   event: (uid: string) => get<EventRecord>(`/api/event/${encodeURIComponent(uid)}`, { summary: 1 }),
