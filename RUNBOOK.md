@@ -198,7 +198,7 @@ gated on a build-time flag and is absent from `npm run build` output.
 | Group | View | Reads |
 |---|---|---|
 | Monitor | Overview | `/api/stats` |
-| Monitor | Threat map | `/api/stats` (`geo` block) |
+| Monitor | Threat map | `/api/geo` |
 | Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
 | Detect | ATT&CK matrix | `/api/attack-matrix` |
 | Detect | Detections | `/api/events` filtered to alerts |
@@ -674,8 +674,18 @@ reads `unknown` and the map renders an honest empty state rather than
 invented dots.
 
 ```powershell
-pip install geoip2
+.\.venv\Scripts\python.exe -m pip install geoip2
 $env:SOC_GEOIP_DB = "C:\path\to\GeoLite2-Country.mmdb"
+```
+
+Set it before starting `soc-dashboard`, which opens the file once. Under
+Compose the package is in the image and the path is already set; copy the file
+onto the store volume and restart:
+
+```bash
+chmod 644 GeoLite2-Country.mmdb      # the container is not root
+docker compose cp GeoLite2-Country.mmdb dashboard:/var/lib/soc/
+docker compose restart dashboard
 ```
 
 Download it yourself from MaxMind — it is their data under their licence and

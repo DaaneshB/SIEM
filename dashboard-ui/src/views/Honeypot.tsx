@@ -26,17 +26,13 @@ export function Honeypot() {
   const [selected, setSelected] = useState<string | null>(null);
   const stats = usePoll<Stats>(() => api.stats({ source: "honeypot" }), 15000);
   const events = usePoll<EventRow[]>(
-    () => api.events({ source: "honeypot", limit: 200 }), 15000);
+    () => api.events({ source: "honeypot", limit: 25 }), 15000);
 
   const rows = events.data ?? [];
-  const byPort = new Map<number, number>();
-  for (const row of rows) {
-    if (row.dst_port === null || row.dst_port === undefined) continue;
-    byPort.set(row.dst_port, (byPort.get(row.dst_port) ?? 0) + 1);
-  }
-  const ports = [...byPort.entries()]
-    .map(([port, n]) => ({ port, label: PORT_NAMES[port] ?? String(port), n }))
-    .sort((a, b) => b.n - a.n);
+  // Counted by the server over every event, not over the page of rows above.
+  const ports = (stats.data?.top_ports ?? []).map(({ port, events: n }) => ({
+    port, n, label: PORT_NAMES[port] ?? String(port),
+  }));
 
   const classes = Object.entries(stats.data?.by_attack_class ?? {})
     .sort((a, b) => b[1] - a[1]);
@@ -58,15 +54,15 @@ export function Honeypot() {
           </Card>
         ) : (
           <>
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Stat label="Connections" value={compact(stats.data.total_events)} />
               <Stat label="Findings" value={compact(stats.data.total_alerts)} tone="danger" />
-              <Stat label="Unique sources" value={compact(stats.data.top_sources?.length ?? 0)} />
+              <Stat label="Unique sources" value={compact(stats.data.unique_sources)} />
               <Stat label="Last seen"
                     value={<span className="text-[15px]">{dateTimeOf(stats.data.last_event_ms)}</span>} />
             </div>
 
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <Card title="Connections by port">
                 <State empty={ports.length === 0}>
                   <div className="h-[260px]">
@@ -116,7 +112,7 @@ export function Honeypot() {
                   not -- it drills into the explorer instead. */}
               <State empty={rows.length === 0}>
                 <Table head={["Time", "Source IP", "Port", "Attack class", ...REQUEST_HEAD]}>
-                  {rows.slice(0, 25).map((row) => (
+                  {rows.map((row) => (
                     <tr key={row.uid} onClick={() => setSelected(row.uid)}
                         className="hover:bg-raised/60 cursor-pointer">
                       <td className="td font-mono text-xxs whitespace-nowrap">

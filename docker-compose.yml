@@ -119,6 +119,10 @@ services:
       # starts one (the `proxy` service) on 127.0.0.1:5101.
       SOC_DASHBOARD_TOKEN: ${SOC_DASHBOARD_TOKEN:?set SOC_DASHBOARD_TOKEN -- a dashboard published off loopback refuses to serve without one; see the comment in docker-compose.yml}
       SOC_DASHBOARD_PORT: "5100"
+      # Optional, for the threat map. Not in the image (MaxMind's licence):
+      # docker compose cp GeoLite2-Country.mmdb dashboard:/var/lib/soc/
+      # docker compose restart dashboard
+      SOC_GEOIP_DB: /var/lib/soc/GeoLite2-Country.mmdb
     ports:
       - "127.0.0.1:5100:5100"
     volumes:

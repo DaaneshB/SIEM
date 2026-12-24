@@ -97,7 +97,7 @@ from typing import Any, Optional
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from soc_core import taxonomy
+from soc_core import geoip, taxonomy
 from soc_core.store import EventStore
 from soc_core.store.sqlite_store import SCHEMA_VERSION
 
@@ -428,6 +428,16 @@ def api_stats():
         stats["timeline"][0]["bucket_seconds"] if stats["timeline"] else 60
     )
     return jsonify(stats)
+
+
+@app.route("/api/geo")
+def api_geo():
+    """Events per country, for the threat map.
+
+    Its own route, not part of /api/stats: it reads every distinct source
+    address, and Overview polls /api/stats every five seconds.
+    """
+    return jsonify(geoip.by_country(_store().source_totals(**_filters())))
 
 
 @app.route("/api/correlations")

@@ -20,6 +20,9 @@ dependencies = []
 [project.optional-dependencies]
 detect = ["pyyaml>=6"]
 dashboard = ["flask>=3"]
+# Country lookup for the threat map. Also needs a GeoLite2 database file,
+# which is not redistributed here (soc_core/geoip.py).
+geoip = ["geoip2>=4"]
 # The WSGI server the dashboard's own docstring tells you to use. An extra
 # rather than a dashboard dependency: running the Flask development server on
 # loopback is a supported way to use this, and `pip install soc-core[dashboard]`

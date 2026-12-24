@@ -46,7 +46,7 @@ export function Overview() {
         <Stat label="Sensors" value={Object.keys(data?.by_source ?? {}).length} tone="ok" />
       </div>
 
-      <div className="grid lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <Card title="Events over time" className="lg:col-span-2">
           <State empty={timeline.length === 0}>
             <div className="h-56">

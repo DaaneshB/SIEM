@@ -48,7 +48,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/health", "/api/ops",
+    "/api/attack-matrix", "/api/geo", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
 
@@ -1315,3 +1315,61 @@ def test_metrics_counts_stream_clients_and_dropped_events(
     assert gauge("soc_stream_dropped_events_total") >= 1, (
         "events were skipped to keep the feed current and nothing recorded it")
     assert gauge("soc_stream_clients") == 0
+
+
+# --------------------------------------------------------------------------
+# Totals the charts read
+# --------------------------------------------------------------------------
+
+def _honeypot_events(count: int, port: int = 23) -> list[dict]:
+    """`count` connections, each from its own documentation address."""
+    from soc_core.mappers.honeypot import map_record
+
+    return [map_record({
+        "service": "telnet", "src_ip": f"203.0.113.{i + 1}", "src_port": 40000 + i,
+        "dst_port": port, "time_ms": 1796000000000 + i, "duration_ms": 10,
+        "bytes_received": 0, "bytes_captured": 0, "truncated": False,
+        "payload": "", "payload_hex": "", "credentials": [["root", "x"]],
+        "detail": {"phase": "login"},
+    }) for i in range(count)]
+
+
+def test_unique_sources_and_ports_count_every_event(client):
+    """The honeypot page used the length of `top_sources`, which stops at
+    ten, and counted ports over the newest 200 events."""
+    import soc_core.dashboard.app as app_module
+
+    app_module._store().insert_many(
+        _honeypot_events(230) + _honeypot_events(5, port=445))
+    stats = client.get("/api/stats?source=honeypot").get_json()
+    assert stats["unique_sources"] == 230
+    assert [(p["port"], p["events"]) for p in stats["top_ports"]] == [(23, 230), (445, 5)]
+    assert len(stats["top_sources"]) == 10
+
+
+@pytest.mark.parametrize("query", ["", "source=ips", "alerts_only=1"])
+def test_the_map_accounts_for_every_event(client, query):
+    """Addresses with no country are listed beside the map, not dropped."""
+    geo = client.get(f"/api/geo?{query}").get_json()
+    stats = client.get(f"/api/stats?{query}").get_json()
+    rows = geo["countries"] + geo["scopes"]
+    assert sum(r["events"] for r in rows) == stats["total_events"]
+    assert sum(r["alerts"] for r in rows) == stats["total_alerts"]
+
+
+def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
+    """The map asked /api/stats for a `geo` block that no code produced."""
+    from soc_core import geoip
+
+    # Only documentation addresses are allowed in here, and those have no
+    # country, so one of them is given one.
+    real = geoip.locate
+    monkeypatch.setattr(geoip, "locate", lambda address: (
+        geoip.Location("NL", "Netherlands", mappable=True)
+        if address == "198.51.100.23" else real(address)))
+    events = client.get("/api/stats?src_ip=198.51.100.23").get_json()["total_events"]
+    geo = client.get("/api/geo").get_json()
+    assert events > 0
+    assert [(c["code"], c["name"], c["events"]) for c in geo["countries"]] == [
+        ("NL", "Netherlands", events)]
+    assert "documentation" in [s["code"] for s in geo["scopes"]]

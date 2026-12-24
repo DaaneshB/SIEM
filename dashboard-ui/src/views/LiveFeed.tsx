@@ -65,7 +65,7 @@ export function LiveFeed() {
           )}
           <button
             onClick={() => (paused ? resume() : setPaused(true))}
-            className="pill bg-raised text-muted hover:text-ink"
+            className="pill py-1.5 md:py-0.5 bg-raised text-muted hover:text-ink"
           >
             {paused ? <Play size={11} /> : <Pause size={11} />}
             {paused ? "Resume" : "Pause"}
@@ -79,7 +79,7 @@ export function LiveFeed() {
             <li
               key={row.uid}
               onClick={() => setSelected(row.uid)}
-              className="flex items-center gap-3 px-4 py-2.5 hover:bg-raised/60 cursor-pointer"
+              className="flex flex-wrap md:flex-nowrap items-center gap-x-3 gap-y-1 px-4 py-2.5 hover:bg-raised/60 cursor-pointer"
             >
               <span className="font-mono text-xxs text-faint tabular-nums w-[64px] shrink-0">
                 {timeOf(row.time_ms)}
@@ -87,10 +87,12 @@ export function LiveFeed() {
               <Pill tone={severityTone(row.severity_id)}>
                 {SEVERITY[row.severity_id]?.label ?? "Unknown"}
               </Pill>
-              <span className="font-mono text-[12px] w-[120px] shrink-0 truncate">
+              <span className="font-mono text-[12px] break-all grow md:grow-0 md:w-[120px] md:shrink-0 md:truncate"
+                    title={row.src_ip ?? undefined}>
                 {row.src_ip ?? "--"}
               </span>
-              <span className="text-[13px] min-w-0 flex-1 truncate">
+              {/* On a phone the row wraps here, to a second line. */}
+              <span className="text-[13px] min-w-0 flex-1 basis-[40%] md:basis-0 truncate">
                 {row.attack_class ? titleOf(row.attack_class) : row.class_name}
                 {row.http_path && (
                   <span className="text-faint font-mono text-xxs ml-2">

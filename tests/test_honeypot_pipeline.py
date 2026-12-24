@@ -143,6 +143,8 @@ def test_a_malformed_line_is_skipped_not_fatal(tmp_path):
     ("127.0.0.1", "loopback", False),
     ("100.64.0.1", "cgnat", False),
     ("2001:db8::1", "documentation", False),
+    ("::ffff:192.0.2.1", "documentation", False),
+    ("ff02::1", "multicast", False),
     ("not-an-address", "unknown", False),
     (None, "unknown", False),
 ])
@@ -163,6 +165,65 @@ def test_geoip_says_plainly_when_it_cannot_locate(monkeypatch):
     geoip.reset()
     assert geoip.available() is False
     assert "no geo database" in geoip.status()
+
+
+def test_a_second_thread_waits_for_the_database_to_open(monkeypatch):
+    """It got "unknown" instead, and `locate` cached that answer for good."""
+    import threading
+
+    opening, finish = threading.Event(), threading.Event()
+    reader = geoip._Reader()
+    loads = []
+
+    def slow_load():
+        loads.append(1)
+        opening.set()
+        finish.wait(5)
+        reader._reader = "open"
+
+    monkeypatch.setattr(reader, "_load", slow_load)
+    first = threading.Thread(target=reader._open)
+    first.start()
+    assert opening.wait(5)
+    seen = []
+    second = threading.Thread(target=lambda: seen.append(reader._open()))
+    second.start()
+    second.join(0.1)
+    finish.set()
+    first.join(5)
+    second.join(5)
+    assert seen == ["open"]
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("kind,ok", [
+    ("GeoLite2-Country", True), ("GeoLite2-City", True), ("GeoLite2-ASN", False)])
+def test_a_database_without_countries_is_refused(monkeypatch, tmp_path, kind, ok):
+    """An ASN file loaded without complaint and every lookup came back empty."""
+    import sys
+    from types import SimpleNamespace as NS
+
+    class Reader:
+        country = city = staticmethod(lambda address: None)
+
+        def __init__(self, path):
+            pass
+
+        def metadata(self):
+            return NS(database_type=kind)
+
+        def close(self):
+            pass
+
+    database = NS(Reader=Reader)
+    monkeypatch.setitem(sys.modules, "geoip2", NS(database=database))
+    monkeypatch.setitem(sys.modules, "geoip2.database", database)
+    path = tmp_path / "file.mmdb"
+    path.touch()
+    monkeypatch.setenv(geoip.GEOIP_DB_ENV, str(path))
+    reader = geoip._Reader()
+    assert (reader._open() is not None) is ok
+    assert ok or kind in reader.error
 
 
 # --- credential disclosure ------------------------------------------------

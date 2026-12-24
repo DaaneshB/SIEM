@@ -29,7 +29,7 @@ export function Sensors() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {sensors.map((s) => (
           <div key={s.sensor}
                className={clsx("card p-4 flex flex-col gap-2.5 border-l-4 min-h-[128px] justify-center",

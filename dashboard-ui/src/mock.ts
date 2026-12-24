@@ -50,6 +50,7 @@ const EVENTS = rows(240);
 const STATS = {
   total_events: 48_213,
   total_alerts: 3_104,
+  unique_sources: 1_274,
   first_event_ms: NOW - 86_400_000,
   last_event_ms: NOW - 12_000,
   by_source: { honeypot: 31_002, ips: 11_890, labctl: 5_321 },
@@ -65,35 +66,39 @@ const STATS = {
   top_paths: PATHS.map((path, i) => ({
     path, requests: 6_100 - i * 1_050, alerts: i * 210,
   })),
+  top_ports: PORTS.map((port, i) => ({
+    port, events: 9_167 - i * 1_600, alerts: 700 - i * 90,
+  })),
   bucket_seconds: 300,
   timeline: Array.from({ length: 48 }, (_, i) => ({
     bucket_ms: NOW - (47 - i) * 300_000,
     total: 420 + Math.round(260 * Math.sin(i / 3.1)) + (i % 5) * 31,
     alerts: 40 + Math.round(26 * Math.sin(i / 2.3)) + (i % 3) * 7,
   })),
-  geo: {
-    available: true,
-    status: "GeoLite2-Country (sample)",
-    countries: [
-      { code: "CN", name: "China", events: 9120, alerts: 1210 },
-      { code: "RU", name: "Russia", events: 6840, alerts: 980 },
-      { code: "US", name: "United States", events: 4310, alerts: 402 },
-      { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
-      { code: "IN", name: "India", events: 2140, alerts: 190 },
-      { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
-      { code: "DE", name: "Germany", events: 1180, alerts: 98 },
-      { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
-      { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
-      { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
-      { code: "FR", name: "France", events: 410, alerts: 24 },
-      { code: "SG", name: "Singapore", events: 300, alerts: 19 },
-    ],
-    scopes: [
-      { code: "documentation", name: "Documentation (RFC 5737)", events: 5_104 },
-      { code: "loopback", name: "Loopback", events: 2_210 },
-      { code: "private", name: "Private use", events: 1_340 },
-    ],
-  },
+};
+
+const GEO = {
+  available: true,
+  status: "GeoLite2-Country (sample)",
+  countries: [
+    { code: "CN", name: "China", events: 9120, alerts: 1210 },
+    { code: "RU", name: "Russia", events: 6840, alerts: 980 },
+    { code: "US", name: "United States", events: 4310, alerts: 402 },
+    { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
+    { code: "IN", name: "India", events: 2140, alerts: 190 },
+    { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
+    { code: "DE", name: "Germany", events: 1180, alerts: 98 },
+    { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
+    { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
+    { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
+    { code: "FR", name: "France", events: 410, alerts: 24 },
+    { code: "SG", name: "Singapore", events: 300, alerts: 19 },
+  ],
+  scopes: [
+    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 0 },
+    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0 },
+    { code: "private", name: "Private use", events: 1_340, alerts: 0 },
+  ],
 };
 
 const MATRIX = {
@@ -142,10 +147,14 @@ export function installMocks(): void {
     if (path.pathname === "/api/stats") {
       const source = path.searchParams.get("source");
       if (source === "honeypot") {
-        return json({ ...STATS, total_events: 31_002, total_alerts: 2_104 });
+        return json({
+          ...STATS, total_events: 31_002, total_alerts: 2_104, unique_sources: 1_102,
+          by_source: { honeypot: 31_002 },
+        });
       }
       return json(STATS);
     }
+    if (path.pathname === "/api/geo") return json(GEO);
     if (path.pathname === "/api/events") {
       const limit = Number(path.searchParams.get("limit") ?? 100);
       const offset = Number(path.searchParams.get("offset") ?? 0);

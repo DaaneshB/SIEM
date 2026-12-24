@@ -26,7 +26,7 @@ export function Matrix() {
   return (
     <State loading={loading && !data} error={error}>
       <State empty={cells.length === 0}>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {[...byTactic.entries()].map(([tactic, list]) => (
             <Card key={tactic} title={TACTICS[tactic] ?? tactic}>
               <div className="flex flex-col gap-1.5">

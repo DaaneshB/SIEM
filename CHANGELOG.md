@@ -109,6 +109,11 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   often send the password in that field.
 
 ### Fixed
+- The dashboard's threat map never drew anything: it read a `geo` block that
+  no route sent. It now reads `/api/geo`. The image has the `geoip` extra.
+- The honeypot page's "Unique sources" stopped at 10, and its ports were
+  counted over the newest 200 events only.
+- The dashboard is usable on a phone: the list of views is behind a button.
 - `ipsd` kept running when a worker, blocker or SIEM thread died. It now stops
   with exit code 3 and is restarted.
 - `ipsd` did not see VLAN-tagged frames or IPv6 packets with extension

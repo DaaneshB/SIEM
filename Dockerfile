@@ -121,10 +121,10 @@ RUN groupadd --system --gid 10001 soc \
 
 # The wheel is mounted, not copied: a COPY would leave it in a layer of the
 # published image forever. Extras: dashboard (Flask), detect (PyYAML, for the
-# rule loader the backtest commands use), server (gunicorn).
+# rule loader the backtest commands use), server (gunicorn), geoip (threat map).
 RUN --mount=type=bind,from=build,source=/dist,target=/dist \
     pip install --no-cache-dir --only-binary=:all: \
-        "$(ls /dist/soc_core-*.whl)[dashboard,detect,server]"
+        "$(ls /dist/soc_core-*.whl)[dashboard,detect,server,geoip]"
 
 USER soc
 WORKDIR /var/lib/soc

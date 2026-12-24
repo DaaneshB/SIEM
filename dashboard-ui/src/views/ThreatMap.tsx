@@ -1,4 +1,4 @@
-import { api, Stats } from "@/lib/api";
+import { api, GeoTotals } from "@/lib/api";
 import { usePoll } from "@/lib/usePoll";
 import { Card, State, Table } from "@/components/ui";
 import { compact } from "@/lib/format";
@@ -18,25 +18,24 @@ import { compact } from "@/lib/format";
  * (which is how dashboards end up with a marker in the Gulf of Guinea).
  */
 export function ThreatMap() {
-  const { data, error, loading } = usePoll<Stats & { geo?: GeoPayload }>(
-    () => api.stats() as Promise<Stats & { geo?: GeoPayload }>, 10000);
+  const { data: geo, error, loading } = usePoll<GeoTotals>(() => api.geo(), 30000);
 
-  const geo = data?.geo;
   const countries = geo?.countries ?? [];
   const scopes = geo?.scopes ?? [];
   const max = Math.max(1, ...countries.map((c) => c.events));
 
   return (
-    <State loading={loading && !data} error={error}>
-      <div className="grid lg:grid-cols-3 gap-4">
+    <State loading={loading && !geo} error={error}>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <Card title="Attack origin" className="lg:col-span-2">
           {!geo?.available ? (
             <div className="flex flex-col items-center justify-center py-12 gap-2 text-center">
               <p className="text-[13px] text-muted">No geolocation database loaded</p>
-              <p className="text-xxs text-faint max-w-md">
-                {geo?.status ?? "Set SOC_GEOIP_DB to a GeoLite2 Country database."}{" "}
-                Until then nothing is plotted — an empty map is honest where
-                invented coordinates are not.
+              <p className="text-xxs text-faint w-full max-w-md break-words">
+                {geo?.status}. Point <code>SOC_GEOIP_DB</code> at a GeoLite2 Country
+                database and restart the dashboard. Until then nothing is
+                plotted — an empty map is honest where invented coordinates
+                are not.
               </p>
             </div>
           ) : (
@@ -47,20 +46,22 @@ export function ThreatMap() {
         </Card>
 
         <div className="flex flex-col gap-4">
-          <Card title="Top countries">
+          <Card title="Countries">
             <State empty={countries.length === 0}>
-              <Table head={["Country", "Events", "Alerts"]}>
-                {countries.slice(0, 12).map((c) => (
-                  <tr key={c.code} className="hover:bg-raised/60">
-                    <td className="td">
-                      <span className="font-mono text-xxs text-faint mr-2">{c.code}</span>
-                      {c.name}
-                    </td>
-                    <td className="td tabular-nums">{compact(c.events)}</td>
-                    <td className="td tabular-nums text-danger">{compact(c.alerts)}</td>
-                  </tr>
-                ))}
-              </Table>
+              <div className="-m-4 p-4 max-h-[480px] overflow-y-auto">
+                <Table head={["Country", "Events", "Alerts"]}>
+                  {countries.map((c) => (
+                    <tr key={c.code} className="hover:bg-raised/60">
+                      <td className="td">
+                        <span className="font-mono text-xxs text-faint mr-2">{c.code}</span>
+                        {c.name}
+                      </td>
+                      <td className="td tabular-nums">{compact(c.events)}</td>
+                      <td className="td tabular-nums text-danger">{compact(c.alerts)}</td>
+                    </tr>
+                  ))}
+                </Table>
+              </div>
             </State>
           </Card>
 
@@ -86,13 +87,6 @@ export function ThreatMap() {
   );
 }
 
-export interface GeoPayload {
-  available: boolean;
-  status: string;
-  countries: { code: string; name: string; events: number; alerts: number }[];
-  scopes: { code: string; name: string; events: number }[];
-}
-
 /**
  * A tile-grid map: one equal square per country, placed on a coarse
  * geographic grid, shaded by volume.
@@ -109,11 +103,12 @@ export interface GeoPayload {
  * trade for a view whose only claim is "most of this came from here".
  */
 function WorldChoropleth({ countries, max }: {
-  countries: GeoPayload["countries"]; max: number;
+  countries: GeoTotals["countries"]; max: number;
 }) {
   const byCode = new Map(countries.map((c) => [c.code, c]));
   const cols = Math.max(...TILES.map((t) => t.c)) + 1;
   const rows = Math.max(...TILES.map((t) => t.r)) + 1;
+  const untiled = countries.filter((c) => !TILES.some((t) => t.code === c.code));
   const SIZE = 26;
   const GAP = 3;
 
@@ -167,6 +162,11 @@ function WorldChoropleth({ countries, max }: {
         Equal-area tiles on a coarse geographic grid, not a projection.
         Country-level resolution is all GeoLite2 gives, so nothing finer is drawn.
       </p>
+      {untiled.length > 0 && (
+        <p className="text-xxs text-faint mt-1">
+          Not on the grid: {untiled.map((c) => `${c.name} (${compact(c.events)})`).join(", ")}.
+        </p>
+      )}
     </div>
   );
 }

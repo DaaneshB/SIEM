@@ -63,7 +63,7 @@
     @apply bg-surface border border-line rounded-xl;
   }
   .card-head {
-    @apply flex items-center justify-between px-4 py-3 border-b border-line;
+    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3 border-b border-line;
   }
   .card-title {
     @apply text-[13px] font-medium text-ink;
@@ -85,7 +85,7 @@
     @apply bg-raised text-accent;
   }
   .nav-item {
-    @apply flex items-center gap-2 px-3 py-1.5 rounded-lg text-[13px]
+    @apply flex items-center gap-2 px-3 py-1.5 min-h-11 md:min-h-0 rounded-lg text-[13px]
            text-muted hover:text-ink hover:bg-raised transition-colors
            cursor-pointer w-full text-left;
   }

@@ -1,8 +1,8 @@
-import { ReactNode } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { clsx } from "clsx";
 import {
   Activity, Crosshair, Globe2, Grid3x3, HeartPulse, Layers,
-  Moon, Radar, Search, Server, Sun,
+  Menu, Moon, Radar, Search, Server, Sun, X,
 } from "lucide-react";
 import { useTheme } from "@/lib/useTheme";
 
@@ -46,11 +46,52 @@ export function Shell({ view, onView, children }: {
   view: string; onView: (id: string) => void; children: ReactNode;
 }) {
   const [theme, toggleTheme] = useTheme();
+  // Below `md` the list of views slides over the page instead of standing
+  // beside it, where it took more than half of a phone's width.
+  const [menuOpen, setMenuOpen] = useState(false);
   const current = VIEWS.find((v) => v.id === view) ?? VIEWS[0];
+
+  const menu = useRef<HTMLElement>(null);
+  const page = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+
+  // Open, the menu is the only thing on screen that can be used; closed,
+  // focus goes back to the button that opened it.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const main = page.current;
+    const button = opener.current;
+    const close = () => setMenuOpen(false);
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    const wide = window.matchMedia("(min-width: 768px)");
+    if (main) main.inert = true;
+    menu.current?.querySelector<HTMLElement>("[aria-current]")?.focus();
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("hashchange", close);
+    wide.addEventListener("change", close);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("hashchange", close);
+      wide.removeEventListener("change", close);
+      if (main) main.inert = false;
+      button?.focus();
+    };
+  }, [menuOpen]);
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="w-56 shrink-0 bg-surface border-r border-line flex flex-col overflow-y-auto">
+      {menuOpen && (
+        <div className="fixed inset-0 z-20 bg-black/40 md:hidden"
+             onClick={() => setMenuOpen(false)} />
+      )}
+      <aside id="views"
+             ref={menu}
+             {...(menuOpen ? { role: "dialog", "aria-modal": true, "aria-label": "Views" } : {})}
+             className={clsx(
+               "w-56 shrink-0 bg-surface border-r border-line flex-col overflow-y-auto",
+               "fixed inset-y-0 left-0 z-30 md:static md:flex",
+               menuOpen ? "flex" : "hidden",
+             )}>
         <div className="flex items-center gap-2.5 px-4 pt-4 pb-5">
           <div className="w-8 h-8 rounded-lg bg-accent/15 text-accent grid place-items-center shrink-0">
             <Radar size={17} />
@@ -59,6 +100,13 @@ export function Shell({ view, onView, children }: {
             <h1 className="text-[13px] font-semibold leading-tight">SOC platform</h1>
             <p className="text-xxs text-faint leading-tight">Unified view</p>
           </div>
+          <button
+            onClick={() => setMenuOpen(false)}
+            aria-label="Close menu"
+            className="md:hidden ml-auto -my-2 -mr-2 grid place-items-center w-11 h-11 rounded-lg text-muted hover:bg-raised hover:text-ink"
+          >
+            <X size={18} />
+          </button>
         </div>
 
         <nav className="flex-1 flex flex-col gap-5 px-2.5">
@@ -68,7 +116,7 @@ export function Shell({ view, onView, children }: {
               {VIEWS.filter((v) => v.group === groupId).map((v) => (
                 <button
                   key={v.id}
-                  onClick={() => onView(v.id)}
+                  onClick={() => { setMenuOpen(false); onView(v.id); }}
                   aria-current={v.id === view ? "page" : undefined}
                   className={clsx("nav-item", v.id === view && "nav-item-active")}
                 >
@@ -94,11 +142,21 @@ export function Shell({ view, onView, children }: {
         </button>
       </aside>
 
-      <main className="flex-1 min-w-0 overflow-y-auto">
-        <header className="sticky top-0 z-10 bg-bg/90 backdrop-blur border-b border-line px-6 py-3">
+      <main ref={page} className="flex-1 min-w-0 overflow-y-auto">
+        <header className="sticky top-0 z-10 bg-bg/90 backdrop-blur border-b border-line px-4 md:px-6 py-3 flex items-center gap-3">
+          <button
+            ref={opener}
+            onClick={() => setMenuOpen(true)}
+            aria-label="Open menu"
+            aria-expanded={menuOpen}
+            aria-controls="views"
+            className="md:hidden grid place-items-center w-11 h-11 -my-2.5 -ml-2.5 rounded-lg text-muted hover:bg-raised hover:text-ink"
+          >
+            <Menu size={18} />
+          </button>
           <h2 className="text-[15px] font-medium">{current.label}</h2>
         </header>
-        <div className="p-6">{children}</div>
+        <div className="p-4 md:p-6">{children}</div>
       </main>
     </div>
   );

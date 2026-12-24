@@ -9,6 +9,8 @@
 export interface Stats {
   total_events: number;
   total_alerts: number;
+  /** Distinct source addresses. `top_sources` is only the first ten. */
+  unique_sources: number;
   first_event_ms: number | null;
   last_event_ms: number | null;
   by_source: Record<string, number>;
@@ -18,8 +20,16 @@ export interface Stats {
   by_class: Record<string, number>;
   top_sources: { src_ip: string; events: number; alerts: number }[];
   top_paths?: { path: string; requests: number; alerts: number }[];
+  top_ports: { port: number; events: number; alerts: number }[];
   bucket_seconds?: number;
   timeline?: { bucket_ms: number; total: number; alerts: number }[];
+}
+
+export interface GeoTotals {
+  available: boolean;
+  status: string;
+  countries: { code: string; name: string; events: number; alerts: number }[];
+  scopes: { code: string; name: string; events: number; alerts: number }[];
 }
 
 export interface EventRow {
@@ -117,6 +127,7 @@ export const api = {
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
   event: (uid: string) => get<Record<string, unknown>>(`/api/event/${encodeURIComponent(uid)}`),
+  geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
   correlations: () => get<Correlation[] | { correlations: Correlation[] }>("/api/correlations"),
   attackMatrix: () => get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix"),
   health: () => get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health"),

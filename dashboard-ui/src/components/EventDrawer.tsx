@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { X } from "lucide-react";
 import { api } from "@/lib/api";
 import { usePoll } from "@/lib/usePoll";
@@ -19,6 +20,13 @@ import { State } from "@/components/ui";
 export function EventDrawer({ uid, onClose }: { uid: string; onClose: () => void }) {
   const { data, error, loading } = usePoll(() => api.event(uid), 0, [uid]);
 
+  // On a phone the drawer covers the page, so there is nothing to click beside it.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
     <div
       className="fixed inset-0 z-40 flex justify-end bg-black/30"
@@ -39,7 +47,7 @@ export function EventDrawer({ uid, onClose }: { uid: string; onClose: () => void
           <button
             onClick={onClose}
             aria-label="Close"
-            className="grid place-items-center w-8 h-8 rounded-lg text-faint hover:bg-raised hover:text-ink"
+            className="grid place-items-center w-11 h-11 md:w-8 md:h-8 rounded-lg text-faint hover:bg-raised hover:text-ink"
           >
             <X size={15} />
           </button>

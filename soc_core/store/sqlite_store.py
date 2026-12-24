@@ -591,15 +591,20 @@ class EventStore:
             params,
         ).fetchone()
 
+        # COUNT(*) OVER () is the number of groups before the LIMIT, so the
+        # number of addresses. COUNT(DISTINCT src_ip) in the totals above
+        # cost that query its covering index.
+        source_rows = self._conn.execute(
+            f"SELECT src_ip, COUNT(*) AS n, SUM(is_alert) AS alerts, "
+            f"COUNT(*) OVER () AS sources "
+            f"FROM events {where} "
+            f"{'AND' if where else 'WHERE'} src_ip IS NOT NULL "
+            f"GROUP BY src_ip ORDER BY alerts DESC, n DESC LIMIT 10",
+            params,
+        ).fetchall()
         top_sources = [
             {"src_ip": row["src_ip"], "events": row["n"], "alerts": row["alerts"]}
-            for row in self._conn.execute(
-                f"SELECT src_ip, COUNT(*) AS n, SUM(is_alert) AS alerts "
-                f"FROM events {where} "
-                f"{'AND' if where else 'WHERE'} src_ip IS NOT NULL "
-                f"GROUP BY src_ip ORDER BY alerts DESC, n DESC LIMIT 10",
-                params,
-            )
+            for row in source_rows
         ]
 
         # Grouped without the query string: a scanner that varies `?id=` would
@@ -624,9 +629,23 @@ class EventStore:
             )
         ]
 
+        # Bounded: a port scan against the IPS can touch every port there is.
+        top_ports = [
+            {"port": row["dst_port"], "events": row["n"], "alerts": row["alerts"]}
+            for row in self._conn.execute(
+                f"SELECT dst_port, COUNT(*) AS n, SUM(is_alert) AS alerts "
+                f"FROM events {where} "
+                f"{'AND' if where else 'WHERE'} dst_port IS NOT NULL "
+                f"GROUP BY dst_port ORDER BY n DESC, dst_port LIMIT 10",
+                params,
+            )
+        ]
+
         return {
             "total_events": totals["total"] or 0,
             "total_alerts": totals["alerts"] or 0,
+            # Not len(top_sources), which stops at its LIMIT.
+            "unique_sources": source_rows[0]["sources"] if source_rows else 0,
             "first_event_ms": totals["first_ms"],
             "last_event_ms": totals["last_ms"],
             "by_source": group("source"),
@@ -636,7 +655,24 @@ class EventStore:
             "by_class": group("class_uid"),
             "top_sources": top_sources,
             "top_paths": top_paths,
+            "top_ports": top_ports,
         }
+
+    def source_totals(self, **filters: Any) -> list[tuple[Optional[str], int, int]]:
+        """(address, events, alerts) for every source address, unlimited.
+
+        Events with no address are one row with None, so the totals add up
+        to the event count.
+        """
+        where, params = _build_where(**filters)
+        return [
+            (row["src_ip"], row["n"], row["alerts"] or 0)
+            for row in self._conn.execute(
+                f"SELECT src_ip, COUNT(*) AS n, SUM(is_alert) AS alerts "
+                f"FROM events {where} GROUP BY src_ip",
+                params,
+            )
+        ]
 
     #: (span_seconds_upper_bound, bucket_seconds). A 6-second simulator run
     #: bucketed at 60s produced a single bar and a useless chart; a 30-day
