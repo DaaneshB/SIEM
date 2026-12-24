@@ -3,9 +3,10 @@ import { api, EventRow } from "@/lib/api";
 import { setParam, useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { Card, Pill, State, Table } from "@/components/ui";
+import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
-import { sensorStyle } from "@/lib/sensors";
+import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { SEVERITY, severityTone, dateTimeOf, titleOf } from "@/lib/format";
 
 const LIMIT = 200;
@@ -55,7 +56,7 @@ export function Detections() {
                 </Pill>
               </td>
               <td className="td max-w-[260px] truncate">{row.rule_name ?? "--"}</td>
-              <td className="td font-mono text-xxs">{row.src_ip ?? "--"}</td>
+              <td className="td text-xxs"><Address ip={row.src_ip} /></td>
               <td className="td">{titleOf(row.attack_class)}</td>
               <RequestCells row={row} />
               <td className="td">
@@ -64,7 +65,7 @@ export function Detections() {
                 </span>
               </td>
               <td className="td">
-                <span className={`pill ${sensorStyle(row.source).pill}`}>{row.source}</span>
+                <span className={`pill ${sensorStyle(row.source).pill}`}>{sensorLabel(row.source)}</span>
               </td>
             </tr>
           ))}

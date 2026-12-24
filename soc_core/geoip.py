@@ -201,6 +201,12 @@ def locate(address: Optional[str]) -> Location:
     return located or UNKNOWN
 
 
+def place_name(address: Optional[str]) -> str:
+    """The country or scope of one address, for a sentence or a label."""
+    place = locate(address)
+    return "Country unknown" if place == UNKNOWN else place.country_name
+
+
 def by_country(totals: Iterable[tuple[Optional[str], int, int]]) -> dict[str, Any]:
     """Add up (address, events, alerts) rows per country, for the threat map.
 

@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 import { api, EventRow, subscribe } from "@/lib/api";
 import { Card, Pill, State } from "@/components/ui";
+import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { useRoute } from "@/lib/route";
-import { sensorStyle } from "@/lib/sensors";
+import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { SEVERITY, severityTone, timeOf, titleOf } from "@/lib/format";
 
 const MAX_ROWS = 300;
@@ -102,10 +103,8 @@ export function LiveFeed() {
               <Pill tone={severityTone(row.severity_id)}>
                 {SEVERITY[row.severity_id]?.label ?? "Unknown"}
               </Pill>
-              <span className="font-mono text-[12px] break-all grow md:grow-0 md:w-[120px] md:shrink-0 md:truncate"
-                    title={row.src_ip ?? undefined}>
-                {row.src_ip ?? "--"}
-              </span>
+              <Address ip={row.src_ip}
+                       className="text-[12px] break-all grow md:grow-0 md:w-[120px] md:shrink-0 md:truncate" />
               {/* On a phone the row wraps here, to a second line. */}
               <span className="text-[13px] min-w-0 flex-1 basis-[40%] md:basis-0 truncate">
                 {row.attack_class ? titleOf(row.attack_class) : row.class_name}
@@ -123,7 +122,7 @@ export function LiveFeed() {
                 </span>
               )}
               <span className={`pill shrink-0 ${sensorStyle(row.source).pill}`}>
-                {row.source}
+                {sensorLabel(row.source)}
               </span>
             </li>
           ))}

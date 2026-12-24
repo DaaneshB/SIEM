@@ -90,6 +90,53 @@ export interface MatrixCell {
   max_sev: number;
 }
 
+/** One address, over the time range asked for. */
+export interface SourceProfile {
+  src_ip: string;
+  /** Country, or what kind of address it is when it has none. */
+  place: string;
+  /** Over everything stored, not only the time range. */
+  first_ms: number | null;
+  last_ms: number | null;
+  ips: {
+    events: number;
+    last_block_ms: number | null;
+    /** The IPS wanted to block, which may have failed. */
+    last_decision_ms: number | null;
+  };
+  stats: Stats;
+  bucket_seconds: number;
+  sensors: SensorActivity[];
+}
+
+interface Activity {
+  events: number;
+  alerts: number;
+  high: number;
+  blocked: number;
+}
+
+export interface SensorActivity extends Activity {
+  sensor: string;
+  timeline: (Activity & { bucket_ms: number })[];
+}
+
+/** An event in words. Every value is text an attacker may have written. */
+export interface EventSummary {
+  headline: string;
+  facts: { label: string; value: string; address?: string; time_ms?: number }[];
+}
+
+export interface EventRecord {
+  summary: EventSummary;
+  event: {
+    time: number;
+    severity_id: number;
+    metadata: { log_provider?: string };
+    [field: string]: unknown;
+  };
+}
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -131,7 +178,9 @@ export const api = {
   stats: (f: Filters = {}) => get<Stats>("/api/stats", f),
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
-  event: (uid: string) => get<Record<string, unknown>>(`/api/event/${encodeURIComponent(uid)}`),
+  event: (uid: string) => get<EventRecord>(`/api/event/${encodeURIComponent(uid)}`, { summary: 1 }),
+  source: (src_ip: string, window?: number) =>
+    get<SourceProfile>("/api/source", { src_ip, window }),
   geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
   // Without a window this route answers for 24 hours, so "all" is ten years.
   correlations: (window = 5_256_000) =>

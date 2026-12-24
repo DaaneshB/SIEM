@@ -13,6 +13,7 @@ const PANES: Record<string, ComponentType> = {
   matrix: lazy(() => import("@/views/Matrix").then((m) => ({ default: m.Matrix }))),
   detections: lazy(() => import("@/views/Detections").then((m) => ({ default: m.Detections }))),
   correlation: lazy(() => import("@/views/Correlation").then((m) => ({ default: m.Correlation }))),
+  attacker: lazy(() => import("@/views/Attacker").then((m) => ({ default: m.Attacker }))),
   explorer: lazy(() => import("@/views/Explorer").then((m) => ({ default: m.Explorer }))),
   sensors: lazy(() => import("@/views/Sensors").then((m) => ({ default: m.Sensors }))),
   honeypot: lazy(() => import("@/views/Honeypot").then((m) => ({ default: m.Honeypot }))),

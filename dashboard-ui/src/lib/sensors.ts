@@ -50,6 +50,13 @@ const STYLES: Record<string, SensorStyle> = {
     edge: "border-l-ok",
     label: "honeypot",
   },
+  // Not a sensor: what the threshold rules concluded from the others.
+  correlation: {
+    pill: "bg-faint/10 text-faint",
+    fill: "rgb(var(--faint))",
+    edge: "border-l-line",
+    label: "threshold rules",
+  },
 };
 
 const UNKNOWN: SensorStyle = {

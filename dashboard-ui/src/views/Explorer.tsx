@@ -2,19 +2,17 @@ import { useState } from "react";
 import { api, EventRow, Filters } from "@/lib/api";
 import { setParam, useRoute } from "@/lib/route";
 import { usePoll, useRangePoll } from "@/lib/usePoll";
-import { Card, Pill, State, Table } from "@/components/ui";
-import { EventDrawer } from "@/components/EventDrawer";
-import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
-import { sensorStyle } from "@/lib/sensors";
-import { SEVERITY, severityTone, dateTimeOf, titleOf } from "@/lib/format";
+import { Card } from "@/components/ui";
+import { EventTable } from "@/components/EventTable";
+import { SEVERITY } from "@/lib/format";
 
 const PAGE = 100;
 
 /** Filter, page, and open one event's full OCSF record. */
 export function Explorer() {
   const { params, range } = useRoute();
-  // Kept in the address, so a drill-down from Correlation or Honeypot arrives
-  // with the source IP applied, and a reload keeps what was chosen here.
+  // Kept in the address, so a link from the attacker page arrives with
+  // the source IP applied, and a reload keeps what was chosen here.
   const filters: Filters = {
     source: params.get("source") ?? undefined,
     attack_class: params.get("attack_class") ?? undefined,
@@ -27,7 +25,6 @@ export function Explorer() {
   const [paged, setPaged] = useState({ list, offset: 0 });
   const offset = paged.list === list ? paged.offset : 0;
   const setOffset = (next: number) => setPaged({ list, offset: next });
-  const [selected, setSelected] = useState<string | null>(null);
 
   const options = usePoll<Record<string, string[]>>(() => api.filters(), 0);
   const page = useRangePoll<EventRow[]>(
@@ -77,34 +74,10 @@ export function Explorer() {
           </div>
         }
       >
-        <State loading={page.loading && !page.data} error={page.error} empty={rows.length === 0}
-               emptyText={offset > 0 ? "No more events"
-                 : params.toString() ? `No match for these filters ${range.phrase}` : undefined}>
-          <Table head={["Time", "Severity", "Source IP", "Port", "Class", "Attack class", ...REQUEST_HEAD, "Sensor"]}>
-            {rows.map((row) => (
-              <tr key={row.uid} onClick={() => setSelected(row.uid)}
-                  className="hover:bg-raised/60 cursor-pointer">
-                <td className="td font-mono text-xxs whitespace-nowrap">{dateTimeOf(row.time_ms)}</td>
-                <td className="td">
-                  <Pill tone={severityTone(row.severity_id)}>
-                    {SEVERITY[row.severity_id]?.label ?? "?"}
-                  </Pill>
-                </td>
-                <td className="td font-mono text-xxs">{row.src_ip ?? "--"}</td>
-                <td className="td tabular-nums">{row.dst_port ?? "--"}</td>
-                <td className="td">{row.class_name}</td>
-                <td className="td">{titleOf(row.attack_class)}</td>
-                <RequestCells row={row} />
-                <td className="td">
-                  <span className={`pill ${sensorStyle(row.source).pill}`}>{row.source}</span>
-                </td>
-              </tr>
-            ))}
-          </Table>
-        </State>
+        <EventTable rows={rows} loading={page.loading && !page.data} error={page.error}
+                    emptyText={offset > 0 ? "No more events"
+                      : params.toString() ? `No match for these filters ${range.phrase}` : undefined} />
       </Card>
-
-      {selected && <EventDrawer uid={selected} onClose={() => setSelected(null)} />}
     </div>
   );
 }

@@ -1,8 +1,8 @@
 import { api, Correlation as Row } from "@/lib/api";
-import { openView } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { Card, State, Table } from "@/components/ui";
-import { sensorStyle } from "@/lib/sensors";
+import { Address } from "@/components/Address";
+import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { compact, dateTimeOf, titleOf } from "@/lib/format";
 
 /** The server sends no more than this, most alerts first. */
@@ -32,20 +32,13 @@ export function Correlation() {
         <State loading={loading && !data} error={error} empty={sorted.length === 0}>
           <Table head={["Source IP", "Sensors", "Seen by", "Attack classes", "Events", "Alerts", "First", "Last"]}>
             {sorted.map((row) => (
-              /* Drill-down, not an OCSF drawer: a correlation row is an
-                 aggregate over many events, so there is no single record
-                 behind it. Opening one would misrepresent what the reader
-                 clicked. The explorer, filtered to this address, is the
-                 honest destination. */
-              <tr key={row.src_ip}
-                  onClick={() => { openView("explorer", { src_ip: row.src_ip }); }}
-                  className="hover:bg-raised/60 cursor-pointer">
-                <td className="td font-mono text-xxs">{row.src_ip}</td>
+              <tr key={row.src_ip} className="hover:bg-raised/60">
+                <td className="td text-xxs"><Address ip={row.src_ip} /></td>
                 <td className="td tabular-nums font-medium">{row.sensors}</td>
                 <td className="td">
                   <div className="flex flex-wrap gap-1">
                     {row.sources.map((s) => (
-                      <span key={s} className={`pill ${sensorStyle(s).pill}`}>{s}</span>
+                      <span key={s} className={`pill ${sensorStyle(s).pill}`}>{sensorLabel(s)}</span>
                     ))}
                   </div>
                 </td>

@@ -10,12 +10,14 @@ import { useTheme } from "@/lib/useTheme";
 export interface ViewDef {
   id: string;
   label: string;
-  group: string;
+  /** Left out for a view that is not in the menu. */
+  group?: string;
   icon: ReactNode;
 }
 
 /**
- * Nine views in four groups, listed once.
+ * Nine views in four groups, and one that is opened by clicking an address,
+ * listed once.
  *
  * There used to be an icon rail beside this panel holding four *group*
  * buttons, each jumping to the first view in its group. Three of the four
@@ -36,6 +38,7 @@ export const VIEWS: ViewDef[] = [
   { id: "matrix", label: "ATT&CK matrix", group: "Detect", icon: <Grid3x3 size={15} /> },
   { id: "detections", label: "Detections", group: "Detect", icon: <Crosshair size={15} /> },
   { id: "correlation", label: "Correlation", group: "Investigate", icon: <Layers size={15} /> },
+  { id: "attacker", label: "Attacker", icon: <Crosshair size={15} /> },
   { id: "explorer", label: "Event explorer", group: "Investigate", icon: <Search size={15} /> },
   { id: "sensors", label: "Sensor health", group: "Operate", icon: <HeartPulse size={15} /> },
   { id: "honeypot", label: "Honeypot", group: "Operate", icon: <Server size={15} /> },
@@ -65,7 +68,9 @@ export function Shell({ view, children }: { view: string; children: ReactNode })
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
     const wide = window.matchMedia("(min-width: 768px)");
     if (main) main.inert = true;
-    menu.current?.querySelector<HTMLElement>("[aria-current]")?.focus();
+    // The attacker page is not in the menu, so there is no current one then.
+    (menu.current?.querySelector<HTMLElement>("[aria-current]")
+      ?? menu.current?.querySelector<HTMLElement>("nav button"))?.focus();
     window.addEventListener("keydown", onKey);
     window.addEventListener("hashchange", close);
     wide.addEventListener("change", close);

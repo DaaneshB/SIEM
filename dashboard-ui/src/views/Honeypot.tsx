@@ -1,8 +1,9 @@
 import { api, EventRow, Stats } from "@/lib/api";
-import { openView, useRoute } from "@/lib/route";
+import { useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { useState } from "react";
 import { BarRow, Card, State, Stat, Table } from "@/components/ui";
+import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { compact, dateTimeOf, titleOf } from "@/lib/format";
@@ -113,8 +114,7 @@ export function Honeypot() {
 
             <Card title="Recent observations">
               {/* Every row here is one event, so every row opens its record.
-                  Top sources below is an aggregate and deliberately does
-                  not -- it drills into the explorer instead. */}
+                  Top sources below is an aggregate and does not. */}
               <State loading={events.loading && !events.data} error={events.error}
                      empty={rows.length === 0}>
                 <Table head={["Time", "Source IP", "Port", "Attack class", ...REQUEST_HEAD]}>
@@ -124,7 +124,7 @@ export function Honeypot() {
                       <td className="td font-mono text-xxs whitespace-nowrap">
                         {dateTimeOf(row.time_ms)}
                       </td>
-                      <td className="td font-mono text-xxs">{row.src_ip ?? "--"}</td>
+                      <td className="td text-xxs"><Address ip={row.src_ip} /></td>
                       <td className="td tabular-nums">
                         {row.dst_port != null
                           ? `${row.dst_port}${PORT_NAMES[row.dst_port] ? ` (${PORT_NAMES[row.dst_port]})` : ""}`
@@ -142,10 +142,8 @@ export function Honeypot() {
               <State empty={(stats.data.top_sources ?? []).length === 0}>
                 <Table head={["Source IP", "Connections", "Findings"]}>
                   {(stats.data.top_sources ?? []).slice(0, 20).map((s) => (
-                    <tr key={s.src_ip}
-                        onClick={() => { openView("explorer", { src_ip: s.src_ip }); }}
-                        className="hover:bg-raised/60 cursor-pointer">
-                      <td className="td font-mono text-xxs">{s.src_ip}</td>
+                    <tr key={s.src_ip} className="hover:bg-raised/60">
+                      <td className="td text-xxs"><Address ip={s.src_ip} /></td>
                       <td className="td tabular-nums">{compact(s.events)}</td>
                       <td className="td tabular-nums text-danger">{compact(s.alerts)}</td>
                     </tr>

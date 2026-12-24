@@ -48,7 +48,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/geo", "/api/health", "/api/ops",
+    "/api/attack-matrix", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
 

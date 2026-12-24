@@ -1,6 +1,7 @@
 import { api, Stats } from "@/lib/api";
 import { useRangePoll } from "@/lib/usePoll";
 import { BarRow, Card, Stat, State, Table } from "@/components/ui";
+import { Address } from "@/components/Address";
 import { sensorStyle } from "@/lib/sensors";
 import { SEVERITY, compact, dateTimeOf, titleOf } from "@/lib/format";
 import {
@@ -105,7 +106,7 @@ export function Overview() {
             <Table head={["Address", "Events", "Alerts"]}>
               {(data?.top_sources ?? []).map((s) => (
                 <tr key={s.src_ip} className="hover:bg-raised/60">
-                  <td className="td font-mono">{s.src_ip}</td>
+                  <td className="td"><Address ip={s.src_ip} /></td>
                   <td className="td tabular-nums">{s.events}</td>
                   <td className="td tabular-nums text-danger">{s.alerts}</td>
                 </tr>

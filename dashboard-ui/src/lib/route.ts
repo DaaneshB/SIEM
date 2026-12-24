@@ -58,15 +58,25 @@ function show(route: Route) {
 
 window.addEventListener("hashchange", () => show(parse(window.location.hash)));
 
-function go(view: string, params: URLSearchParams, range: Range, replace = false) {
-  show({ view, params, range });
+function write({ view, params, range }: Route): string {
   const query = new URLSearchParams(params);
   // The default is left out, so ordinary links stay short.
   if (range !== DEFAULT) query.set("range", range.id);
   const text = query.toString();
-  const hash = `#/${view}${text ? `?${text}` : ""}`;
+  return `#/${view}${text ? `?${text}` : ""}`;
+}
+
+function go(view: string, params: URLSearchParams, range: Range, replace = false) {
+  const route = { view, params, range };
+  show(route);
+  const hash = write(route);
   if (replace) window.history.replaceState(null, "", hash);
   else window.location.hash = hash;
+}
+
+/** What `openView` would open, as an `href`. */
+export function linkTo(view: string, params: Record<string, string> = {}): string {
+  return write({ view, params: new URLSearchParams(params), range: current.range });
 }
 
 /** Open a view. The time range comes along. */

@@ -193,7 +193,7 @@ npm run preview:mock  # one self-contained HTML file in ../.preview/
 layout can be reviewed with no collector, no store and no data. The shim is
 gated on a build-time flag and is absent from `npm run build` output.
 
-### The nine views
+### The views
 
 | Group | View | Reads |
 |---|---|---|
@@ -203,7 +203,8 @@ gated on a build-time flag and is absent from `npm run build` output.
 | Detect | ATT&CK matrix | `/api/attack-matrix` |
 | Detect | Detections | `/api/events`, `alerts_only=1` |
 | Investigate | Correlation | `/api/correlations` |
-| Investigate | Event explorer | `/api/events`, `/api/event/<uid>`, `/api/filters` |
+| Investigate | Event explorer | `/api/events`, `/api/filters` |
+| (not in the menu) | Attacker: click any address | `/api/source` and `/api/events`, `src_ip=` |
 | Operate | Sensor health | `/api/health` |
 | Operate | Honeypot | `/api/stats` and `/api/events`, `source=honeypot` |
 
@@ -213,7 +214,12 @@ address, as in `#/detections?range=7d`, and so are the filters on Detections
 and the Event explorer, so a reload or a bookmark keeps them.
 The bundled samples are from July 2026: choose **All time** to see them. On
 Sensor health the range limits the counts; status and times are always the
-latest. Every alert is counted once: as High and critical, as a routine scan
+latest. On the attacker page it limits everything but First seen, Last seen and
+the IPS line, which cover the whole store. A click on an event shows it in
+words first and the OCSF record below (`/api/event/<uid>?summary=1`).
+"Blocked" means the IPS log says so. An IPS that only pushes to the collector
+reports what it decided, before the firewall answers, and is shown as that.
+Every alert is counted once: as High and critical, as a routine scan
 (a port or web scan below High), or as another alert.
 
 The threat map draws nothing without a GeoLite2 database — see

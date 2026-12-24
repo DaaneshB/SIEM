@@ -63,6 +63,11 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - One time range for every dashboard page (1 hour, 24 hours, 7 days, 30 days,
   all), kept in the page address. `/api/attack-matrix`, `/api/correlations`
   and `/api/health` take `window` in minutes like the other routes.
+- A page for each attacker, opened by a click on any address in the dashboard:
+  country, first and last seen, what the IPS did, attack types, ports, paths,
+  and a timeline with one row for each sensor (`/api/source?src_ip=`).
+- An event opens with a summary in words, above its OCSF record: what
+  happened, from where, which rule matched and what the IPS did.
 - `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
   the rest, as three numbers that add up to `total_alerts`.
 

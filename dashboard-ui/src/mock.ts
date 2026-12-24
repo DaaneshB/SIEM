@@ -175,7 +175,44 @@ export function installMocks(): void {
     }
     if (path.pathname.startsWith("/api/event/")) {
       const uid = decodeURIComponent(path.pathname.slice("/api/event/".length));
-      return json(EVENTS.find((r) => r.uid === uid) ?? EVENTS[0]);
+      const row = EVENTS.find((r) => r.uid === uid) ?? EVENTS[0];
+      return json({
+        summary: {
+          headline: row.http_path ? "Web request" : row.rule_name ?? row.class_name,
+          facts: [
+            { label: "Attack type", value: row.attack_class },
+            { label: "From", value: "Documentation (TEST-NET-1)", address: row.src_ip },
+            { label: "To", value: `port ${row.dst_port}` },
+            { label: "Rule", value: row.rule_name ?? "None" },
+            { label: "IPS", value: "Last blocked this address", time_ms: NOW - 600_000 },
+          ],
+        },
+        event: { ...row, time: row.time_ms, metadata: { log_provider: row.source } },
+      });
+    }
+    if (path.pathname === "/api/source") {
+      const step = 1_800_000;
+      const sensors = SOURCES.map((sensor, s) => {
+        const timeline = Array.from({ length: 48 }, (_, i) => i)
+          .filter((i) => (i * 7 + s * 5) % 11 < 4 + s)
+          .map((i) => ({
+            bucket_ms: NOW - (47 - i) * step, events: 3 + ((i * (s + 3)) % 17),
+            alerts: i % 3, high: i % 4 === 0 ? 1 : 0,
+            blocked: sensor === "ips" && i % 6 === 0 ? 1 : 0,
+          }));
+        const sum = (key: "events" | "alerts" | "high" | "blocked") =>
+          timeline.reduce((n, b) => n + b[key], 0);
+        return {
+          sensor, timeline, events: sum("events"), alerts: sum("alerts"),
+          high: sum("high"), blocked: sum("blocked"),
+        };
+      });
+      return json({
+        src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
+        first_ms: NOW - 9 * 86_400_000, last_ms: NOW - 12_000,
+        ips: { events: 410, last_block_ms: NOW - 600_000, last_decision_ms: NOW - 600_000 },
+        stats: STATS, bucket_seconds: step / 1000, sensors,
+      });
     }
     if (path.pathname === "/api/attack-matrix") return json(MATRIX);
     if (path.pathname === "/api/correlations") return json(CORRELATIONS);

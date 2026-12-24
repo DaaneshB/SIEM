@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Union
 
 from soc_core import taxonomy
-from soc_core.ocsf.constants import Severity
+from soc_core.ocsf.constants import DispositionId, Severity
 
 _log = logging.getLogger(__name__)
 
@@ -253,6 +253,13 @@ def _build_where(
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
+
+
+#: A block that took effect. The IPS writes a BLOCK line once the firewall has
+#: accepted the rule. The same detection pushed to the collector is stored as
+#: blocked too, but is sent before that; it has no log line in it.
+_BLOCK_LINE = (f"disposition_id = {int(DispositionId.BLOCKED)} "
+               "AND instr(ocsf, '\"raw_data\":') > 0")
 
 
 def _events(filters: dict[str, Any]) -> str:
@@ -758,6 +765,52 @@ class EventStore:
             }
             for row in self._conn.execute(sql, params)
         ]
+
+    def source_activity(self, src_ip: str,
+                        since_ms: Optional[int] = None) -> dict[str, Any]:
+        """One address: when it was first and last seen, and a timeline for
+        each sensor that saw it.
+
+        The sensors share one bucket size, so their timelines line up. First
+        and last seen are over the whole store, whatever `since_ms` is.
+        """
+        seen = self._conn.execute(
+            "SELECT MIN(time_ms) AS first_ms, MAX(time_ms) AS last_ms "
+            "FROM events WHERE src_ip = ?", (src_ip,)).fetchone()
+        filters = {"src_ip": src_ip, "since_ms": since_ms}
+        seconds = self.auto_bucket_seconds(**filters)
+        where, params = _build_where(**filters)
+        sensors: dict[str, dict[str, Any]] = {}
+        for row in self._conn.execute(
+            f"SELECT source, (time_ms / :bucket) * :bucket AS bucket_ms, "
+            f"COUNT(*) AS n, SUM(is_alert) AS alerts, "
+            f"SUM(is_alert AND severity_id >= {int(Severity.HIGH)}) AS high, "
+            f"SUM(CASE WHEN source = 'ips' AND {_BLOCK_LINE} THEN 1 ELSE 0 END) AS blocked "
+            f"FROM events {where} GROUP BY source, bucket_ms ORDER BY source, bucket_ms",
+            {**params, "bucket": seconds * 1000},
+        ):
+            sensor = sensors.setdefault(row["source"], {
+                "sensor": row["source"], "events": 0, "alerts": 0, "high": 0,
+                "blocked": 0, "timeline": []})
+            bucket = {"events": row["n"], "alerts": row["alerts"], "high": row["high"],
+                      "blocked": row["blocked"]}
+            for key, n in bucket.items():
+                sensor[key] += n
+            sensor["timeline"].append({"bucket_ms": row["bucket_ms"], **bucket})
+        return {"first_ms": seen["first_ms"], "last_ms": seen["last_ms"],
+                "bucket_seconds": seconds, "sensors": list(sensors.values())}
+
+    def ips_record(self, src_ip: str) -> dict[str, Any]:
+        """How often the IPS reported this address, when it last blocked it
+        and when it last decided to, which may have failed."""
+        # The + keeps the planner on the index by address: 0 ms, not 80.
+        row = self._conn.execute(
+            f"SELECT COUNT(*) AS events, "
+            f"MAX(CASE WHEN {_BLOCK_LINE} THEN time_ms END) AS last_block_ms, "
+            f"MAX(CASE WHEN disposition_id = {int(DispositionId.BLOCKED)} "
+            f"THEN time_ms END) AS last_decision_ms "
+            f"FROM events WHERE src_ip = ? AND +source = 'ips'", (src_ip,)).fetchone()
+        return dict(row)
 
     def newer_than(self, ingest_cursor: int, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
         """Events ingested after a cursor, oldest first, plus the new cursor.

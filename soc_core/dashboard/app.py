@@ -98,6 +98,7 @@ from typing import Any, Optional
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from soc_core import geoip, taxonomy
+from soc_core.dashboard.summary import describe
 from soc_core.store import EventStore
 from soc_core.store.sqlite_store import SCHEMA_VERSION
 
@@ -407,13 +408,34 @@ def api_event(uid: str):
 
     The feed shows a summary; this is the drill-down. Returning raw OCSF
     rather than a prettified projection is intentional -- being able to point
-    at the actual schema-conformant document is the demo.
+    at the actual schema-conformant document is the demo. With `summary=1` it
+    comes with the same event in words, as `{"summary": ..., "event": ...}`.
     """
     store = _store()
     event = store.get(uid)
     if event is None:
         return jsonify({"error": "not found"}), 404
-    return jsonify(event)
+    if request.args.get("summary") != "1":
+        return jsonify(event)
+    src_ip = (event.get("src_endpoint") or {}).get("ip")
+    ips = store.ips_record(src_ip) if src_ip else None
+    return jsonify({"summary": describe(event, ips), "event": event})
+
+
+@app.route("/api/source")
+def api_source():
+    """Everything about one address, given as `src_ip`: the attacker page."""
+    src_ip = request.args.get("src_ip")
+    if not src_ip:
+        raise BadRequest("'src_ip' is required")
+    store, since_ms = _store(), _since_ms()
+    return jsonify({
+        "src_ip": src_ip,
+        "place": geoip.place_name(src_ip),
+        "stats": store.stats(src_ip=src_ip, since_ms=since_ms),
+        "ips": store.ips_record(src_ip),
+        **store.source_activity(src_ip, since_ms=since_ms),
+    })
 
 
 @app.route("/api/stats")
