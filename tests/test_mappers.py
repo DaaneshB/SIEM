@@ -295,8 +295,9 @@ def test_ipsd_health_and_loss_lines_get_their_own_kinds():
 
     health = ("Health: {}; mode alert on eth0; rules 112 (af6c5a70cf83d440); captured 9, "
               "inspected 4, empty 5, other 0, waiting 0; not inspected: kernel 0, queue 0, "
-              "panics 0, fragments 0, unparsed 0; alerts written 1, folded 0, untold 0; log "
-              "lines lost 0; SIEM dropped 0; blocked 0; up 60s")
+              "panics 0, fragments 0, unparsed 0; connections 3, evicted 0, encrypted 0, gaps 0, "
+              "tables lost 0; alerts written 1, folded 0 into 0 lines, untold 0; log "
+              "lines lost 0; SIEM dropped 0; blocked 0, refused 0, failed 0; up 60s")
     lost = "NOT INSPECTED: 12 packet(s) (since the start: kernel 0, queue 12, panics 0)"
     for level, message, kind in (
             ("INFO", health.format("ok"), "health"),

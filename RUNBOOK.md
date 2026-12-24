@@ -687,8 +687,13 @@ of Guinea.
 ## 6c. The Rust IPS sensor (`ipsd`) — not yet run on the VPS
 
 `IPS/ipsd` is the Rust rewrite of the IPS, held to the Python sensor by
-tests (same settings, log lines, SIEM messages and block decisions). It has
-been tested in containers and Linux network namespaces, not on the VPS yet;
+tests (same settings, log lines and SIEM messages, and for whole packets the
+same block decisions). Unlike the Python sensor it follows connections: it
+also finds a keyword cut over two packets, and blocks an attacker who resets
+every connection (on an ordinary Ethernet interface, which the log says at
+the start if it is not one, and unless the connection was silent for 30
+seconds before). Expect it to report more in a comparison. It has been
+tested in containers and Linux network namespaces, not on the VPS yet;
 the plan's next step is to run it there in alert mode beside the Python
 sensor and compare a day of events before trusting it.
 
