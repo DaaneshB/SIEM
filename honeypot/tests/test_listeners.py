@@ -36,6 +36,15 @@ def _connect(port, timeout=5):
     return socket.create_connection(("127.0.0.1", port), timeout=timeout)
 
 
+def _read_until(sock, text):
+    """Read up to `text`. One recv() can return two messages or half of one."""
+    seen = b""
+    while text not in seen:
+        chunk = sock.recv(4096)
+        assert chunk, f"closed before {text!r}; got {seen!r}"
+        seen += chunk
+
+
 def _settle(hp, expected, timeout=8.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -79,11 +88,11 @@ def test_telnet_records_every_credential_pair(honeypot):
     sock = _connect(port)
     sock.settimeout(2)
     for user, password in tried:
-        sock.recv(4096)
+        _read_until(sock, b"login: ")
         sock.sendall(user.encode() + b"\r\n")
-        sock.recv(4096)
+        _read_until(sock, b"Password: ")
         sock.sendall(password.encode() + b"\r\n")
-        sock.recv(4096)
+    _read_until(sock, b"login: ")
     sock.close()
     assert _settle(honeypot, 1)
 
