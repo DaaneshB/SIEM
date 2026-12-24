@@ -337,8 +337,8 @@ class IngestReceiver:
     #: A client silent this long may be evicted -- only when every slot is
     #: taken. Without it, eight connections that never sent anything held
     #: every slot forever and locked every real sensor out. Not a plain idle
-    #: timeout: a quiet sensor's first send after the server closed its
-    #: socket is lost without an error, so idle sensors are left alone until
+    #: timeout: what a sensor sends after the server's close, before it
+    #: notices, is lost without an error, so idle sensors are left alone until
     #: the slots are actually needed.
     EVICT_IDLE_SECONDS = 30.0
 

@@ -107,7 +107,7 @@ ENV SOC_LOG_LEVEL=INFO SOC_LOG_FORMAT=json
 # /var/lib/soc is created and chowned here: a named volume mounted over an
 # existing directory inherits that directory's ownership on first use, which
 # is what lets an unprivileged process write to it without a chown at boot.
-# openssh-client: `soc-ingest pull` shells out to ssh to fetch the VPS logs.
+# openssh-client: `soc-ingest collect` shells out to ssh to fetch the VPS logs.
 # Without it the `puller` service could not run in this image at all.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client \

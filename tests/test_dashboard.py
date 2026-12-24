@@ -1150,6 +1150,7 @@ def test_metrics_exposes_what_an_operator_alerts_on(client):
         "soc_events_ingested_total",
         "soc_alerts_total",
         "soc_sensor_last_seen_age_seconds",
+        "soc_sensor_up",
         "soc_store_size_bytes",
         "soc_stream_clients",
         "soc_stream_dropped_events_total",
@@ -1170,6 +1171,69 @@ def test_metrics_exposes_what_an_operator_alerts_on(client):
                 in families["soc_sensor_last_seen_age_seconds"]["samples"])
     assert set(ages) == {"ips", "labctl"}, ages
     assert all(age >= 0 for age in ages.values()), ages
+
+
+def test_metrics_and_health_agree_on_when_a_sensor_was_last_seen(client):
+    """The age came from the newest detection alone, so a sensor that worked
+    and had nothing to report looked dead to an alert on this number."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+    from soc_core.store import EventStore
+
+    with EventStore(app_module.DB_PATH) as store:
+        store.insert_ops({
+            "uid": "heartbeat-now", "time_ms": int(time.time() * 1000) - 5_000,
+            "source": "ips", "level": "INFO", "kind": "heartbeat",
+            "src_ip": None, "message": "sniffing", "raw": "",
+        })
+    families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+    ages = {
+        labels["sensor"]: value for labels, value in
+        families["soc_sensor_last_seen_age_seconds"]["samples"]
+    }
+    silent = {s["sensor"]: s["silent_seconds"]
+              for s in client.get("/api/health").get_json()["sensors"]}
+    assert ages["ips"] < 60
+    assert ages.keys() == silent.keys()
+    for sensor, age in ages.items():
+        assert abs(age - silent[sensor]) < 5, sensor
+
+
+def test_metrics_show_a_sensor_the_vps_reports_as_dead(client):
+    """The report itself is fresh, so the age stays low."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+    from soc_core.mappers import vps
+    from soc_core.store import EventStore
+
+    def up():
+        families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+        return {labels["sensor"]: value for labels, value
+                in families["soc_sensor_up"]["samples"]}
+
+    now = int(time.time() * 1000)
+    with EventStore(app_module.DB_PATH) as store:
+        store.insert_ops(vps.record("ips", "INFO", "check", "working", now - 60_000))
+        assert up()["ips"] == 1
+        store.insert_ops(vps.record("ips", "ERROR", "check", "service not running", now))
+    assert up()["ips"] == 0
+
+
+@pytest.mark.parametrize("status, up", [
+    ("healthy", 1), ("quiet", 1), ("degraded", 1),
+    ("down", 0), ("stale", 0), ("unreachable", 0), ("unknown", 0),
+])
+def test_metrics_up_for_every_status(client, monkeypatch, status, up):
+    from soc_core.store import EventStore
+
+    real = EventStore.sensor_health
+    monkeypatch.setattr(EventStore, "sensor_health", lambda self, *a, **kw: [
+        {**entry, "status": status} for entry in real(self, *a, **kw)])
+    families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+    samples = families["soc_sensor_up"]["samples"]
+    assert samples and {value for _, value in samples} == {up}
 
 
 def test_metrics_uses_no_attacker_controlled_label(client):

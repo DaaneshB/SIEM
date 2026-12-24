@@ -116,7 +116,7 @@ Six processes, in an order that matters:
 | 6 | two simulators | one per sensor |
 
 The collector is first because the sensors push fire-and-forget: anything
-emitted before the socket binds is gone, with no error anywhere. Both
+emitted before the socket binds is not sent again later. Both
 simulators get the same seed deliberately — they draw source addresses from
 one pool, so some land on **both** sensors, which is what the correlation
 view exists to find.

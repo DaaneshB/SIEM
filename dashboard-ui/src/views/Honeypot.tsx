@@ -50,9 +50,9 @@ export function Honeypot() {
               <p className="text-[13px] text-muted">No honeypot observations ingested</p>
               <p className="text-xxs text-faint max-w-md">
                 The listeners run on a disposable host, never on this machine.
-                Observations reach the collector through <code>soc-ingest pull</code>,
-                which reads the remote log over SSH and resumes from a byte
-                offset. Until that has run, this view is empty by design.
+                Observations reach the collector through <code>soc-ingest collect</code>,
+                which reads the remote logs over SSH and resumes where it
+                stopped. Until that has run, this view is empty by design.
               </p>
             </div>
           </Card>

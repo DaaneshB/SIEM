@@ -356,9 +356,8 @@ The load-bearing ones:
 ## Sensor integration
 
 The two sensors live in their own repositories and are **not** vendored here.
-[`integration/`](integration/) carries applyable patches against each, the
-changed files on their own, and [INTEGRATION.md](integration/INTEGRATION.md)
-explaining every change.
+Each carries its own side of the link: `Handling/siem.py` and
+`ipsd/src/siem.rs` in IPS, `labctl/siem.py` in CLI_lab.
 
 Neither sensor gains a hard dependency on this project:
 `IPS_SIEM_EMIT=0` / `LABCTL_SIEM_EMIT=0` disable the hook, and both suites

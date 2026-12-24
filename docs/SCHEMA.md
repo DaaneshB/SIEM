@@ -350,7 +350,7 @@ one second is a bounded, explainable error. The collapse stays.
 
 **The native emit path does not collide** — `soc_core.emit` derives identity
 from structured fields with millisecond time. This is a second, independent
-argument for adopting the emit hook (see `INTEGRATION.md`).
+reason the sensors use it.
 
 ---
 
@@ -541,11 +541,13 @@ Week 1.
 **Delivery: at-most-once, bounded loss on restart.** There is no ack, so
 `sendall` into a socket the peer has already closed succeeds locally and the
 RST arrives some round-trips later. The client checks for a dead peer before
-each send, but **measured, a collector restart costs two messages** — not one,
-which is what the code looks like it should do. Closing that gap needs an ack,
-and an ack is the coupling the protocol exists to avoid. The sensor still
-writes its text log, so a restart costs the real-time copy of two events,
-never the forensic record.
+each send, but in the reference client (`IngestClient`), **measured, a collector restart
+costs two messages** — not one, which is what the code looks like it should do.
+The IPS sensors also wait for the next connection, and count what they do not
+send. Closing that gap needs an ack, and an ack is the coupling the protocol exists to avoid. The sensor still
+writes its text log, so a restart costs the real-time copy of what was
+detected while the collector was away (with `ipsd`, up to 5 s more), never the
+forensic record.
 
 **Bounds are security controls, not tuning.** `MAX_LINE_BYTES` (64 KiB) and
 the payload truncation exist because the payload field is attacker-controlled

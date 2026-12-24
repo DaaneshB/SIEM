@@ -833,7 +833,7 @@ def metrics() -> Response:
 
     **Label cardinality.** The only label is `sensor`, whose values come
     from the store's `source` column -- the sensor names configured by the
-    operator, a set of two in this deployment. Nothing attacker-controlled
+    operator, a handful in this deployment. Nothing attacker-controlled
     is a label value, and `src_ip` in particular is not: the store's whole
     purpose is to accumulate distinct source addresses, and one label per
     address is one time series per address. A scanner sweeping from a /16
@@ -868,9 +868,12 @@ def metrics() -> Response:
     events: list[tuple[dict[str, str], Any]] = []
     alerts: list[tuple[dict[str, str], Any]] = []
     errors: list[tuple[dict[str, str], Any]] = []
+    up: list[tuple[dict[str, str], Any]] = []
     for sensor in sensors:
         labels = {"sensor": sensor["sensor"]}
-        last_ms = sensor.get("last_event_ms") or sensor.get("last_ops_ms")
+        up.append((labels, int(sensor["status"] not in (
+            "down", "stale", "unreachable", "unknown"))))
+        last_ms = sensor.get("last_seen_ms")
         if last_ms:
             # Seconds, not milliseconds, and an age rather than a
             # timestamp: alerting on `age > 300` needs no clock arithmetic
@@ -882,8 +885,14 @@ def metrics() -> Response:
         errors.append((labels, sensor.get("errors") or 0))
 
     _metric(out, "soc_sensor_last_seen_age_seconds",
-            "Seconds since this sensor's newest event or operational line. "
-            "Absent for a sensor that has never reported.", "gauge", ages)
+            "Seconds since this sensor's newest event or operational line, "
+            "health checks about it included. Absent for a sensor that has "
+            "never reported.", "gauge", ages)
+    # The age alone cannot say it: the VPS goes on reporting that a sensor is
+    # dead, and each report is a fresh line.
+    _metric(out, "soc_sensor_up",
+            "1 if /api/health calls this sensor healthy, quiet or degraded; "
+            "0 if down, stale, unreachable or unknown.", "gauge", up)
     _metric(out, "soc_sensor_events_total",
             "Events in the store from this sensor.", "counter", events)
     _metric(out, "soc_sensor_alerts_total",
@@ -893,7 +902,9 @@ def metrics() -> Response:
             errors)
     # Not labelled by sensor, and named so: it is one configured threshold
     # for the whole process, exposed so an alert rule can compare an age
-    # against the same number the UI uses instead of hardcoding its own.
+    # against the same number the UI uses instead of hardcoding its own. For
+    # a sensor the VPS checks, the UI compares the age of the last check, so
+    # `soc_sensor_up == 0` is the better alert.
     _metric(out, "soc_sensor_stale_threshold_seconds",
             "Age at which this dashboard calls a sensor stale.", "gauge",
             [({}, STALE_AFTER)])

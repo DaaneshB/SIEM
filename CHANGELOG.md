@@ -117,6 +117,19 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - A second run of the deploy script stopped at the port 22 check.
 - An attack lasting over a day was a new threshold finding on every run.
 - Two honeypot connections in one millisecond were stored as one.
+- `socd` skipped the decoding of a whole request when one byte of it was not
+  UTF-8, so a `%ff` hid any encoded attack from it.
+- `/metrics` took a sensor's age from its last detection alone, so a quiet
+  sensor that worked looked dead. It now uses the same time as `/api/health`,
+  and `soc_sensor_up` says whether that calls the sensor alive.
+- IPS, both sensors: the first detection after the collector closed the
+  connection was lost, and `ipsd` counted it as sent. They now look for the
+  close first, wait up to a second before they connect again, and count what
+  they do not send. The Python sensor also finds a collector that starts after it.
+- The honeypot page named `soc-ingest pull`, which the VPS refuses.
+
+### Removed
+- `integration/`: old copies of the two sensors and patches against them.
 
 Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
 

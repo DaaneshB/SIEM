@@ -135,9 +135,9 @@ def test_the_rust_crate_is_present_even_if_unbuilt():
 # parity proper
 # --------------------------------------------------------------------------
 
-def _run_selftest() -> dict:
+def _run_selftest(vectors: Path = VECTORS) -> dict:
     result = subprocess.run(
-        [str(SOCD), "--rulepack", str(RULEPACK), "selftest", "--vectors", str(VECTORS)],
+        [str(SOCD), "--rulepack", str(RULEPACK), "selftest", "--vectors", str(vectors)],
         capture_output=True, text=True, cwd=SOCD_DIR,
     )
     assert result.returncode == 0, f"socd selftest failed:\n{result.stderr}"
@@ -189,6 +189,33 @@ def test_the_same_rules_fire_not_merely_the_same_verdict():
                 f"socd={verdict['rules']}"
             )
     assert not disagreements, "\n".join(disagreements)
+
+
+@requires_socd
+@pytest.mark.parametrize("prefix", ["", "%ff", "%c3", "%ed%a0%80", "%f0%9f"])
+def test_encoded_vectors_match_even_after_bytes_that_are_not_utf8(tmp_path, prefix):
+    """One `%ff` used to make socd skip the decoding of the whole request, so
+    it hid any encoded attack from socd and from nothing else."""
+    from urllib.parse import quote
+
+    from soc_core.detect import load_rules
+    from soc_core.detect.evaluate import match_text
+
+    packed = {r["id"] for r in json.loads(RULEPACK.read_text(encoding="utf-8"))["rules"]}
+    rules = [r for r in load_rules() if r.id in packed]
+    document = json.loads(VECTORS.read_text(encoding="utf-8"))
+    for vector in document["vectors"]:
+        vector["text"] = prefix + quote(vector["text"], safe="")
+    vectors = tmp_path / "encoded.json"
+    vectors.write_text(json.dumps(document), encoding="utf-8")
+
+    expected = {
+        v["id"]: sorted(r.title for r in rules if match_text(r, v["text"]))
+        for v in document["vectors"]
+    }
+    found = {v["id"]: sorted(v["rules"]) for v in _run_selftest(vectors)["verdicts"]}
+    assert found == expected
+    assert sum(map(bool, expected.values())) > 50, "the vectors no longer attack"
 
 
 @requires_socd
