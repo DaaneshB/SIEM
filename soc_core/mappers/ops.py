@@ -51,6 +51,8 @@ def _classify_kind(level: str, message: str) -> str:
         return "health"
 
     if level == "WARNING":
+        if "block queue full" in lowered:  # the packets were inspected
+            return "block_failure"
         if "queue full" in lowered or "not inspected" in lowered:
             return "packet_drop"
         return "warning"

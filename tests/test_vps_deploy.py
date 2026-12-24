@@ -50,6 +50,35 @@ def test_ipsd_reads_the_plain_http_on_443():
         assert 443 not in ports
 
 
+def test_ipsd_blocks_through_its_own_nftables_table():
+    assert re.search(r"^Environment=IPS_FIREWALL=nftables$", SCRIPT, re.M)
+    assert re.search(r"install -y [^>]*\bnftables conntrack\b", SCRIPT)
+    # A second run must not take that table for a stranger's.
+    assert "^table inet ipsd " in SCRIPT
+
+
+@posix
+@pytest.mark.parametrize("install,mode,lifts", [
+    ("yes", "alert", True), ("yes", "block", False), ("no", "block", True)])
+def test_bans_do_not_outlive_blocking(tmp_path, install, mode, lifts):
+    """Switched to watching, or off: the kernel would keep the bans."""
+    start = SCRIPT.index("# Bans outlive the ipsd that made them.")
+    lines = SCRIPT[start:SCRIPT.index("\nfi\n", start) + 4]
+    for tool in ("nft", "ipsd"):
+        stub = tmp_path / tool
+        stub.write_text(f'#!/bin/sh\necho {tool} "$@" >> "{tmp_path}/calls"\nexit 1\n')
+        stub.chmod(0o755)
+    (tmp_path / "calls").touch()
+    script = "set -euo pipefail\nnote() { echo \"$*\"; }\n" + lines.replace(
+        "/usr/local/bin/ipsd", f"{tmp_path}/ipsd") + "echo went on\n"
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={
+        "PATH": f"{tmp_path}:/usr/bin:/bin", "INSTALL_IPSD": install, "IPSD_MODE": mode})
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls == (["ipsd unblock --all", "nft delete table inet ipsd"] if lifts else [])
+    assert ("WARNING" in done.stdout) is lifts, "ipsd failed here, and that is said"
+    assert "went on" in done.stdout, done.stderr
+
+
 def test_cowrie_is_pinned_by_hash():
     lock = (DEPLOY / "cowrie" / "requirements.lock").read_text(encoding="utf-8")
     pins = re.findall(r"^[a-z][\w.-]*==\S+ \\\n    --hash=sha256:[0-9a-f]{64}", lock, re.M)

@@ -177,11 +177,11 @@ flowchart TB
     THRESH -->|yes| GUARD{"live interface<br/>and not confirmed?"}
 
     GUARD -->|refuse| STOP["refuses to start<br/><i>a persistent firewall rule<br/>against your gateway<br/>is not recoverable</i>"]
-    GUARD -->|ok| FW["queue firewall rule<br/>netsh / iptables<br/>stamped 'IPS Block'"]
+    GUARD -->|ok| FW["queue firewall rule<br/>netsh / ipset / iptables<br/>(ipsd: its own nftables table)"]
 
     FW --> OUT["Detection Finding<br/>action=Denied<br/>disposition=Blocked"]
     LOGONLY --> OUT2["Detection Finding<br/>action=Observed<br/>disposition=Allowed"]
-    FW --> UNDO["tools/unblock.py --all<br/>reads rules back from<br/>the firewall itself"]
+    FW --> UNDO["tools/unblock.py --all<br/>or ipsd unblock --all<br/>reads rules back from<br/>the firewall itself"]
 
     classDef danger fill:#fdeeee,stroke:#c96a6a,color:#5c1a1a
     classDef safe fill:#eef6ee,stroke:#6aa86a,color:#1f3d1f

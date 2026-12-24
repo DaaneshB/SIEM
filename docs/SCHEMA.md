@@ -56,6 +56,11 @@ stream with an outcome field, rather than two incompatible pipelines.
 | labctl hostile request | 3 Observed | 1 Allowed | `true` |
 | labctl benign request | 1 Allowed | 1 Allowed | `false` |
 
+A `BLOCK` line is written after the firewall accepted the block. A message
+pushed to the collector is sent before that, so there `blocked` is the
+decision; a block that failed is an `ERROR` line in the log and a
+`block_failure` in the sensor's health.
+
 **labctl is never `Denied`.** It reads the target's access log after the fact;
 it is not inline and cannot block anything. Reporting `Denied` because the
 request looked hostile would misrepresent the sensor's capability, and would
@@ -276,8 +281,8 @@ IPS `INFO` and `ERROR` lines land in a **separate table**, never in `events`.
 | Column | Notes |
 |---|---|
 | `uid` | `sha256("ips:ops" \0 time_ms \0 raw)[:32]` — namespaced apart from event uids |
-| `level` | `INFO` \| `ERROR` |
-| `kind` | `startup`, `shutdown`, `block_failure`, `block_timeout`, `log_write_failure`, `matcher_error`, `duplicate_block_skipped`, `info`, `error` |
+| `level` | `INFO` \| `WARNING` \| `ERROR` |
+| `kind` | `startup`, `shutdown`, `block_failure`, `block_timeout`, `log_write_failure`, `matcher_error`, `duplicate_block_skipped`, `packet_drop`, `health`, `info`, `warning`, `error` |
 | `src_ip`, `message`, `raw` | as logged |
 
 `kind` classification is deliberately coarse — substring matching against the

@@ -309,6 +309,26 @@ def test_ipsd_health_and_loss_lines_get_their_own_kinds():
         assert record is not None and record["kind"] == kind, message
 
 
+def test_ipsd_firewall_lines_get_their_own_kinds():
+    """A failed block degrades the sensor; the rest is not a failure of it."""
+    from soc_core.mappers import ops as ops_mapper
+
+    for level, message, kind in (
+            ("ERROR", "Failed to block IP: 192.0.2.9: nft: Error: Operation not permitted",
+             "block_failure"),
+            ("WARNING", "Block queue full; dropped 1 block request(s) so far", "block_failure"),
+            ("ERROR", "The firewall could not be checked: nft: timed out", "error"),
+            ("WARNING", "Firewall repaired: ipsd's nftables table was missing or changed; it is "
+                        "back with 3 ban(s)", "warning"),
+            ("INFO", "Firewall: nftables table inet ipsd is in place, 3 ban(s) carried over",
+             "info"),
+            ("INFO", "2 ban(s) were removed by hand and can be made again", "info"),
+            ("INFO", "Not blocking 192.0.2.9: no completed TCP connection (possible spoofed "
+                     "source)", "info")):
+        record = ops_mapper.map_line(_ipsd(level, message))
+        assert record is not None and record["kind"] == kind, message
+
+
 def test_a_folded_ipsd_alert_is_a_finding_like_any_other():
     line = _ipsd("ALERT", "Detected SQL Injection (Union Based) from 192.0.2.9:80, 990 more since "
                           "the last line | SRC_IP: 192.0.2.9 | ATTACK: SQL Injection (Union Based)"

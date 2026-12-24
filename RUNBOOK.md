@@ -625,6 +625,20 @@ On the VPS: `soc-selftest`, `systemctl status cowrie honeypot ipsd`,
 - **Security updates** install themselves, with a restart at 09:30 UTC when
   one needs it.
 
+### If `ipsd` blocks (`IPSD_MODE=block`)
+
+- `ipsd list` shows the banned addresses and `ipsd unblock x` lifts a ban. A
+  ban ends by itself after a day. Bans survive a restart of `ipsd`, not a
+  reboot.
+- `nft list table inet ipsd` shows the rules with the number of packets they
+  dropped. Do not edit them: `ipsd` puts its table back within 10 seconds.
+- `Firewall repaired` in its log: something flushed or changed the table. The
+  sensor stays `healthy`, so look for this line. If it repeats, find out why.
+- `Failed to block`: the firewall or conntrack failed, and the line says why.
+  The SIEM shows the sensor `ips` as `degraded` for a day.
+- To stop blocking, run the deploy script again with `IPSD_MODE=alert`. That
+  lifts every ban.
+
 ### Known limit
 
 Cowrie and our listener cannot open a connection or fill the system disk even
@@ -690,17 +704,18 @@ cd ..
 On the VPS (Linux), live:
 
 ```bash
-apt install libpcap0.8 iptables ipset conntrack      # build also needs libpcap-dev
+apt install libpcap0.8 nftables conntrack            # build also needs libpcap-dev
 cargo build --release --features live
-sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./target/release/ipsd run
-ipsd status                # 0 working, 1 losing packets, 2 stopped or silent
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables \
+  ./target/release/ipsd run --rules ../Configurations/rules.json
+ipsd status                # 0 working, 1 losing packets or blocks, 2 stopped or silent
 ipsd list                  # what it blocked
 ipsd unblock --all         # undo
 ```
 
 To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
 (install steps at the top of the file), or the container in
-`IPS/ipsd/Dockerfile`. Both start in alert mode with the ipset backend. Set
+`IPS/ipsd/Dockerfile`. Both start in alert mode with the nftables backend. Set
 `IPS_ALLOWED_IPS` to your own address before switching to `IPS_MODE=block`.
 
 ## 7. Read the results
@@ -722,6 +737,9 @@ ips-unblock --list              # what this IPS has blocked
 ips-unblock --all               # remove every rule it installed
 ips-unblock --all --dry-run     # print the commands only
 ```
+
+For `ipsd` use `ipsd list` and `ipsd unblock`: `ips-unblock` does not see its
+nftables table.
 
 Rules are read back from the firewall, not from process memory, because they
 outlive the process that installed them.
@@ -826,7 +844,7 @@ cd IPS; .\.venv\Scripts\python.exe tools\benchmark_matcher.py
 | `SOC_IPS_LOG_TZ` | `local` | **`UTC` for the bundled samples, `local` for live logs.** Set it per command, not globally — the wrong one shifts every event by your UTC offset and reports a live sensor as stale |
 | `SOC_INGEST_PORT` | `5140` | collector |
 | `SOC_DASHBOARD_PORT` | `5100` | dashboard |
-| `IPS_MODE` | `block` | `alert` or `block`; refuses anything else |
+| `IPS_MODE` | `alert` | `alert` or `block`; refuses anything else |
 | `IPS_INTERFACE` | loopback adapter | auto-detected per platform |
 | `IPS_ALLOWED_IPS` | — | comma-separated; loopback always included |
 | `IPS_CONFIRM_BLOCK` | — | `1` to allow blocking on a live adapter |

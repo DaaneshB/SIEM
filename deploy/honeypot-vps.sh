@@ -133,9 +133,9 @@ done
 console_password=yes
 [ "$(passwd -S root | cut -d' ' -f2)" = P ] || console_password=no
 [ "${console_password}" = yes ] || note "WARNING: root has no password, so the provider's console will not let you in. Set one with: passwd root"
-# iptables cannot see rules written for nftables directly.
+# iptables cannot see rules written for nftables directly. `inet ipsd` is ours.
 if command -v nft >/dev/null && nft list ruleset 2>/dev/null \
-    | grep -vE '^table ip6? (filter|nat|mangle|raw|security) ' | grep -E '^table ' | grep -qv ' f2b-'; then
+    | grep -vE '^table ip6? (filter|nat|mangle|raw|security) ' | grep -E '^table ' | grep -qvE ' f2b-|^table inet ipsd '; then
     note "WARNING: this image has nftables rules of its own (nft list ruleset). If they turn port ${ADMIN_SSH_PORT} away, remove them first."
 fi
 
@@ -182,7 +182,7 @@ for try in $(seq 40); do
     sleep 15
 done
 "${APT[@]}" install -y ufw logrotate unattended-upgrades iptables python3 python3-venv \
-    libpcap0.8t64 ipset conntrack >/dev/null
+    libpcap0.8t64 nftables conntrack >/dev/null
 # Security updates install themselves; the ones that need it restart the box.
 cat > /etc/apt/apt.conf.d/52soc-vps <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
@@ -430,7 +430,7 @@ Restart=always
 Environment=IPS_INTERFACE=${interface}
 Environment=IPS_MODE=${IPSD_MODE}
 Environment=IPS_CONFIRM_BLOCK=1
-Environment=IPS_FIREWALL=ipset
+Environment=IPS_FIREWALL=nftables
 Environment=IPS_ALLOWED_IPS=${allow}
 # Our listener speaks plain HTTP on 443, so here the web rules can read it.
 Environment=IPS_EXTRA_PORTS=443:80
@@ -668,6 +668,14 @@ for user in "${SENSORS[@]}"; do
     systemctl enable "${user}.service" >/dev/null 2>&1
     systemctl restart "${user}.service"
 done
+# Bans outlive the ipsd that made them. Told only to watch, lift them.
+if [ "${INSTALL_IPSD}" = no ] || [ "${IPSD_MODE}" != block ]; then
+    if [ -x /usr/local/bin/ipsd ]; then
+        /usr/local/bin/ipsd unblock --all >/dev/null \
+            || note "WARNING: some bans may still be in force: ipsd list"
+    fi
+    nft delete table inet ipsd 2>/dev/null || true
+fi
 systemctl enable --now soc-health.timer soc-health-clean.timer >/dev/null 2>&1
 note "waiting for the ports"
 for _ in $(seq 30); do

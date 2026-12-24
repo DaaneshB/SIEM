@@ -52,6 +52,10 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   line a minute with their number, with a share that forged UDP cannot use up
   (forged TCP can). The log stops taking alerts at 512 MB.
 - Sigma rules can set the action of one pattern (`pattern_actions`).
+- `ipsd` can block through a table of its own in nftables
+  (`IPS_FIREWALL=nftables`; the VPS, its service file and its image use it).
+  The allowlist is in the kernel too, a flushed firewall is repaired within
+  10 seconds, bans survive a restart, and an open connection is cut as well.
 
 ### Changed
 - IPS rules are no longer compiled for 443, 636 and 8443, and on 22 only the
@@ -62,7 +66,22 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - **Upgrading a block-mode `ipsd`:** `ipsd.service` no longer grants
   `CAP_NET_ADMIN` by default. Add it to both capability lines, or ipsd refuses
   to start and systemd retries every 5 seconds; `journalctl -u ipsd` says why
-  (the VPS deploy script does it).
+  (the VPS deploy script does it). It also uses nftables now: install
+  `nftables` and `conntrack`, or set `IPS_FIREWALL=ipset` in your override.
+- `ipsd` writes `BLOCK` only after the firewall accepted the block. One that
+  failed is an error with the reason, and the source's next hit after 2
+  seconds tries again.
+- `ipsd` asks conntrack about the exact connection that matched. In block mode
+  it does not start without a working `conntrack`: `IPS_CONNTRACK_CHECK=auto`
+  no longer falls back to the ACK flag alone.
+- IPS, both sensors: a connection that was reset no longer proves its source.
+  With about 70,000 forged packets anyone could get an address that does not
+  answer blocked. An attacker who resets right behind the attack is now only
+  logged.
+- IPS: `IPS_BLOCK_TIMEOUT` is at most 2147483 (24 days), and an allowlist
+  entry such as `::ffff:192.0.2.9` covers the IPv4 address it names.
+- `ipsd list` and `ipsd unblock --all` do what they can when one firewall tool
+  fails, name it, and exit with 1.
 - A sensor that dropped packets or failed to block is `degraded` for a day,
   not for as long as the record is kept, and the detail says what it lost.
 - IPS: one worker by default (was 2). An unknown rule action or a bad
