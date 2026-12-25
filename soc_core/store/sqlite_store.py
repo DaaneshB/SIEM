@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple, Optional, Union
+from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
 from soc_core import taxonomy
 from soc_core.ocsf.constants import DispositionId, Severity
@@ -31,13 +31,12 @@ DEFAULT_DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
 #: schema.sql changes in a way an existing database cannot pick up from
 #: `CREATE ... IF NOT EXISTS` alone, and add the catch-up statements to
 #: _MIGRATIONS under the new number.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: version -> statements that bring a database at (version - 1) up to it.
 #:
-#: Empty today, and the empty dict is the point: before this there was no
-#: versioning at all -- no `user_version`, no migration script -- and the
-#: whole strategy was replaying `CREATE TABLE/INDEX IF NOT EXISTS` on every
+#: Before this there was no versioning at all -- no `user_version`, no
+#: migration script -- and the whole strategy was replaying `CREATE TABLE/INDEX IF NOT EXISTS` on every
 #: open. That is additive-only: a new *table* or *index* is picked up, and a
 #: new *column* on an existing table is silently skipped, because the
 #: CREATE TABLE is a no-op once the table exists. So a column added to
@@ -48,7 +47,15 @@ SCHEMA_VERSION = 1
 #: statements run only on a database already past the fresh-install path
 #: (see _apply_schema), so they are never run against the schema.sql
 #: baseline that already contains their effect.
-_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    # A BLOCK line stopped being an alert: the ALERT line of the same hit
+    # already is one, so every block counted twice. Both lines stay.
+    2: ("UPDATE events SET is_alert = 0, "
+        "ocsf = json_set(ocsf, '$.is_alert', json('false')) "
+        "WHERE source = 'ips' AND is_alert = 1 "
+        f"AND disposition_id = {int(DispositionId.BLOCKED)} "
+        "AND instr(ocsf, '\"raw_data\":') > 0",),
+}
 
 #: Names of every table and index schema.sql creates, parsed from the file
 #: rather than restated, so the two cannot drift. Used as a cheap presence
@@ -216,6 +223,10 @@ def _build_where(
     alerts_only: bool = False,
     since_ms: Optional[int] = None,
     until_ms: Optional[int] = None,
+    dst_port: Optional[int] = None,
+    blocks_only: bool = False,
+    kinds: Sequence[str] = (),
+    up_to_rowid: Optional[int] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build a WHERE clause shared by query(), stats() and timeline().
 
@@ -250,6 +261,20 @@ def _build_where(
     if until_ms is not None:
         clauses.append("time_ms <= :until_ms")
         params["until_ms"] = until_ms
+    if dst_port is not None:
+        clauses.append("dst_port = :dst_port")
+        params["dst_port"] = dst_port
+    if blocks_only:
+        # The lines that say a block took effect. They are never alerts, and
+        # that much the indexes know, so only those few documents are read.
+        clauses.append(f"source = 'ips' AND is_alert = 0 AND {_BLOCK_LINE}")
+    if kinds:
+        names = [f"kind_{i}" for i in range(len(kinds))]
+        clauses.append(f"is_alert = 1 AND {_ALERT_KIND} IN ({', '.join(':' + n for n in names)})")
+        params.update(zip(names, kinds))
+    if up_to_rowid is not None:
+        clauses.append("rowid <= :up_to_rowid")
+        params["up_to_rowid"] = up_to_rowid
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
@@ -261,6 +286,8 @@ _ALERT_KIND = (
     f"CASE WHEN severity_id >= {int(Severity.HIGH)} THEN 'high' WHEN attack_class IN ("
     + ", ".join(f"'{uid}'" for uid in sorted(taxonomy.ROUTINE_SCANS))
     + ") THEN 'scans' ELSE 'other' END")
+
+_HIGH_ALERT = f"(is_alert AND severity_id >= {int(Severity.HIGH)})"
 
 #: A block that took effect. The IPS writes a BLOCK line once the firewall has
 #: accepted the rule. The same detection pushed to the collector is stored as
@@ -279,7 +306,8 @@ def _events(filters: dict[str, Any]) -> str:
     Not for one address, which has few rows and its own index, and not
     without a filter, where the smaller indexes are quicker.
     """
-    active = {name for name, value in filters.items() if value}
+    active = {name for name, value in filters.items()
+              if value is not None and value is not False and value != ()}
     if not active or "src_ip" in active:
         return "events"
     return "events INDEXED BY idx_events_facets"
@@ -557,14 +585,23 @@ class EventStore:
         alerts_only: bool = False,
         since_ms: Optional[int] = None,
         until_ms: Optional[int] = None,
+        dst_port: Optional[int] = None,
+        blocks_only: bool = False,
+        kinds: Sequence[str] = (),
+        up_to_rowid: Optional[int] = None,
         limit: int = 200,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """Filtered event query returning full OCSF documents, newest first."""
+        """Filtered event query returning full OCSF documents, newest first.
+
+        `up_to_rowid`, from `max_rowid()`, leaves out what was stored since:
+        without it an offset runs over a list that moves.
+        """
         where, params = _build_where(
             source=source, attack_class=attack_class, src_ip=src_ip,
             min_severity=min_severity, alerts_only=alerts_only,
-            since_ms=since_ms, until_ms=until_ms,
+            since_ms=since_ms, until_ms=until_ms, dst_port=dst_port,
+            blocks_only=blocks_only, kinds=kinds, up_to_rowid=up_to_rowid,
         )
         params.update(limit=limit, offset=offset)
         sql = (
@@ -699,18 +736,23 @@ class EventStore:
             "top_ports": top_ports,
         }
 
-    def source_totals(self, **filters: Any) -> list[tuple[Optional[str], int, int]]:
-        """(address, events, alerts) for every source address, unlimited.
+    def source_totals(self, **filters: Any) -> list[tuple[Optional[str], int, int, int]]:
+        """(address, events, alerts, high alerts) for every source address,
+        unlimited.
 
         Events with no address are one row with None, so the totals add up
         to the event count.
         """
         where, params = _build_where(**filters)
+        # Without a filter too: the planner took an index that has no
+        # severity, and read every document for it.
+        events = _events(filters) if filters.get("src_ip") else "events INDEXED BY idx_events_facets"
         return [
-            (row["src_ip"], row["n"], row["alerts"] or 0)
+            (row["src_ip"], row["n"], row["alerts"], row["high"])
             for row in self._conn.execute(
-                f"SELECT src_ip, COUNT(*) AS n, SUM(is_alert) AS alerts "
-                f"FROM {_events(filters)} {where} GROUP BY src_ip",
+                f"SELECT src_ip, COUNT(*) AS n, SUM(is_alert) AS alerts, "
+                f"SUM({_HIGH_ALERT}) AS high "
+                f"FROM {events} {where} GROUP BY src_ip",
                 params,
             )
         ]
@@ -771,6 +813,49 @@ class EventStore:
     #: The most bars the attack chart gets. Only "all time" can need this.
     MAX_CHART_BUCKETS = 200
 
+    #: Which of the `_bars` an event is in. One from a sensor whose clock is
+    #: ahead goes in the last.
+    _BAR = "(MIN(time_ms, :now) - :start) / :bucket"
+
+    def _bars(self, window_seconds: Optional[int], now_ms: int,
+              first_ms: int) -> tuple[dict[str, int], list[dict[str, Any]]]:
+        """The bars of a chart from `window_seconds` ago, or else from
+        `first_ms`, until now, and the parameters that `_BAR` needs.
+
+        Every bar, the empty ones too: a gap is a quiet hour, not a missing
+        one.
+        """
+        since_ms = first_ms if window_seconds is None else now_ms - window_seconds * 1000
+        span = (now_ms - since_ms) // 1000
+        bucket_ms = 1000 * max(self._bucket_for(span), span // self.MAX_CHART_BUCKETS)
+        start = since_ms // bucket_ms * bucket_ms
+        return ({"since": since_ms, "now": now_ms, "start": start, "bucket": bucket_ms},
+                [{"bucket_ms": at} for at in range(start, max(now_ms, start) + 1, bucket_ms)])
+
+    def activity(self, source: str, window_seconds: Optional[int] = None,
+                 now_ms: Optional[int] = None) -> dict[str, Any]:
+        """One sensor's events over time, and how many of them were alerts of
+        each kind. `window_seconds` back from now, or everything it sent."""
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        first_ms = self._conn.execute(
+            "SELECT MIN(time_ms) FROM events WHERE source = ?", (source,)).fetchone()[0]
+        first_ms = now_ms if first_ms is None else min(first_ms, now_ms)
+        params, bars = self._bars(window_seconds, now_ms, first_ms)
+        for row in bars:
+            row.update(events=0, **dict.fromkeys(ALERT_KINDS, 0))
+        for row in self._conn.execute(
+            f"SELECT {self._BAR} AS bar, CASE WHEN is_alert THEN {_ALERT_KIND} END AS kind, "
+            f"COUNT(*) AS n FROM events INDEXED BY idx_events_facets "
+            f"WHERE time_ms >= :since AND source = :source GROUP BY bar, kind",
+            {**params, "source": source},
+        ):
+            bars[row["bar"]]["events"] += row["n"]
+            if row["kind"]:
+                bars[row["bar"]][row["kind"]] += row["n"]
+        return {"since_ms": params["since"], "bucket_seconds": params["bucket"] // 1000,
+                "timeline": bars}
+
     def overview(self, window_seconds: Optional[int] = None,
                  now_ms: Optional[int] = None) -> dict[str, Any]:
         """What needs attention now: alerts by kind over time and against the
@@ -787,21 +872,10 @@ class EventStore:
         first_ms = self._conn.execute("SELECT MIN(time_ms) FROM events").fetchone()[0]
         # Nothing stored, or nothing but events from a clock that is ahead.
         first_ms = now_ms if first_ms is None else min(first_ms, now_ms)
-        if window_seconds is None:
-            since_ms, span = first_ms, (now_ms - first_ms) // 1000
-        else:
-            since_ms, span = now_ms - window_seconds * 1000, window_seconds
-        bucket_ms = 1000 * max(self._bucket_for(span), span // self.MAX_CHART_BUCKETS)
-        start = since_ms // bucket_ms * bucket_ms
-        params = {"since": since_ms, "now": now_ms, "start": start, "bucket": bucket_ms}
-        # An event from a sensor whose clock is ahead goes in the last bar.
-        bar = "(MIN(time_ms, :now) - :start) / :bucket"
-
-        # Every bucket, the empty ones too: a gap is a quiet hour, not a
-        # missing one.
-        bars = [{"bucket_ms": at, **dict.fromkeys(ALERT_KINDS, 0),
-                 "ips_detected": 0, "ips_blocked": 0}
-                for at in range(start, max(now_ms, start) + 1, bucket_ms)]
+        params, bars = self._bars(window_seconds, now_ms, first_ms)
+        since_ms, bar = params["since"], self._BAR
+        for row in bars:
+            row.update({**dict.fromkeys(ALERT_KINDS, 0), "ips_detected": 0, "ips_blocked": 0})
         events = "events INDEXED BY idx_events_facets"
         counts = {"events": 0, **dict.fromkeys(ALERT_KINDS, 0)}
         for row in self._conn.execute(
@@ -825,13 +899,11 @@ class EventStore:
                 f"WHERE time_ms >= :before AND time_ms < :since AND is_alert = 1 "
                 f"GROUP BY kind", before))
 
-        # A BLOCK line follows the ALERT line of the same hit, so it is not
-        # another detection.
         blocked = f"({_BLOCK_LINE})"
         ips = {"detected": 0, "blocked": 0}
         for row in self._conn.execute(
             f"SELECT {bar} AS bar, SUM({blocked}) AS blocked, "
-            f"SUM(is_alert AND NOT {blocked}) AS detected "
+            f"SUM(is_alert) AS detected "
             f"FROM events INDEXED BY idx_events_source_time "
             f"WHERE source = 'ips' AND time_ms >= :since GROUP BY bar", params,
         ):
@@ -850,8 +922,8 @@ class EventStore:
         def sources(rest: str) -> list[dict[str, Any]]:
             return [dict(row) for row in self._conn.execute(
                 f"SELECT src_ip, COUNT(*) AS events, SUM(is_alert) AS alerts, "
-                f"SUM(is_alert AND severity_id >= {int(Severity.HIGH)}) AS high, "
-                f"COUNT(*) OVER () AS total "
+                f"SUM({_HIGH_ALERT}) AS high, "
+                f"MIN(time_ms) AS first_ms, COUNT(*) OVER () AS total "
                 f"FROM events AS e INDEXED BY idx_events_facets "
                 f"WHERE time_ms >= :since AND src_ip IS NOT NULL {rest} "
                 f"ORDER BY high DESC, alerts DESC, events DESC, src_ip LIMIT 10", params)]
@@ -859,8 +931,8 @@ class EventStore:
         new = None if first_ms >= since_ms else sources(
             "AND NOT EXISTS (SELECT 1 FROM events AS old "
             "WHERE old.src_ip = e.src_ip AND old.time_ms < :since) GROUP BY src_ip")
-        return {"counts": counts, "previous": previous, "ips": ips,
-                "bucket_seconds": bucket_ms // 1000, "timeline": bars,
+        return {"since_ms": since_ms, "counts": counts, "previous": previous, "ips": ips,
+                "bucket_seconds": params["bucket"] // 1000, "timeline": bars,
                 "top_sources": sources("GROUP BY src_ip HAVING SUM(is_alert) > 0"),
                 "new_sources": new}
 
@@ -882,21 +954,97 @@ class EventStore:
         for row in self._conn.execute(
             f"SELECT source, (time_ms / :bucket) * :bucket AS bucket_ms, "
             f"COUNT(*) AS n, SUM(is_alert) AS alerts, "
-            f"SUM(is_alert AND severity_id >= {int(Severity.HIGH)}) AS high, "
+            f"SUM({_HIGH_ALERT}) AS high, "
+            f"SUM(is_alert AND {_ALERT_KIND} = 'scans') AS scans, "
             f"SUM(CASE WHEN source = 'ips' AND {_BLOCK_LINE} THEN 1 ELSE 0 END) AS blocked "
             f"FROM events {where} GROUP BY source, bucket_ms ORDER BY source, bucket_ms",
             {**params, "bucket": seconds * 1000},
         ):
             sensor = sensors.setdefault(row["source"], {
                 "sensor": row["source"], "events": 0, "alerts": 0, "high": 0,
-                "blocked": 0, "timeline": []})
+                "scans": 0, "blocked": 0, "timeline": []})
             bucket = {"events": row["n"], "alerts": row["alerts"], "high": row["high"],
-                      "blocked": row["blocked"]}
+                      "scans": row["scans"], "blocked": row["blocked"]}
             for key, n in bucket.items():
                 sensor[key] += n
             sensor["timeline"].append({"bucket_ms": row["bucket_ms"], **bucket})
         return {"first_ms": seen["first_ms"], "last_ms": seen["last_ms"],
                 "bucket_seconds": seconds, "sensors": list(sensors.values())}
+
+    #: What `attackers` can be sorted by. Each ends in the address, so that two
+    #: calls agree on the order.
+    ATTACKER_SORTS = {
+        "sensors": "sensors DESC, high DESC, alerts DESC, last_ms DESC, src_ip",
+        "high": "high DESC, alerts DESC, last_ms DESC, src_ip",
+        "last": "last_ms DESC, src_ip",
+    }
+    #: Bars in the small chart beside each address.
+    ACTIVITY_BARS = 24
+
+    def attackers(self, since_ms: Optional[int] = None, sort: str = "sensors",
+                  limit: int = 100, now_ms: Optional[int] = None,
+                  among: Optional[Iterable[str]] = None) -> dict[str, Any]:
+        """The addresses that caused an alert, and what each did over time.
+        Only those in `among`, if it is given.
+
+        `total` is how many there are, `several` how many of them more than
+        one sensor saw. A finding of the threshold rules counts as an alert,
+        as on every page, but the rules are not a sensor. `last_block_ms` is
+        over the whole store, whatever `since_ms` is.
+        """
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        if since_ms is None:
+            since_ms = self._conn.execute("SELECT MIN(time_ms) FROM events").fetchone()[0]
+        start = now_ms if since_ms is None else min(since_ms, now_ms)
+        bar_ms = max(1, -(-(now_ms + 1 - start) // self.ACTIVITY_BARS))
+        result: dict[str, Any] = {"total": 0, "several": 0, "start_ms": start,
+                                  "bar_ms": bar_ms, "attackers": []}
+        params = {"since": start, "limit": limit}
+        scope = "events INDEXED BY idx_events_facets WHERE time_ms >= :since"
+        if among is not None:
+            # One parameter, however many addresses there are.
+            params["among"] = json.dumps(list(among))
+            scope += " AND src_ip IN (SELECT value FROM json_each(:among))"
+        high = _HIGH_ALERT
+        sensor = "NULLIF(source, 'correlation')"
+        rows: dict[str, dict[str, Any]] = {}
+        for row in self._conn.execute(
+            f"SELECT src_ip, COUNT(DISTINCT {sensor}) AS sensors, "
+            f"GROUP_CONCAT(DISTINCT {sensor}) AS sources, COUNT(*) AS events, "
+            f"SUM(is_alert) AS alerts, SUM({high}) AS high, MAX(time_ms) AS last_ms, "
+            f"COUNT(*) OVER () AS total, "
+            f"SUM(COUNT(DISTINCT {sensor}) > 1) OVER () AS several "
+            f"FROM {scope} AND src_ip IS NOT NULL "
+            f"GROUP BY src_ip HAVING SUM(is_alert) > 0 "
+            f"ORDER BY {self.ATTACKER_SORTS[sort]} LIMIT :limit", params,
+        ):
+            result["total"], result["several"] = row["total"], row["several"]
+            rows[row["src_ip"]] = {
+                **{key: row[key] for key in ("src_ip", "events", "alerts", "high", "last_ms")},
+                "sources": sorted(filter(None, (row["sources"] or "").split(","))), "last_block_ms": None,
+                "activity": [{"alerts": 0, "high": 0} for _ in range(self.ACTIVITY_BARS)]}
+        if not rows:
+            return result
+
+        marks = ", ".join("?" * len(rows))
+        for row in self._conn.execute(
+            f"SELECT src_ip, (MIN(time_ms, ?) - ?) / ? AS bar, "
+            f"SUM(is_alert) AS alerts, SUM({high}) AS high "
+            f"FROM events INDEXED BY idx_events_facets WHERE time_ms >= ? AND is_alert = 1 "
+            f"AND src_ip IN ({marks}) GROUP BY src_ip, bar",
+            (now_ms, start, bar_ms, start, *rows),
+        ):
+            rows[row["src_ip"]]["activity"][row["bar"]] = {
+                "alerts": row["alerts"], "high": row["high"]}
+        for row in self._conn.execute(
+            f"SELECT src_ip, MAX(time_ms) AS at FROM events INDEXED BY idx_events_source_alert "
+            f"WHERE source = 'ips' AND is_alert = 0 AND src_ip IN ({marks}) AND {_BLOCK_LINE} "
+            f"GROUP BY src_ip", tuple(rows),
+        ):
+            rows[row["src_ip"]]["last_block_ms"] = row["at"]
+        result["attackers"] = list(rows.values())
+        return result
 
     def ips_record(self, src_ip: str) -> dict[str, Any]:
         """How often the IPS reported this address, when it last blocked it
@@ -909,6 +1057,47 @@ class EventStore:
             f"THEN time_ms END) AS last_decision_ms "
             f"FROM events WHERE src_ip = ? AND +source = 'ips'", (src_ip,)).fetchone()
         return dict(row)
+
+    #: How long after its ALERT line a BLOCK line may come. The IPS asks
+    #: conntrack and the firewall in between; it is usually well under 0.1 s.
+    BLOCK_FOLLOWS_MS = 10_000
+
+    def block_line_for(self, event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """The BLOCK line that answered this IPS alert, or None.
+
+        The log does not link the two, so this is the likeliest one: the last
+        ALERT before the BLOCK line with the same address, rule and port. The
+        IPS goes on reporting while the firewall works, so in a fast attack
+        the hit that led to the block can be a few lines earlier.
+        """
+        if ((event.get("metadata") or {}).get("log_provider") != "ips"
+                or not event.get("is_alert") or not event.get("raw_data")):
+            return None
+        row = self._conn.execute(
+            f"SELECT ocsf, {_BLOCK_LINE} AS blocked FROM events "
+            f"WHERE src_ip = :ip AND time_ms BETWEEN :at AND :until "
+            f"AND +source = 'ips' AND uid <> :uid AND rule_name IS :rule "
+            f"AND dst_port IS :port AND instr(ocsf, '\"raw_data\":') > 0 "
+            # In the same millisecond the lines are in the order they came in.
+            f"AND (time_ms > :at OR rowid > (SELECT rowid FROM events WHERE uid = :uid)) "
+            f"ORDER BY time_ms, rowid LIMIT 1",
+            {"ip": (event.get("src_endpoint") or {}).get("ip"),
+             "at": event["time"], "until": event["time"] + self.BLOCK_FOLLOWS_MS,
+             "uid": event["metadata"].get("uid"),
+             "rule": ((event.get("finding_info") or {}).get("analytic") or {}).get("name"),
+             "port": (event.get("dst_endpoint") or {}).get("port")}).fetchone()
+        return json.loads(row["ocsf"]) if row and row["blocked"] else None
+
+    def find_addresses(self, text: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Source addresses that contain `text`, over everything stored. The
+        address itself first, then those that start with it, then by alerts."""
+        return [dict(row) for row in self._conn.execute(
+            "SELECT src_ip, COUNT(*) AS events, SUM(is_alert) AS alerts, "
+            "MAX(time_ms) AS last_ms FROM events INDEXED BY idx_events_correlate "
+            "WHERE src_ip IS NOT NULL AND instr(src_ip, :text) > 0 GROUP BY src_ip "
+            "ORDER BY src_ip = :text DESC, instr(src_ip, :text) = 1 DESC, "
+            "alerts DESC, events DESC, src_ip LIMIT :limit",
+            {"text": text.lower(), "limit": limit})]
 
     def newer_than(self, ingest_cursor: int, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
         """Events ingested after a cursor, oldest first, plus the new cursor.
@@ -1282,7 +1471,11 @@ class EventStore:
         # where 31 had happened, and would have climbed on every run. A
         # detection that counts its own output is a feedback loop, and the
         # numbers it reports are simply false.
-        clauses = [f"{field} IS NOT NULL", "source != 'correlation'"]
+        #
+        # Nor is an IPS line that is not an alert: that is a BLOCK line, and
+        # the hit it answers has an ALERT line of its own.
+        clauses = [f"{field} IS NOT NULL", "source != 'correlation'",
+                   "NOT (source = 'ips' AND is_alert = 0)"]
         params: dict[str, Any] = {}
         if attack_class:
             # One class, or a set of them: an unidentified brute force shows
@@ -1361,7 +1554,8 @@ class EventStore:
         where, params = _build_where(**filters)
         rows = self._conn.execute(
             f"SELECT tactic_uid, technique_uid, attack_class, "
-            f"COUNT(*) AS n, SUM(is_alert) AS alerts, MAX(severity_id) AS max_sev "
+            f"COUNT(*) AS n, SUM(is_alert) AS alerts, SUM({_HIGH_ALERT}) AS high, "
+            f"MAX(severity_id) AS max_sev "
             f"FROM {_events(filters)} {where} "
             f"{'AND' if where else 'WHERE'} technique_uid IS NOT NULL "
             f"GROUP BY tactic_uid, technique_uid, attack_class ORDER BY n DESC",

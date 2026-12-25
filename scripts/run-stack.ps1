@@ -20,7 +20,7 @@
 
     Most attacks in the capture come from the three addresses that labctl's
     simulator also uses, so some appear on BOTH sensors -- which is what the
-    correlation view exists to find.
+    Attackers page exists to find.
 
 .PARAMETER Duration
     Seconds to send traffic for. 0 means run until you stop the stack.

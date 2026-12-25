@@ -327,10 +327,10 @@ sensor can answer alone, and the reason this project exists:
 The dashboard reads its aggregates through covering indexes, so those queries
 never touch the 887-byte document they do not need. The exceptions are the
 list of most requested paths, which has no index, and the IPS's blocks, which
-only the document can confirm. The event appears in the live
-feed, adds a cell to the ATT&CK matrix under T1190, shades its country on the
-choropleth, and adds its address to the correlation list, or to
-that address's counts if it is already there.
+only the document can confirm. The event appears on
+the Events page, adds a cell to the ATT&CK page under T1190, enlarges its
+country's dot on the map, and adds its address to the Attackers page, or to that
+address's counts if it is already there.
 
 ---
 

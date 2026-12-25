@@ -1,19 +1,23 @@
 import { ReactNode } from "react";
 import { clsx } from "clsx";
+import { X } from "lucide-react";
+import { EventRow } from "@/lib/api";
+import { SEVERITY, count, severityTone } from "@/lib/format";
+import { useCountUp } from "@/lib/motion";
 import { useRoute } from "@/lib/route";
 
-export function Card({ title, action, children, className }: {
-  title?: string; action?: ReactNode; children: ReactNode; className?: string;
+export function Card({ title, action, children, className, hero }: {
+  title?: string; hero?: boolean; action?: ReactNode; children: ReactNode; className?: string;
 }) {
   return (
-    <section className={clsx("card flex flex-col min-w-0", className)}>
+    <section className={clsx(hero ? "card-hero" : "card", "flex flex-col min-w-0", className)}>
       {title && (
         <header className="card-head">
           <h2 className="card-title">{title}</h2>
           {action}
         </header>
       )}
-      <div className="p-4 min-w-0 flex-1">{children}</div>
+      <div className="p-5 min-w-0 flex-1">{children}</div>
     </section>
   );
 }
@@ -27,14 +31,13 @@ export function Card({ title, action, children, className }: {
  * -- the eye had nothing to land on first. Accent colour by default,
  * overridable per tone so "alerts" can be the colour of alerts everywhere.
  */
-export function Stat({ label, value, note, tone = "accent" }: {
-  label: string; value: ReactNode; note?: string; tone?: string;
+export function Stat({ label, value, tone = "accent" }: {
+  label: string; value: ReactNode; tone?: string;
 }) {
   return (
-    <div className="card px-5 py-4 flex flex-col justify-center gap-1.5 min-h-[104px]">
-      <span className="label">{label}</span>
+    <div className="card px-5 py-4 flex flex-col justify-center gap-2 min-h-[104px]">
+      <span className="text-[14px] text-muted">{label}</span>
       <span className={clsx("stat", statTone[tone] ?? statTone.accent)}>{value}</span>
-      {note && <span className="text-xxs text-muted">{note}</span>}
     </div>
   );
 }
@@ -76,13 +79,30 @@ export function State({ loading, error, empty, emptyText, children }: {
   return <>{children}</>;
 }
 
+/** A number that counts up to its value. A screen reader gets the value. */
+export function Count({ n }: { n: number }) {
+  const shown = useCountUp(n);
+  return <><span aria-hidden>{count(shown)}</span><span className="sr-only">{count(n)}</span></>;
+}
+
+/** How serious an event is, and whether the IPS blocked its sender for it. */
+export function Severity({ row }: { row: Pick<EventRow, "severity_id" | "blocked"> }) {
+  return (
+    <span className="inline-flex gap-1">
+      <Pill tone={severityTone(row.severity_id)}>{SEVERITY[row.severity_id]?.label ?? "Unknown"}</Pill>
+      {row.blocked && <Pill tone="bg-ok/15 text-ok">Blocked</Pill>}
+    </span>
+  );
+}
+
 export function Pill({ tone, children }: { tone: string; children: ReactNode }) {
   return <span className={clsx("pill", tone)}>{children}</span>;
 }
 
 /** Headline colours. Written in full so Tailwind can see them. */
 const statTone: Record<string, string> = {
-  accent: "text-accent",
+  accent: "text-link",
+  scan: "text-scan",
   danger: "text-danger",
   warn: "text-warn",
   ok: "text-ok",
@@ -95,27 +115,40 @@ const statTone: Record<string, string> = {
  * Instead of a list of pills: a bar uses the width the card already has and
  * makes the proportions readable without a second glance at the numbers.
  */
-export function BarRow({ label, value, max, suffix }: {
-  label: ReactNode; value: number; max: number; suffix?: ReactNode;
+export function BarRow({ label, value, high = 0, max, suffix, tone = "bg-danger", href }: {
+  label: ReactNode; value: number; max: number; suffix?: ReactNode; tone?: string;
+  /** How much of `value` is High alerts, which is that much in red. */
+  high?: number;
+  /** What a click on any part of the row opens. */
+  href?: string;
 }) {
-  const pct = max > 0 ? Math.max(2, Math.round((value / max) * 100)) : 0;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-baseline justify-between gap-3">
-        <span className="text-[13px] truncate">{label}</span>
+  const pct = max > 0 && value > 0 ? Math.max(2, Math.round((value / max) * 100)) : 0;
+  const row = (
+    <>
+      <span className="flex items-baseline justify-between gap-3">
+        <span className={clsx("text-[13px] truncate max-md:py-2", href && "group-hover:underline")}>{label}</span>
         <span className="text-[13px] font-medium tabular-nums shrink-0">{suffix ?? value}</span>
-      </div>
-      <div className="h-2 rounded-full bg-raised overflow-hidden">
-        <div className="h-full rounded-full bg-danger"
-             style={{ width: `${pct}%` }} />
-      </div>
-    </div>
+      </span>
+      <span className="block h-2 rounded-full bg-raised overflow-hidden">
+        <span className={clsx("flex h-full rounded-full overflow-hidden", tone)} style={{ width: `${pct}%` }}>
+          {high > 0 && <span className="bg-danger min-w-[3px]" style={{ width: `${(100 * high) / value}%` }} />}
+        </span>
+      </span>
+    </>
   );
+  const look = "flex flex-col gap-1.5 rounded-lg";
+  return href ? <a href={href} className={clsx("group", look)}>{row}</a> : <div className={look}>{row}</div>;
+}
+
+/** Above data that is still shown although the last refresh failed. */
+export function Outdated({ error }: { error?: string | null }) {
+  if (!error) return null;
+  return <p role="status" className="mb-4 text-[13px] text-danger">Could not refresh, so this is old: {error}</p>;
 }
 
 export function Table({ head, children }: { head: string[]; children: ReactNode }) {
   return (
-    <div className="overflow-x-auto -mx-4 -mb-4">
+    <div className="overflow-x-auto -mx-5 -mb-5">
       <table className="w-full border-collapse">
         <thead>
           <tr>{head.map((h) => <th key={h} className="th-cell">{h}</th>)}</tr>
@@ -123,5 +156,18 @@ export function Table({ head, children }: { head: string[]; children: ReactNode 
         <tbody>{children}</tbody>
       </table>
     </div>
+  );
+}
+
+/** A filter that a link set, to take off again. */
+export function Chip({ name, onRemove, children }: { name: string; onRemove: () => void; children: ReactNode }) {
+  return (
+    <span className="inline-flex items-center rounded-xl bg-accent/20 pl-3 text-[13px] tabular-nums">
+      {children}
+      <button type="button" onClick={onRemove} aria-label={`Remove the filter: ${name}`}
+              className="grid place-items-center w-11 h-11 md:w-9 md:h-9 rounded-xl hover:text-link">
+        <X size={14} />
+      </button>
+    </span>
   );
 }

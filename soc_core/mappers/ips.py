@@ -151,7 +151,7 @@ def to_ocsf(parsed: dict[str, Any], raw: str) -> Optional[dict[str, Any]]:
     attack = taxonomy.classify_ips_rule(parsed["attack"])
     blocked = parsed["event_type"] == "BLOCK"
 
-    return build_detection_finding(
+    event = build_detection_finding(
         time_ms=time_ms,
         finding_uid=event_uid(SOURCE, raw, time_ms),
         title=parsed["attack"] or parsed["message"] or "IPS detection",
@@ -168,6 +168,10 @@ def to_ocsf(parsed: dict[str, Any], raw: str) -> Optional[dict[str, Any]]:
         raw=raw,
         message=parsed["message"],
     )
+    # A BLOCK line says what was done about a hit that has an ALERT line of
+    # its own, unless ipsd folded it into the ones before. Counting both would make every blocked attack two alerts.
+    event["is_alert"] = not blocked
+    return event
 
 
 def map_line(line: str) -> Optional[dict[str, Any]]:

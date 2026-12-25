@@ -73,7 +73,26 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
   the rest, as three numbers that add up to `total_alerts`.
 
+- A search box finds any address ever stored (`/api/addresses?q=`), and an
+  alert the IPS blocked carries `blocked` and shows its BLOCK line.
+- An Attackers page (`/api/attackers`): every address that caused an alert,
+  those that several sensors saw first, sortable, with its last block.
+- A click on a chart opens the events behind it. `/api/events` and the other
+  filtered routes take `since_ms`, `until_ms`, `dst_port` and `blocks_only`.
+- The map is a real one, kept in the app: a dot for each country, sized by its
+  alerts, that opens its attackers (`/api/attackers?country=`). `/api/geo` and
+  `/api/attack-matrix` count High alerts apart, as `high`.
+- Honeypot begins with a chart of every connection (`/api/activity?source=`).
+
 ### Changed
+- One Events page replaces Live feed, Detections and Event explorer, and
+  Attackers replaces Correlation. Old bookmarks lead to the new pages.
+- An attack the IPS blocked is one alert, not two: a `BLOCK` line is no longer
+  an alert of its own. Both lines stay stored. An existing store is changed
+  when it is first opened (schema version 2), so its past totals go down, and
+  an older build then refuses to open it. Stop the collector before the
+  upgrade, and copy the file first to be able to go back. The threshold rules
+  no longer count a BLOCK line as one more attempt either.
 - `run-stack` plays recorded traffic through `ipsd`, so its IPS alerts are real
   detections. It needs Rust instead of the IPS's Python environment, and the
   demo adds no blocks any more.
@@ -82,8 +101,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - Live capture on a computer with Docker is `IPS/tools/watch_lab.py`, which
   needs neither Npcap nor administrator rights (run book, section 5).
 - Overview no longer lists attack classes, severities, events by sensor or
-  requested paths. Attack classes are on the ATT&CK matrix and events by
-  sensor on Sensor health. Paths are on Honeypot, for the honeypot, and on the
+  requested paths. Attack classes are on ATT&CK and events by
+  sensor on Sensors. Paths are on Honeypot, for the honeypot, and on the
   page of each attacker. No page has the severity breakdown any more.
 - The dashboard opens on the last 24 hours, not on everything. Older data,
   the bundled samples included, is under "All time".

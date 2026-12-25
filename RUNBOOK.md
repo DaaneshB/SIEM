@@ -119,7 +119,7 @@ Six processes, in an order that matters:
 The collector is first because the sensors push fire-and-forget: anything
 emitted before the socket binds is not sent again later. Most attacks in the
 capture come from the three addresses that labctl's simulator also uses, so
-some land on **both** sensors, which is what the correlation view exists to
+some land on **both** sensors, which is what the Attackers page exists to
 find.
 
 The IPS alerts are real detections in recorded packets
@@ -203,22 +203,20 @@ gated on a build-time flag and is absent from `npm run build` output.
 | Group | View | Reads |
 |---|---|---|
 | Monitor | Overview | `/api/overview`, `/api/health`, `/api/geo`, and `/api/events` for the newest alerts |
-| Monitor | Threat map | `/api/geo` |
-| Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
-| Detect | ATT&CK matrix | `/api/attack-matrix` |
-| Detect | Detections | `/api/events`, `alerts_only=1` |
-| Investigate | Correlation | `/api/correlations` |
-| Investigate | Event explorer | `/api/events`, `/api/filters` |
+| Monitor | Events | `/api/events`, `/api/filters`, and `/api/stream` (SSE) while Live is on |
+| Investigate | Attackers | `/api/attackers` |
 | (not in the menu) | Attacker: click any address | `/api/source` and `/api/events`, `src_ip=` |
-| Operate | Sensor health | `/api/health` |
-| Operate | Honeypot | `/api/stats` and `/api/events`, `source=honeypot` |
+| Monitor | Map | `/api/geo` |
+| Detect | ATT&CK | `/api/attack-matrix` |
+| Operate | Honeypot | `/api/activity`, `/api/stats` and `/api/events`, `source=honeypot` |
+| Operate | Sensors | `/api/health` |
 
 One time range, chosen at the top right, applies to every view: the last hour,
 24 hours (the default), 7 days, 30 days, or all time. It is part of the
-address, as in `#/detections?range=7d`, and so are the filters on Detections
-and the Event explorer, so a reload or a bookmark keeps them.
+address, as in `#/events?range=7d`, and so are the filters on Events, so a
+reload or a bookmark keeps them.
 The bundled samples are from July 2026: choose **All time** to see them. On
-Sensor health the range limits the counts; status and times are always the
+Sensors the range limits the counts; status and times are always the
 latest. On the attacker page it limits everything but First seen, Last seen and
 the IPS line, which cover the whole store. A click on an event shows it in
 words first and the OCSF record below (`/api/event/<uid>?summary=1`).
@@ -235,8 +233,28 @@ addresses are the ones with no event before the chosen range. The numbers
 renew every 10 seconds, the countries every 30. Click a name above the chart
 to hide that kind of alert.
 
-The threat map draws nothing without a GeoLite2 database — see
-*Geolocation* below. That is deliberate: an empty map is honest, and
+Events opens on the High and Critical alerts and stands still until
+**Refresh**. **Everything** lists what caused no alert too. **Live** adds
+events as they are stored; **Pause** holds the list still, and **Continue**
+goes on with the newest 300. A
+click on a chart opens the events of that moment, and the exact period then
+stands above the list: remove it, or choose a time range, to leave it.
+
+Attackers lists every address that caused an alert, those that several sensors
+saw first. Click Sensors, High alerts or Last seen to sort by it. At most the
+first 100 are shown. Old bookmarks to Live feed, Detections, Event explorer
+and Correlation open the page that replaced them.
+
+The map has one dot for each country, in the middle of it: the larger, the more
+alerts, and red once one of them is High or Critical. Click a country, there or
+in the list, for its attackers; on a touch screen the first tap on a dot shows
+its numbers. ATT&CK has a column for each tactic that was
+seen; the stronger the colour of a technique, the more events, and a click
+lists them. Honeypot begins with every connection over time, those without an
+alert too. Sensors shows those with a problem first.
+
+The map draws no dot without a GeoLite2 database — see
+*Geolocation* below. That is deliberate: a map with no dots is honest, and
 plotting unlocatable addresses at a default coordinate is how dashboards
 end up with a marker in the Gulf of Guinea. Addresses with no location
 (documentation, loopback, private) are counted and listed beside the map
@@ -569,8 +587,7 @@ Run it locally first to see the shape of the data:
 ### Geolocation
 
 Country-level, offline, optional. Without a database every public address
-reads `unknown` and the map renders an honest empty state rather than
-invented dots.
+reads `unknown`, and the map says so rather than invent dots.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install geoip2

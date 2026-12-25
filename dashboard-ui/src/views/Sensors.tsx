@@ -1,102 +1,103 @@
-import { api, SensorHealth } from "@/lib/api";
-import { useRoute } from "@/lib/route";
-import { useRangePoll } from "@/lib/usePoll";
-import { Card, State, Table } from "@/components/ui";
-import { compact, dateTimeOf, sinceOf } from "@/lib/format";
-import { sensorStyle } from "@/lib/sensors";
 import { clsx } from "clsx";
+import { CircleCheck, TriangleAlert } from "lucide-react";
+import { api, SensorHealth } from "@/lib/api";
+import { compact, count, dateTimeOf, sinceOf } from "@/lib/format";
+import { linkTo, useRoute } from "@/lib/route";
+import { isMild, problemOf, sensorLabel, sensorStyle } from "@/lib/sensors";
+import { useRangePoll } from "@/lib/usePoll";
+import { Card, Outdated, State, Table } from "@/components/ui";
 
-const TONE: Record<SensorHealth["status"], string> = {
-  healthy: "bg-ok/10 text-ok",
-  degraded: "bg-warn/10 text-warn",
-  stale: "bg-danger/10 text-danger",
-  down: "bg-danger/10 text-danger",
-  unreachable: "bg-danger/10 text-danger",
-  quiet: "bg-warn/10 text-warn",
-  unknown: "bg-faint/10 text-faint",
+const WORDS: Record<SensorHealth["status"], string> = {
+  healthy: "Healthy", degraded: "Problem", stale: "Silent", down: "Down",
+  unreachable: "Out of reach", quiet: "Quiet", unknown: "Never reported",
 };
 
+const toneOf = (s: SensorHealth) =>
+  (s.status === "healthy" ? "bg-ok/15 text-ok" : isMild(s) ? "bg-warn/15 text-warn" : "bg-danger/15 text-danger");
+const urgency = (s: SensorHealth) => (s.status === "healthy" ? 2 : isMild(s) ? 1 : 0);
+
 /**
- * Per-sensor liveness and error counters.
+ * Whether each sensor works, those that do not first.
  *
- * "stale" is the status that matters and the one a naive dashboard omits: a
- * sensor reporting zero events looks identical to a sensor that died,
- * unless silence is itself tracked. Silent time is shown next to the status
- * for exactly that reason.
+ * Silence is a status of its own: a sensor that died and one with nothing to
+ * report both send no events.
  */
 export function Sensors() {
-  const { data, error, loading } = useRangePoll((window) => api.health(window), 10000);
   const { range } = useRoute();
-  const sensors = data?.sensors ?? [];
+  const { data, error, loading } = useRangePoll((window) => api.health(window), 10000);
+  const sensors = [...(data?.sensors ?? [])].sort((a, b) => urgency(a) - urgency(b));
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {sensors.map((s) => (
-          <div key={s.sensor}
-               className={clsx("card p-4 flex flex-col gap-2.5 border-l-4 min-h-[128px] justify-center",
-                               sensorStyle(s.sensor).edge)}>
-            <div className="flex items-center justify-between gap-2">
-              <span className={clsx("pill text-[12px]", sensorStyle(s.sensor).pill)}>
-                {s.sensor}
-              </span>
-              <span className={clsx("pill", TONE[s.status])}>{s.status}</span>
-            </div>
-            <p className="text-xxs text-faint">
-              Last event {sinceOf(s.silent_seconds)}
-            </p>
-            {/* Larger than the surrounding body text: these are the two
-                numbers the card exists to show, and at 11px they were
-                losing to the labels beside them. */}
-            <div className="flex items-end gap-5 tabular-nums">
-              <div>
-                <p className="text-[20px] font-semibold leading-none">{compact(s.events)}</p>
-                <p className="label mt-1">events</p>
-              </div>
-              <div>
-                <p className="text-[20px] font-semibold leading-none text-danger">
-                  {compact(s.alerts)}
-                </p>
-                <p className="label mt-1">alerts</p>
-              </div>
-              {s.errors > 0 && (
-                <div>
-                  <p className="text-[20px] font-semibold leading-none text-warn">{s.errors}</p>
-                  <p className="label mt-1">errors</p>
-                </div>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <Card title="Sensor detail">
-        <State loading={loading && !data} error={error} empty={sensors.length === 0}
-               emptyText="No sensor has reported yet">
-          <Table head={["Sensor", "Status", "Silent", "Last event", "Events", "Alerts", "Errors", "Block failures", "Packet drops", "Restarts"]}>
+    <State loading={loading && !data} error={sensors.length ? null : error} empty={sensors.length === 0}
+           emptyText="No sensor has reported yet">
+      <Outdated error={error} />
+      <div className="flex flex-col gap-5">
+        <ul className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
+          {sensors.map((s) => <Sensor key={s.sensor} sensor={s} />)}
+        </ul>
+        <Card title="In detail">
+          <Table head={["Sensor", "Status", "Last heard", "Last event", "Events", "Alerts", "Errors", "Failed blocks", "Packet drops", "Restarts"]}>
             {sensors.map((s) => (
-              <tr key={s.sensor} className="hover:bg-raised/60">
-                <td className="td">
-                  <span className={clsx("pill", sensorStyle(s.sensor).pill)}>{s.sensor}</span>
-                </td>
-                <td className="td"><span className={clsx("pill", TONE[s.status])}>{s.status}</span></td>
-                <td className="td text-xxs">{sinceOf(s.silent_seconds)}</td>
-                <td className="td font-mono text-xxs whitespace-nowrap">{dateTimeOf(s.last_event_ms)}</td>
-                <td className="td tabular-nums">{compact(s.events)}</td>
-                <td className="td tabular-nums text-danger">{compact(s.alerts)}</td>
-                <td className="td tabular-nums">{s.errors}</td>
-                <td className="td tabular-nums">{s.block_failures}</td>
-                <td className="td tabular-nums">{s.packet_drops ?? 0}</td>
-                <td className="td tabular-nums">{s.restarts}</td>
+              <tr key={s.sensor}>
+                <td className="td"><span className={clsx("pill", sensorStyle(s.sensor).pill)}>{sensorLabel(s.sensor)}</span></td>
+                <td className="td"><span className={clsx("pill", toneOf(s))}>{WORDS[s.status]}</span></td>
+                <td className="td whitespace-nowrap">{sinceOf(s.silent_seconds)}</td>
+                <td className="td whitespace-nowrap tabular-nums text-muted">{dateTimeOf(s.last_event_ms)}</td>
+                <td className="td tabular-nums">{count(s.events)}</td>
+                <td className="td tabular-nums">{count(s.alerts)}</td>
+                <Failures n={s.errors} />
+                <Failures n={s.block_failures} />
+                <Failures n={s.packet_drops ?? 0} />
+                <td className="td tabular-nums">{count(s.restarts)}</td>
               </tr>
             ))}
           </Table>
-          <p className="text-xxs text-faint mt-6">
-            Counts cover what is {range.phrase}. Status and times are always
-            the latest.
+          <p className="mt-8 text-xxs text-muted">
+            The counts cover what is {range.phrase}. The status and the times are always the latest.
           </p>
-        </State>
-      </Card>
+        </Card>
+      </div>
+    </State>
+  );
+}
+
+function Sensor({ sensor: s }: { sensor: SensorHealth }) {
+  const problem = problemOf(s);
+  const Icon = problem ? TriangleAlert : CircleCheck;
+  // What Cowrie saw is stored as the honeypot's.
+  const own = s.events > 0 && s.sensor !== "cowrie";
+  return (
+    <li className="card p-5 flex flex-col gap-4 min-w-0">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-[18px] font-semibold truncate">{sensorLabel(s.sensor)}</h2>
+        <span className={clsx("pill", toneOf(s))}><Icon size={14} aria-hidden />{WORDS[s.status]}</span>
+      </div>
+      <p className="text-[13px] text-muted break-words">
+        {problem ? `It ${problem}` : `Last heard from ${sinceOf(s.silent_seconds)}.`}
+      </p>
+      <dl className="mt-auto flex items-end gap-6 tabular-nums">
+        <Amount label="Events" n={s.events} />
+        <Amount label="Alerts" n={s.alerts} />
+        {own && (
+          <a href={linkTo("events", { tab: "all", source: s.sensor })} aria-label={`Events of ${sensorLabel(s.sensor)}`}
+             className="ml-auto text-[13px] text-link hover:underline max-md:py-3 max-md:-my-3">
+            See them
+          </a>
+        )}
+      </dl>
+    </li>
+  );
+}
+
+function Amount({ label, n }: { label: string; n: number }) {
+  return (
+    <div className="flex flex-col-reverse gap-1.5">
+      <dt className="text-xxs text-muted">{label}</dt>
+      <dd className="text-[28px] font-bold leading-none">{compact(n)}</dd>
     </div>
   );
+}
+
+function Failures({ n }: { n: number }) {
+  return <td className={clsx("td tabular-nums", n > 0 ? "text-warn font-semibold" : "text-muted")}>{count(n)}</td>;
 }

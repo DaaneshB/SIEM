@@ -162,7 +162,7 @@ The collector goes first because the sensors push fire-and-forget: start a
 sensor before the socket is bound and those events are gone, with no error
 anywhere. Most attacks in the capture come from the three addresses that
 labctl's simulator also uses, so some land on **both** sensors, which is what
-the correlation view exists to find.
+the Attackers page exists to find.
 
 Useful flags: `-Fresh` / `--fresh` clears the store first, `-Rate` / `--rate`
 sets packets and requests per second, and `-NoTraffic` / `--no-traffic` starts

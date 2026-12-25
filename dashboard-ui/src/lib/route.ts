@@ -3,9 +3,9 @@ import { useSyncExternalStore } from "react";
 /**
  * Where the reader is: which view, its parameters, and the time range.
  *
- * All three live in the URL fragment, `#/explorer?src_ip=192.0.2.1&range=7d`,
+ * All three live in the URL fragment, `#/events?src_ip=192.0.2.1&range=7d`,
  * so a reload or a pasted link shows the same thing. This file is the only
- * one that reads or writes it. No router dependency for nine panes.
+ * one that reads or writes it. No router dependency for eight panes.
  */
 
 export interface Range {
@@ -33,9 +33,19 @@ export interface Route {
   range: Range;
 }
 
+/** Views that became part of another one, so that old bookmarks still work. */
+const MOVED: Record<string, { view: string; params?: Record<string, string> }> = {
+  feed: { view: "events", params: { tab: "all", live: "1" } },
+  explorer: { view: "events", params: { tab: "all" } },
+  detections: { view: "events" },
+  correlation: { view: "attackers" },
+};
+
 function parse(hash: string): Route {
-  const [view, query = ""] = hash.replace(/^#\/?/, "").split("?");
+  const [name, query = ""] = hash.replace(/^#\/?/, "").split("?");
+  const { view, params: added = {} } = Object.hasOwn(MOVED, name) ? MOVED[name] : { view: name };
   const params = new URLSearchParams(query);
+  Object.entries(added).forEach(([key, value]) => params.set(key, value));
   const range = RANGES.find((r) => r.id === params.get("range")) ?? DEFAULT;
   params.delete("range");
   return { view, params, range };
@@ -84,18 +94,26 @@ export function openView(view: string, params: Record<string, string> = {}) {
   go(view, new URLSearchParams(params), current.range);
 }
 
-/** Set or, with an empty value, clear one of the view's own filters. Leaves no
- * step in the history, or Back would undo an address letter by letter. */
-export function setParam(name: string, value: string) {
+function changed(changes: Record<string, string>): URLSearchParams {
   const params = new URLSearchParams(current.params);
-  if (value) params.set(name, value);
-  else params.delete(name);
-  go(current.view, params, current.range, true);
+  for (const [name, value] of Object.entries(changes)) {
+    if (value) params.set(name, value);
+    else params.delete(name);
+  }
+  return params;
 }
 
-/** Change the time range and stay on the page. */
+/** Set or, with an empty value, clear some of the view's own filters. Leaves
+ * no step in the history: Back goes to the page before, not through each of
+ * them. */
+export function setParams(changes: Record<string, string>) {
+  go(current.view, changed(changes), current.range, true);
+}
+
+/** Change the time range and stay on the page. It replaces the exact period
+ * that a click on a chart asked for. */
 export function setRange(id: string) {
-  go(current.view, current.params, RANGES.find((r) => r.id === id) ?? DEFAULT);
+  go(current.view, changed({ since_ms: "", until_ms: "" }), RANGES.find((r) => r.id === id) ?? DEFAULT);
 }
 
 export function useRoute(): Route {

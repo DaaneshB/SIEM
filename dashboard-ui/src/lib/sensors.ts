@@ -1,3 +1,6 @@
+import { SensorHealth } from "@/lib/api";
+import { sinceOf } from "@/lib/format";
+
 /**
  * One colour per sensor, defined once.
  *
@@ -18,43 +21,35 @@
 export interface SensorStyle {
   /** Pill: tinted background plus matching text. */
   pill: string;
-  /** Left border accent for cards and rows. */
-  edge: string;
   label: string;
 }
 
 const STYLES: Record<string, SensorStyle> = {
   ips: {
-    pill: "bg-danger/15 text-danger",
-    edge: "border-l-danger",
+    pill: "bg-info/15 text-info",
     label: "IPS",
   },
   labctl: {
-    pill: "bg-accent/15 text-accent",
-    edge: "border-l-accent",
+    pill: "bg-accent/15 text-link",
     label: "labctl",
   },
   socd: {
     pill: "bg-warn/15 text-warn",
-    edge: "border-l-warn",
     label: "socd",
   },
   honeypot: {
     pill: "bg-ok/15 text-ok",
-    edge: "border-l-ok",
     label: "honeypot",
   },
   // Not a sensor: what the threshold rules concluded from the others.
   correlation: {
     pill: "bg-faint/10 text-faint",
-    edge: "border-l-line",
     label: "threshold rules",
   },
 };
 
 const UNKNOWN: SensorStyle = {
   pill: "bg-faint/10 text-faint",
-  edge: "border-l-line",
   label: "unknown",
 };
 
@@ -76,3 +71,32 @@ export function sensorLabel(name: string | null | undefined): string {
 
 /** Every known sensor, for legends. */
 export const KNOWN_SENSORS = Object.keys(STYLES);
+
+/** What a sensor said about itself, which starts in lower case. */
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** What is wrong with a sensor, to follow its name. Null if nothing is. */
+export function problemOf(s: SensorHealth): string | null {
+  const heard = `Last heard from ${sinceOf(s.silent_seconds)}.`;
+  switch (s.status) {
+    case "healthy": return null;
+    case "down": return `is down. ${s.detail ?? heard}`;
+    case "degraded": return `has a problem. ${s.detail ? sentence(s.detail) : heard}`;
+    // The collector knows why. For the others the detail is their last check,
+    // which may well have been good.
+    case "unreachable":
+      return `cannot be reached. ${(s.sensor === "collector" && s.detail) || heard}`;
+    // One that is checked is stale when the checks stop, even if it still talks.
+    case "stale":
+      return s.detail && s.sensor !== "collector" ? "has not been checked lately." : `is silent. ${heard}`;
+    case "quiet": return "works, but has had no traffic for 12 hours.";
+    default: return "has never reported.";
+  }
+}
+
+/** Worth a look, but it works. */
+export function isMild(s: SensorHealth): boolean {
+  return s.status === "degraded" || s.status === "quiet";
+}

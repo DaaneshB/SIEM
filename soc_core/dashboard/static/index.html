@@ -334,7 +334,7 @@ function timeLabel(ms, bucketSeconds){
 }
 
 function feedRow(e){
-  const outcome = e.disposition === 'Blocked'
+  const outcome = e.blocked || e.disposition === 'Blocked'
       ? '<span class="blocked">blocked</span>'
       : (e.is_alert ? '<span class="observed">observed</span>' : '<span class="mono-dim">allowed</span>');
   const detail = e.rule || (e.method ? `${e.method} ${e.path||''}`.slice(0,60) : (e.message||''));
@@ -517,7 +517,7 @@ async function refresh(){
     j('/api/correlations'), j('/api/attack-matrix'), j('/api/health')
   ]);
 
-  const benign = stats.total_events - stats.total_alerts;
+  const benign = stats.by_attack_class['(benign)'] || 0;
   $('#cards').innerHTML = [
     ['events', stats.total_events, ''],
     ['alerts', stats.total_alerts, 'sev-4'],

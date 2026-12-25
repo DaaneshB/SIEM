@@ -37,9 +37,21 @@ export interface SourceRow {
   high: number;
   /** Addresses there are in all. The list is only the first ten. */
   total: number;
+  /** Its first event in the time range. */
+  first_ms: number;
+}
+
+/** A match of the address search, over everything stored. */
+export interface AddressMatch {
+  src_ip: string;
+  events: number;
+  alerts: number;
+  last_ms: number;
 }
 
 export interface OverviewData {
+  /** Where the time range began. */
+  since_ms: number;
   counts: AlertCounts & { events: number };
   /** The period before, equally long. Null if it is not in the store. */
   previous: AlertCounts | null;
@@ -61,8 +73,28 @@ export interface OverviewData {
 export interface GeoTotals {
   available: boolean;
   status: string;
-  countries: { code: string; name: string; events: number; alerts: number }[];
-  scopes: { code: string; name: string; events: number; alerts: number }[];
+  /** The most alerts first. */
+  countries: Place[];
+  /** Addresses that have no country, by kind. */
+  scopes: Place[];
+}
+
+export interface Place {
+  /** Of the country, in two letters, or of the kind of address. */
+  code: string;
+  name: string;
+  events: number;
+  alerts: number;
+  high: number;
+}
+
+/** One sensor over time. */
+export interface ActivityData {
+  /** Where the time range began. */
+  since_ms: number;
+  bucket_seconds: number;
+  /** Every bucket of the range, empty ones too. */
+  timeline: (AlertCounts & { bucket_ms: number; events: number })[];
 }
 
 export interface EventRow {
@@ -79,6 +111,9 @@ export interface EventRow {
   is_alert: boolean;
   action?: string;
   disposition?: string;
+  /** An IPS alert whose BLOCK line followed. Not on streamed rows, which are
+   * sent before there can be one. */
+  blocked?: boolean;
   rule_name?: string | null;
   http_method?: string | null;
   http_path?: string | null;
@@ -86,15 +121,31 @@ export interface EventRow {
   message?: string;
 }
 
-export interface Correlation {
+/** One address that caused an alert. */
+export interface AttackerRow {
   src_ip: string;
-  sensors: number;
+  place: string;
   sources: string[];
-  attack_classes: string[];
   events: number;
   alerts: number;
-  first_ms: number;
+  high: number;
   last_ms: number;
+  /** Over everything stored, and only a block the IPS log confirms. */
+  last_block_ms: number | null;
+  /** Equal parts of the time range, the oldest first. */
+  activity: { alerts: number; high: number }[];
+}
+
+export type AttackerSort = "sensors" | "high" | "last";
+
+export interface AttackerList {
+  /** All there are. `attackers` is only the first hundred. */
+  total: number;
+  /** Seen by more than one sensor. */
+  several: number;
+  /** The name of the country asked for, if any address is from there. */
+  country: string | null;
+  attackers: AttackerRow[];
 }
 
 export interface SensorHealth {
@@ -119,12 +170,20 @@ export interface MatrixCell {
   attack_class: string | null;
   n: number;
   alerts: number;
+  high: number;
   max_sev: number;
+}
+
+export interface MatrixData {
+  observed: MatrixCell[];
+  taxonomy: { technique_uid: string; technique_name: string }[];
 }
 
 /** One address, over the time range asked for. */
 export interface SourceProfile {
   src_ip: string;
+  /** Where the time range began. */
+  since_ms: number;
   /** Country, or what kind of address it is when it has none. */
   place: string;
   /** Over everything stored, not only the time range. */
@@ -145,6 +204,7 @@ interface Activity {
   events: number;
   alerts: number;
   high: number;
+  scans: number;
   blocked: number;
 }
 
@@ -156,6 +216,8 @@ export interface SensorActivity extends Activity {
 /** An event in words. Every value is text an attacker may have written. */
 export interface EventSummary {
   headline: string;
+  /** An IPS alert whose BLOCK line followed. */
+  blocked: boolean;
   facts: { label: string; value: string; address?: string; time_ms?: number }[];
 }
 
@@ -175,7 +237,7 @@ export class ApiError extends Error {
   }
 }
 
-async function get<T>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+async function request(path: string, params?: Record<string, string | number | undefined>): Promise<Response> {
   const url = new URL(path, window.location.origin);
   for (const [key, value] of Object.entries(params ?? {})) {
     if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
@@ -193,7 +255,11 @@ async function get<T>(path: string, params?: Record<string, string | number | un
     }
     throw new ApiError(detail, response.status);
   }
-  return response.json() as Promise<T>;
+  return response;
+}
+
+async function get<T>(...args: Parameters<typeof request>): Promise<T> {
+  return (await request(...args)).json() as Promise<T>;
 }
 
 export type Filters = {
@@ -204,6 +270,14 @@ export type Filters = {
   /** Minutes back from now. */
   window?: number;
   src_ip?: string;
+  dst_port?: number;
+  /** Only the lines in the IPS log that say a block took effect. */
+  blocks_only?: 1;
+  /** An exact period, both ends included. `window` does not count then. */
+  since_ms?: number;
+  until_ms?: number;
+  /** Some of high, other and scans, with commas: alerts of these kinds. */
+  kinds?: string;
 };
 
 export const api = {
@@ -211,15 +285,25 @@ export const api = {
   overview: (window?: number) => get<OverviewData>("/api/overview", { window }),
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
+  /** A page of a list that stands still: give `upTo` of the first page to the
+   * next ones. */
+  eventPage: async (f: Filters, limit: number, offset: number, upTo?: string) => {
+    const response = await request("/api/events", { ...f, limit, offset, up_to_row: upTo });
+    return {
+      rows: await response.json() as EventRow[],
+      upTo: response.headers.get("X-Newest-Row") ?? undefined, at: Date.now(),
+    };
+  },
   event: (uid: string) => get<EventRecord>(`/api/event/${encodeURIComponent(uid)}`, { summary: 1 }),
+  addresses: (q: string) => get<AddressMatch[]>("/api/addresses", { q }),
   source: (src_ip: string, window?: number) =>
     get<SourceProfile>("/api/source", { src_ip, window }),
   geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
-  // Without a window this route answers for 24 hours, so "all" is ten years.
-  correlations: (window = 5_256_000) =>
-    get<Correlation[] | { correlations: Correlation[] }>("/api/correlations", { window }),
-  attackMatrix: (f: Filters = {}) =>
-    get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix", f),
+  attackers: (sort: AttackerSort, window?: number, country?: string) =>
+    get<AttackerList>("/api/attackers", { sort, window, country }),
+  activity: (source: string, window?: number) =>
+    get<ActivityData>("/api/activity", { source, window }),
+  attackMatrix: (f: Filters = {}) => get<MatrixData>("/api/attack-matrix", f),
   /** `window` limits the counts. Status and times are always the latest. */
   health: (window?: number) =>
     get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health", { window }),
@@ -228,14 +312,23 @@ export const api = {
 };
 
 /** Server-sent events, with the reconnect the dashboard needs overnight. */
-export function subscribe(onEvent: (row: EventRow) => void): () => void {
+export function subscribe({ onEvent, onMissed, onOpen, onLost }: {
+  onEvent: (row: EventRow) => void;
+  /** Events were stored that the stream did not bring: before it opened, or
+   * too many at once. */
+  onMissed: () => void;
+  onOpen: () => void;
+  onLost: () => void;
+}): () => void {
   let source: EventSource | null = null;
   let stopped = false;
+  let timer: ReturnType<typeof setTimeout>;
   let retry = 1000;
 
   const connect = () => {
-    if (stopped) return;
     source = new EventSource("/api/stream");
+    let dropped = 0;
+    source.onopen = () => { onOpen(); onMissed(); };
     source.onmessage = (message) => {
       retry = 1000;
       try {
@@ -244,12 +337,18 @@ export function subscribe(onEvent: (row: EventRow) => void): () => void {
         /* a malformed frame must not kill the stream */
       }
     };
+    source.addEventListener("lag", (message) => {
+      const { dropped: now } = JSON.parse((message as MessageEvent).data);
+      if (now > dropped) onMissed();
+      dropped = now;
+    });
     source.onerror = () => {
       source?.close();
       if (stopped) return;
+      onLost();
       // Backoff, capped. A dashboard left open overnight against a
       // restarted collector should reconnect, not hammer it.
-      setTimeout(connect, retry);
+      timer = setTimeout(connect, retry);
       retry = Math.min(retry * 2, 30000);
     };
   };
@@ -257,6 +356,7 @@ export function subscribe(onEvent: (row: EventRow) => void): () => void {
   connect();
   return () => {
     stopped = true;
+    clearTimeout(timer);
     source?.close();
   };
 }

@@ -96,6 +96,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from soc_core import geoip, taxonomy
 from soc_core.dashboard.summary import describe
 from soc_core.store import EventStore
+from soc_core.store.sqlite_store import ALERT_KINDS
 from soc_core.store.sqlite_store import SCHEMA_VERSION
 
 DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
@@ -346,14 +347,25 @@ def _filters() -> dict[str, Any]:
     Both endpoints must honour the same filters or the feed and the charts
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
+
+    `since_ms` and `until_ms` name an exact period, both ends included, and
+    then `window` does not count.
     """
+    since_ms = _int_arg("since_ms", minimum=0)
+    kinds = tuple(filter(None, request.args.get("kinds", "").split(",")))
+    if not set(kinds) <= set(ALERT_KINDS):
+        raise BadRequest(f"'kinds' must be some of {', '.join(ALERT_KINDS)}")
     return {
         "source": request.args.get("source") or None,
         "attack_class": request.args.get("attack_class") or None,
         "src_ip": request.args.get("src_ip") or None,
         "min_severity": _int_arg("min_severity", minimum=1, maximum=99),
         "alerts_only": request.args.get("alerts_only") == "1",
-        "since_ms": _since_ms(),
+        "since_ms": _since_ms() if since_ms is None else since_ms,
+        "until_ms": _int_arg("until_ms", minimum=0),
+        "dst_port": _int_arg("dst_port", minimum=0, maximum=65_535),
+        "blocks_only": request.args.get("blocks_only") == "1",
+        "kinds": kinds,
     }
 
 
@@ -394,13 +406,25 @@ def ui_asset(name: str) -> Response:
 
 @app.route("/api/events")
 def api_events():
-    """Filtered event feed, newest first."""
+    """Filtered event feed, newest first.
+
+    `X-Newest-Row` says where the store ended. Sent back as `up_to_row` with
+    the next `offset`, it keeps events that came in between from moving the
+    pages.
+    """
     store = _store()
+    newest = _int_arg("up_to_row", minimum=0)
+    if newest is None:
+        newest = store.max_rowid()
     events = store.query(
+        up_to_rowid=newest,
         limit=_int_arg("limit", 100, minimum=1, maximum=MAX_LIMIT) or 100,
         offset=_int_arg("offset", 0, minimum=0, maximum=2**31) or 0,
         **_filters())
-    return jsonify([_summarize(e) for e in events])
+    response = jsonify([
+        {**_summarize(e), "blocked": store.block_line_for(e) is not None} for e in events])
+    response.headers["X-Newest-Row"] = str(newest)
+    return response
 
 
 @app.route("/api/event/<uid>")
@@ -420,7 +444,18 @@ def api_event(uid: str):
         return jsonify(event)
     src_ip = (event.get("src_endpoint") or {}).get("ip")
     ips = store.ips_record(src_ip) if src_ip else None
-    return jsonify({"summary": describe(event, ips), "event": event})
+    return jsonify({"summary": describe(event, ips, store.block_line_for(event)),
+                    "event": event})
+
+
+@app.route("/api/addresses")
+def api_addresses():
+    """Source addresses containing `q`, for the search box. Over everything
+    stored: whether an address was ever seen does not depend on the range."""
+    text = request.args.get("q", "").strip()
+    if not text:
+        raise BadRequest("'q' is required")
+    return jsonify(_store().find_addresses(text))
 
 
 @app.route("/api/source")
@@ -432,6 +467,7 @@ def api_source():
     store, since_ms = _store(), _since_ms()
     return jsonify({
         "src_ip": src_ip,
+        "since_ms": since_ms or 0,
         "place": geoip.place_name(src_ip),
         "stats": store.stats(src_ip=src_ip, since_ms=since_ms),
         "ips": store.ips_record(src_ip),
@@ -462,9 +498,47 @@ def api_overview():
     return jsonify(_store().overview(minutes * 60 if minutes else None))
 
 
+@app.route("/api/attackers")
+def api_attackers():
+    """Who caused an alert, the busiest or the most widely seen first.
+
+    `country` is a code that /api/geo gave, of a country or of a kind of
+    address that has none. It is answered with its name,
+    if any address stored is from there.
+    """
+    sort = request.args.get("sort") or "sensors"
+    if sort not in EventStore.ATTACKER_SORTS:
+        raise BadRequest(f"'sort' must be one of {', '.join(EventStore.ATTACKER_SORTS)}")
+    store, since_ms, code = _store(), _since_ms(), request.args.get("country")
+    name = among = None
+    if code:
+        def there(**filters: Any) -> list[str]:
+            return [src_ip for src_ip, *_ in store.source_totals(**filters)
+                    if src_ip and geoip.group_of(src_ip).country_code == code]
+        among = there(since_ms=since_ms, alerts_only=True)
+        # It keeps its name in a time range with none of its addresses.
+        name = next((geoip.group_of(ip).country_name for ip in among or there()), None)
+    found = store.attackers(
+        since_ms=since_ms, sort=sort, among=among,
+        limit=_int_arg("limit", 100, minimum=1, maximum=500) or 100)
+    found["country"] = name
+    for row in found["attackers"]:
+        row["place"] = geoip.place_name(row["src_ip"])
+    return jsonify(found)
+
+
+@app.route("/api/activity")
+def api_activity():
+    """One sensor over time, given as `source`: the chart on Honeypot."""
+    source, minutes = request.args.get("source"), _window_minutes()
+    if not source:
+        raise BadRequest("'source' is required")
+    return jsonify(_store().activity(source, minutes * 60 if minutes else None))
+
+
 @app.route("/api/geo")
 def api_geo():
-    """Events per country, for the threat map.
+    """Events and alerts per country, for the map.
 
     Its own route, not part of /api/overview: it reads every distinct source
     address, and Overview asks for the rest more often.
@@ -880,7 +954,8 @@ def metrics() -> Response:
 
     Counters here are derived from store row counts rather than from
     in-process increments, so they are monotonic exactly as long as nobody
-    deletes rows; a purge or a replaced database shows up as a counter
+    deletes rows; a purge, a replaced database or an upgrade that stops
+    counting some rows as alerts (schema version 2) shows up as a counter
     reset, which is a case Prometheus already handles. `_stream_dropped`
     and the client gauge are genuinely per-process and reset on restart.
 

@@ -25,13 +25,12 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        // recharts plus its d3 dependencies are roughly three quarters of
-        // the bundle, and four of the nine views never touch them. Split out
-        // so the shell and the tables load without waiting on the charts.
-        manualChunks: {
-          charts: ["recharts"],
-          react: ["react", "react-dom", "react/jsx-runtime"],
-        },
+        // React in a file of its own. When only "react" and "react-dom" were
+        // named here, React's code ended up in the file of the charts, and
+        // every page waited for that. The charts need no rule: the pages that
+        // draw one load them, and only the parts of recharts that are used.
+        manualChunks: (id) =>
+          (/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id) ? "react" : undefined),
       },
     },
   },

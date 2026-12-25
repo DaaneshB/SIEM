@@ -48,7 +48,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/overview", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
+    "/api/attack-matrix", "/api/attackers", "/api/geo", "/api/activity?source=ips", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
 
@@ -78,10 +78,34 @@ def test_feed_and_stats_agree_on_every_filter(client):
     filtered the table and left every chart showing unfiltered totals -- with
     nothing on screen admitting the two disagreed."""
     for query in ["", "source=ips", "source=labctl&alerts_only=1",
-                  "attack_class=sqli", "src_ip=198.51.100.23"]:
+                  "attack_class=sqli", "src_ip=198.51.100.23", "dst_port=80",
+                  "blocks_only=1", "kinds=high", "kinds=other,scans"]:
         feed = client.get(f"/api/events?limit=500&{query}").get_json()
         stats = client.get(f"/api/stats?{query}").get_json()
         assert len(feed) == stats["total_events"], f"disagreement on {query!r}"
+        assert len(feed) == sum(b["total"] for b in stats["timeline"])
+
+
+def test_a_bar_of_the_chart_and_the_list_behind_it_agree(client):
+    view = client.get("/api/overview").get_json()
+    step = view["bucket_seconds"] * 1000
+    full = [bar for bar in view["timeline"][:-1] if bar["high"] or bar["other"] or bar["scans"]]
+    assert full
+    for bar in full:
+        period = f"since_ms={max(bar['bucket_ms'], view['since_ms'])}&until_ms={bar['bucket_ms'] + step - 1}"
+        for kinds in (["high"], ["other", "scans"], ["high", "other", "scans"]):
+            rows = client.get(f"/api/events?limit=500&kinds={','.join(kinds)}&{period}").get_json()
+            assert len(rows) == sum(bar[kind] for kind in kinds)
+
+
+def test_pages_do_not_move_when_events_come_in(client, sample_ips_log):
+    first = client.get("/api/events?limit=5")
+    newest = first.headers["X-Newest-Row"]
+    before = client.get("/api/events?limit=5&offset=5").get_json()
+    _ingest_more(20, sample_ips_log)
+    after = client.get(f"/api/events?limit=5&offset=5&up_to_row={newest}").get_json()
+    assert [e["uid"] for e in after] == [e["uid"] for e in before]
+    assert client.get("/api/events?limit=5&offset=5").get_json() != before
 
 
 def test_summary_shape_matches_what_the_ui_reads(client):
@@ -104,6 +128,67 @@ def test_paths_and_statuses_reach_the_ui(client):
     top = client.get("/api/stats?source=labctl").get_json()["top_paths"]
     assert top and all("?" not in row["path"] for row in top)
     assert client.get("/api/stats?source=ips").get_json()["top_paths"] == []
+
+
+def test_a_blocked_alert_is_marked(client):
+    """The sample log blocks two of its eight alerts."""
+    alerts = client.get("/api/events?limit=500&source=ips&alerts_only=1").get_json()
+    assert len(alerts) == 8
+    blocked = [e for e in alerts if e["blocked"]]
+    assert len(blocked) == 2
+    summary = client.get(f"/api/event/{blocked[0]['uid']}?summary=1").get_json()["summary"]
+    assert summary["blocked"]
+    assert any(f["label"] == "Block log line" for f in summary["facts"])
+
+
+def test_an_exact_period_wins_over_the_window(client):
+    """What a click on a bar of a chart asks for."""
+    at = client.get("/api/events?limit=1").get_json()[0]["time_ms"]
+    exact = client.get(f"/api/events?since_ms={at}&until_ms={at}&window=1").get_json()
+    assert exact and {e["time_ms"] for e in exact} == {at}
+    assert client.get("/api/events?since_ms=yesterday").status_code == 400
+
+
+def test_events_of_one_port_and_the_blocks(client):
+    on_80 = client.get("/api/events?limit=500&dst_port=80").get_json()
+    assert on_80 and {e["dst_port"] for e in on_80} == {80}
+    blocks = client.get("/api/events?blocks_only=1").get_json()
+    assert len(blocks) == client.get("/api/overview").get_json()["ips"]["blocked"] == 2
+    assert client.get("/api/events?dst_port=70000").status_code == 400
+
+
+def test_attackers(client):
+    found = client.get("/api/attackers?sort=high").get_json()
+    high = [row["high"] for row in found["attackers"]]
+    assert high == sorted(high, reverse=True) and found["total"] == len(high)
+    assert all(row["place"] for row in found["attackers"])
+    assert client.get("/api/attackers?sort=src_ip").status_code == 400
+
+
+def test_activity_covers_every_event_of_one_sensor(client):
+    chart = client.get("/api/activity?source=ips").get_json()["timeline"]
+    stats = client.get("/api/stats?source=ips").get_json()
+    assert sum(bar["events"] for bar in chart) == stats["total_events"] > 0
+    for kind, n in stats["alert_counts"].items():
+        assert sum(bar[kind] for bar in chart) == n
+    assert client.get("/api/activity").status_code == 400
+    # The samples are older than an hour, and the range is in minutes.
+    hour = client.get("/api/activity?source=ips&window=60").get_json()
+    assert hour["bucket_seconds"] == 60
+    assert sum(bar["events"] for bar in hour["timeline"]) == 0
+
+
+def test_every_high_alert_is_in_the_matrix(client):
+    cells = client.get("/api/attack-matrix").get_json()["observed"]
+    high = client.get("/api/stats").get_json()["alert_counts"]["high"]
+    assert sum(cell["high"] for cell in cells) == high > 0
+
+
+def test_address_search(client):
+    found = client.get("/api/addresses?q=198.51").get_json()
+    assert found[0]["src_ip"] == "198.51.100.23"
+    assert client.get("/api/addresses?q=nobody").get_json() == []
+    assert client.get("/api/addresses?q=%20").status_code == 400
 
 
 def test_drilldown_returns_full_ocsf(client):
@@ -722,6 +807,8 @@ def test_the_external_script_is_pinned_by_hash():
     ("min_severity=abc", "returned UNFILTERED rows as though a filter had "
                          "been applied"),
     ("window=abc", "same"),
+    ("until_ms=abc", "same"),
+    ("kinds=high,low", "same"),
     ("offset=-9999999999999999999999", "raised OverflowError at SQLite's "
                                        "bind and escaped as a 500"),
 ])
@@ -1380,7 +1467,7 @@ def test_the_time_range_reaches_every_view(client):
             assert sensor[key] == old[key]
 
 
-@pytest.mark.parametrize("path", ["attack-matrix", "correlations", "health"])
+@pytest.mark.parametrize("path", ["attack-matrix", "attackers", "correlations", "health"])
 def test_a_bad_time_range_is_refused(client, path):
     assert client.get(f"/api/{path}?window=soon").status_code == 400
     assert client.get(f"/api/{path}?window=0").status_code == 400
@@ -1394,6 +1481,7 @@ def test_the_map_accounts_for_every_event(client, query):
     rows = geo["countries"] + geo["scopes"]
     assert sum(r["events"] for r in rows) == stats["total_events"]
     assert sum(r["alerts"] for r in rows) == stats["total_alerts"]
+    assert sum(r["high"] for r in rows) == stats["alert_counts"]["high"] > 0
 
 
 def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
@@ -1412,3 +1500,26 @@ def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
     assert [(c["code"], c["name"], c["events"]) for c in geo["countries"]] == [
         ("NL", "Netherlands", events)]
     assert "documentation" in [s["code"] for s in geo["scopes"]]
+
+    # A country opens its attackers, and so does a kind of address with none.
+    everyone = client.get("/api/attackers").get_json()
+    dutch = client.get("/api/attackers?country=NL").get_json()
+    others = client.get("/api/attackers?country=documentation").get_json()
+    assert (dutch["country"], [r["src_ip"] for r in dutch["attackers"]]) == (
+        "Netherlands", ["198.51.100.23"])
+    assert (others["country"], everyone["country"]) == ("Documentation", None)
+    assert dutch["total"] + others["total"] == everyone["total"]
+    assert client.get("/api/attackers?country=ZZ").get_json()["attackers"] == []
+    # The samples are older than an hour. The country keeps its name.
+    hour = client.get("/api/attackers?country=NL&window=60").get_json()
+    assert (hour["country"], hour["attackers"]) == ("Netherlands", [])
+
+
+def test_countries_are_ranked_by_alerts(monkeypatch):
+    from soc_core import geoip
+
+    monkeypatch.setattr(geoip, "locate", lambda address: geoip.Location(
+        *{"192.0.2.1": ("NL", "Netherlands"), "192.0.2.2": ("FR", "France")}[address], mappable=True))
+    ranked = geoip.by_country([("192.0.2.1", 900, 1, 0), ("192.0.2.2", 5, 4, 2)])["countries"]
+    assert [(c["code"], c["events"], c["alerts"], c["high"]) for c in ranked] == [
+        ("FR", 5, 4, 2), ("NL", 900, 1, 0)]

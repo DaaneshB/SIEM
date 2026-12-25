@@ -1,176 +1,188 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { clsx } from "clsx";
 import {
-  Activity, Crosshair, Globe2, Grid3x3, HeartPulse, Layers,
-  Menu, Moon, Radar, Search, Server, Sun, X,
+  Crosshair, Globe2, Grid3x3, HeartPulse, LayoutDashboard, Menu, Moon, Server, ShieldAlert, Sun, X,
 } from "lucide-react";
-import { RANGES, openView, setRange, useRoute } from "@/lib/route";
+import { RANGES, linkTo, openView, setRange, useRoute } from "@/lib/route";
 import { useTheme } from "@/lib/useTheme";
+import { AddressSearch } from "@/components/AddressSearch";
 
 export interface ViewDef {
   id: string;
+  /** The heading of the page. */
   label: string;
-  /** Left out for a view that is not in the menu. */
-  group?: string;
+  /** Under the icon in the menu. Left out for a view that is not in it. */
+  short?: string;
   icon: ReactNode;
+  /** The view in the menu that it belongs to, if it is not there itself. */
+  within?: string;
+  /** Has a tab of its own on a phone. The others are under "More". */
+  tab?: boolean;
 }
 
 /**
- * Nine views in four groups, and one that is opened by clicking an address,
- * listed once.
- *
- * There used to be an icon rail beside this panel holding four *group*
- * buttons, each jumping to the first view in its group. Three of the four
- * glyphs were also used as view icons, so the crosshair that reads as
- * "Detections" opened the ATT&CK matrix and the magnifier that reads as
- * "Event explorer" opened Correlation. Two of four icons pointed at the
- * wrong page.
- *
- * The rail is gone rather than re-iconed: it duplicated this panel, which
- * already lists every view with both an icon and a label, and its only
- * behaviour was that misleading jump. One labelled list cannot lie about
- * where it goes.
+ * Every view, once. The menu is a narrow bar, and each icon has its name
+ * under it: an earlier bar of bare icons had two that pointed at the wrong
+ * page, and nobody could tell.
  */
 export const VIEWS: ViewDef[] = [
-  { id: "overview", label: "Overview", group: "Monitor", icon: <Activity size={15} /> },
-  { id: "map", label: "Threat map", group: "Monitor", icon: <Globe2 size={15} /> },
-  { id: "feed", label: "Live feed", group: "Monitor", icon: <Radar size={15} /> },
-  { id: "matrix", label: "ATT&CK matrix", group: "Detect", icon: <Grid3x3 size={15} /> },
-  { id: "detections", label: "Detections", group: "Detect", icon: <Crosshair size={15} /> },
-  { id: "correlation", label: "Correlation", group: "Investigate", icon: <Layers size={15} /> },
-  { id: "attacker", label: "Attacker", icon: <Crosshair size={15} /> },
-  { id: "explorer", label: "Event explorer", group: "Investigate", icon: <Search size={15} /> },
-  { id: "sensors", label: "Sensor health", group: "Operate", icon: <HeartPulse size={15} /> },
-  { id: "honeypot", label: "Honeypot", group: "Operate", icon: <Server size={15} /> },
+  { id: "overview", label: "Overview", short: "Overview", tab: true, icon: <LayoutDashboard size={20} /> },
+  { id: "events", label: "Events", short: "Events", tab: true, icon: <ShieldAlert size={20} /> },
+  { id: "attackers", label: "Attackers", short: "Attackers", tab: true, icon: <Crosshair size={20} /> },
+  { id: "attacker", label: "Attacker", within: "attackers", icon: null },
+  { id: "map", label: "Map", short: "Map", tab: true, icon: <Globe2 size={20} /> },
+  { id: "matrix", label: "ATT&CK", short: "ATT&CK", icon: <Grid3x3 size={20} /> },
+  { id: "honeypot", label: "Honeypot", short: "Honeypot", icon: <Server size={20} /> },
+  { id: "sensors", label: "Sensors", short: "Sensors", icon: <HeartPulse size={20} /> },
 ];
 
-const GROUP_ORDER = ["Monitor", "Detect", "Investigate", "Operate"];
+const MENU = VIEWS.filter((v) => v.short);
+
+/** A link, so a view can be opened in a new tab. */
+function ViewLink({ view, current, className, onOpen }: {
+  view: ViewDef; current: ViewDef; className: string; onOpen?: () => void;
+}) {
+  return (
+    <a
+      href={linkTo(view.id)}
+      aria-current={current.id === view.id ? "page" : undefined}
+      onClick={(event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        openView(view.id);
+        onOpen?.();
+      }}
+      className={clsx("rail-item", (current.id === view.id || current.within === view.id) && "rail-item-active", className)}
+    >
+      {view.icon}
+      <span>{view.short}</span>
+    </a>
+  );
+}
 
 export function Shell({ view, children }: { view: string; children: ReactNode }) {
-  const { range } = useRoute();
-  const [theme, toggleTheme] = useTheme();
-  // Below `md` the list of views slides over the page instead of standing
-  // beside it, where it took more than half of a phone's width.
-  const [menuOpen, setMenuOpen] = useState(false);
+  useRoute();   // The links carry the time range, so they change with it.
+  const theme = useTheme();
+  const [more, setMore] = useState(false);
+  const page = useRef<HTMLElement>(null);
   const current = VIEWS.find((v) => v.id === view) ?? VIEWS[0];
 
-  const menu = useRef<HTMLElement>(null);
-  const page = useRef<HTMLElement>(null);
-  const opener = useRef<HTMLButtonElement>(null);
-
-  // Open, the menu is the only thing on screen that can be used; closed,
-  // focus goes back to the button that opened it.
-  useEffect(() => {
-    if (!menuOpen) return;
-    const main = page.current;
-    const button = opener.current;
-    const close = () => setMenuOpen(false);
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
-    const wide = window.matchMedia("(min-width: 768px)");
-    if (main) main.inert = true;
-    // The attacker page is not in the menu, so there is no current one then.
-    (menu.current?.querySelector<HTMLElement>("[aria-current]")
-      ?? menu.current?.querySelector<HTMLElement>("nav button"))?.focus();
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("hashchange", close);
-    wide.addEventListener("change", close);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("hashchange", close);
-      wide.removeEventListener("change", close);
-      if (main) main.inert = false;
-      button?.focus();
-    };
-  }, [menuOpen]);
+  useEffect(() => { page.current?.scrollTo(0, 0); }, [view]);
 
   return (
     <div className="flex h-full min-h-0">
-      {menuOpen && (
-        <div className="fixed inset-0 z-20 bg-black/40 md:hidden"
-             onClick={() => setMenuOpen(false)} />
-      )}
-      <aside id="views"
-             ref={menu}
-             {...(menuOpen ? { role: "dialog", "aria-modal": true, "aria-label": "Views" } : {})}
-             className={clsx(
-               "w-56 shrink-0 bg-surface border-r border-line flex-col overflow-y-auto",
-               "fixed inset-y-0 left-0 z-30 md:static md:flex",
-               menuOpen ? "flex" : "hidden",
-             )}>
-        <div className="flex items-center gap-2.5 px-4 pt-4 pb-5">
-          <div className="w-8 h-8 rounded-lg bg-accent/15 text-accent grid place-items-center shrink-0">
-            <Radar size={17} />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[13px] font-semibold leading-tight">SOC platform</h1>
-            <p className="text-xxs text-faint leading-tight">Unified view</p>
-          </div>
-          <button
-            onClick={() => setMenuOpen(false)}
-            aria-label="Close menu"
-            className="md:hidden ml-auto -my-2 -mr-2 grid place-items-center w-11 h-11 rounded-lg text-muted hover:bg-raised hover:text-ink"
-          >
-            <X size={18} />
-          </button>
-        </div>
+      <nav aria-label="Views"
+           className="rail hidden md:flex flex-col items-center gap-1 shrink-0 w-[92px] m-5 mr-0 py-4 rounded-3xl overflow-y-auto">
+        <ShieldAlert size={30} aria-hidden className="text-white shrink-0 mb-3 mt-1" />
+        {MENU.map((v) => (
+          <ViewLink key={v.id} view={v} current={current} className="w-[78px] h-[58px] [@media(max-height:680px)]:h-12 shrink-0" />
+        ))}
+      </nav>
 
-        <nav className="flex-1 flex flex-col gap-5 px-2.5">
-          {GROUP_ORDER.map((groupId) => (
-            <div key={groupId} className="flex flex-col gap-0.5">
-              <span className="label px-2 pb-1.5">{groupId}</span>
-              {VIEWS.filter((v) => v.group === groupId).map((v) => (
-                <button
-                  key={v.id}
-                  onClick={() => { setMenuOpen(false); openView(v.id); }}
-                  aria-current={v.id === view ? "page" : undefined}
-                  className={clsx("nav-item", v.id === view && "nav-item-active")}
-                >
-                  <span className={v.id === view ? "text-accent" : "text-faint"}>
-                    {v.icon}
-                  </span>
-                  {v.label}
-                </button>
-              ))}
-            </div>
-          ))}
-        </nav>
-
-        <button
-          onClick={toggleTheme}
-          className="nav-item m-2.5 mt-5"
-          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-        >
-          <span className="text-faint">
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </span>
-          {theme === "dark" ? "Light theme" : "Dark theme"}
-        </button>
-      </aside>
-
-      <main ref={page} className="flex-1 min-w-0 overflow-y-auto">
-        <header className="sticky top-0 z-10 bg-bg/90 backdrop-blur border-b border-line px-4 md:px-6 py-3 flex items-center gap-3">
-          <button
-            ref={opener}
-            onClick={() => setMenuOpen(true)}
-            aria-label="Open menu"
-            aria-expanded={menuOpen}
-            aria-controls="views"
-            className="md:hidden grid place-items-center w-11 h-11 -my-2.5 -ml-2.5 rounded-lg text-muted hover:bg-raised hover:text-ink"
-          >
-            <Menu size={18} />
-          </button>
-          <h2 className="text-[15px] font-medium">{current.label}</h2>
-          <select
-            value={range.id}
-            onChange={(event) => setRange(event.target.value)}
-            aria-label="Time range"
-            className="input ml-auto min-w-0 h-11 md:h-auto -my-2 md:-my-1"
-          >
-            {RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-          </select>
+      <main ref={page} className="flex-1 min-w-0 overflow-y-auto scroll-pt-24 scroll-pb-28 md:scroll-pb-5">
+        <header className="sticky top-0 z-10 bg-bg/90 backdrop-blur px-4 md:px-5 py-3 md:py-5 flex items-center gap-3">
+          <h1 className="text-[24px] md:text-[28px] font-bold tracking-tight mr-auto truncate">{current.label}</h1>
+          <AddressSearch className="hidden md:block flex-1 max-w-[260px]" />
+          <RangePicker />
+          <ThemeButton theme={theme} className="hidden md:grid" />
         </header>
-        <div className="p-4 md:p-6">{children}</div>
+        <div className="px-4 md:px-5 pb-28 md:pb-5">{children}</div>
       </main>
+
+      <nav aria-label="Views"
+           className="rail md:hidden fixed z-20 inset-x-3 bottom-3 flex p-1 rounded-2xl"
+           style={{ marginBottom: "env(safe-area-inset-bottom)" }}>
+        {MENU.filter((v) => v.tab).map((v) => (
+          <ViewLink key={v.id} view={v} current={current} className="flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]" />
+        ))}
+        <button type="button" aria-haspopup="dialog" onClick={() => setMore(true)}
+                className={clsx("rail-item flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]", !current.tab && !current.within && "rail-item-active")}>
+          <Menu size={20} />
+          <span>More</span>
+        </button>
+      </nav>
+      {more && <MoreSheet current={current} theme={theme} onClose={() => setMore(false)} />}
     </div>
+  );
+}
+
+/** On a phone: the views without a tab, the address search and the theme. */
+function MoreSheet({ current, theme, onClose }: {
+  current: ViewDef; theme: ReturnType<typeof useTheme>; onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // Closed and only then taken down, so the focus goes back where it was.
+  const close = () => dialog.current?.close();
+  useEffect(() => {
+    if (!dialog.current?.open) dialog.current?.showModal();
+    // Nothing would be left to close it with on a wider screen.
+    const wide = window.matchMedia("(min-width: 768px)");
+    wide.addEventListener("change", close);
+    window.addEventListener("hashchange", close);
+    return () => {
+      wide.removeEventListener("change", close);
+      window.removeEventListener("hashchange", close);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <dialog ref={dialog} onClose={onClose} onClick={close} aria-label="More"
+            className="flex items-end w-full h-full max-w-none max-h-none m-0 p-0 border-0 bg-black/50 text-ink">
+      <div className="w-full min-h-[70dvh] bg-bg rounded-t-3xl p-4 pb-6 flex flex-col gap-4"
+           onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-center justify-between">
+          <h2 className="text-[18px] font-semibold">More</h2>
+          <div className="flex gap-2">
+            <ThemeButton theme={theme} className="grid" />
+            <button type="button" onClick={close} aria-label="Close"
+                    className="grid place-items-center w-11 h-11 rounded-xl bg-surface text-muted hover:text-ink">
+              <X size={18} />
+            </button>
+          </div>
+        </div>
+        <AddressSearch onOpen={close} />
+        <div className="rail grid grid-cols-3 gap-1 p-1.5 rounded-2xl">
+          {MENU.filter((v) => !v.tab).map((v) => (
+            <ViewLink key={v.id} view={v} current={current} className="h-16" onOpen={close} />
+          ))}
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+function ThemeButton({ theme: [theme, toggle], className }: {
+  theme: ReturnType<typeof useTheme>; className?: string;
+}) {
+  return (
+    <button type="button" onClick={toggle}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            className={clsx("place-items-center w-11 h-11 shrink-0 rounded-xl bg-surface text-muted hover:text-ink", className)}>
+      {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+    </button>
+  );
+}
+
+/** Buttons where they fit, one drop-down where they do not. */
+function RangePicker() {
+  const { range } = useRoute();
+  return (
+    <>
+      <div role="group" aria-label="Time range" className="hidden lg:flex bg-surface rounded-xl p-0.5 shrink-0">
+        {RANGES.map((r) => (
+          <button key={r.id} type="button" title={r.label} aria-label={r.label} aria-pressed={r.id === range.id}
+                  onClick={() => setRange(r.id)}
+                  className={clsx("h-10 min-w-[46px] px-3 rounded-[12px] text-[14px] transition-colors",
+                                  r.id === range.id ? "bg-rail text-white" : "text-muted hover:text-ink")}>
+            {r.id === "all" ? "All" : r.id}
+          </button>
+        ))}
+      </div>
+      <select value={range.id} onChange={(event) => setRange(event.target.value)} aria-label="Time range"
+              className="lg:hidden h-11 px-3 rounded-xl bg-surface text-ink text-[14px] shrink-0">
+        {RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+      </select>
+    </>
   );
 }

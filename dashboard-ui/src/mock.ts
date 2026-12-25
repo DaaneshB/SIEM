@@ -35,8 +35,9 @@ function rows(n: number) {
       class_name: i % 3 === 0 ? "Detection Finding" : "HTTP Activity",
       class_uid: i % 3 === 0 ? 2004 : 4002,
       is_alert: severity >= 3,
-      action: "Denied",
-      disposition: severity >= 4 ? "Blocked" : "Logged",
+      action: "Observed",
+      disposition: "Unknown",
+      blocked: SOURCES[i % SOURCES.length] === "ips" && severity === 5,
       rule_name: severity >= 3 ? `${CLASSES[i % CLASSES.length]} attempt detected` : null,
       http_method: !web ? null : i % 2 ? "GET" : "POST",
       http_path: !web ? null : PATHS[i % PATHS.length],
@@ -92,9 +93,10 @@ const OVERVIEW = (() => {
     timeline.reduce((n, b) => n + b[key], 0);
   const source = (ip: string, i: number) => ({
     src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44, high: 92 - i * 11,
-    total: IPS.length,
+    total: IPS.length, first_ms: NOW - (i + 1) * 5_400_000,
   });
   return {
+    since_ms: timeline[0].bucket_ms,
     counts: { events: 48_213, high: sum("high"), other: sum("other"), scans: sum("scans") },
     previous: { high: 498, other: 802, scans: 1_610 },
     ips: {
@@ -113,45 +115,71 @@ const GEO = {
   available: true,
   status: "GeoLite2-Country (sample)",
   countries: [
-    { code: "CN", name: "China", events: 9120, alerts: 1210 },
-    { code: "RU", name: "Russia", events: 6840, alerts: 980 },
-    { code: "US", name: "United States", events: 4310, alerts: 402 },
-    { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
-    { code: "IN", name: "India", events: 2140, alerts: 190 },
-    { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
-    { code: "DE", name: "Germany", events: 1180, alerts: 98 },
-    { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
-    { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
-    { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
-    { code: "FR", name: "France", events: 410, alerts: 24 },
-    { code: "SG", name: "Singapore", events: 300, alerts: 19 },
+    { code: "CN", name: "China", events: 9120, alerts: 1210, high: 134 },
+    { code: "RU", name: "Russia", events: 6840, alerts: 980, high: 108 },
+    { code: "US", name: "United States", events: 4310, alerts: 402, high: 44 },
+    { code: "BR", name: "Brazil", events: 2890, alerts: 221, high: 24 },
+    { code: "IN", name: "India", events: 2140, alerts: 190, high: 21 },
+    { code: "NL", name: "Netherlands", events: 1740, alerts: 142, high: 15 },
+    { code: "DE", name: "Germany", events: 1180, alerts: 98, high: 10 },
+    { code: "VN", name: "Vietnam", events: 960, alerts: 121, high: 13 },
+    { code: "ID", name: "Indonesia", events: 740, alerts: 88, high: 0 },
+    { code: "GB", name: "United Kingdom", events: 520, alerts: 31, high: 0 },
+    { code: "FR", name: "France", events: 410, alerts: 24, high: 0 },
+    { code: "SG", name: "Singapore", events: 300, alerts: 19, high: 0 },
   ],
   scopes: [
-    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 0 },
-    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0 },
-    { code: "private", name: "Private use", events: 1_340, alerts: 0 },
+    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 310, high: 12 },
+    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0, high: 0 },
+    { code: "private", name: "Private use", events: 1_340, alerts: 0, high: 0 },
   ],
 };
 
-const MATRIX = {
-  observed: [
-    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "brute_force", n: 9120, alerts: 1210, max_sev: 4 },
-    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "credential_access", n: 2210, alerts: 410, max_sev: 4 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "sql_injection", n: 3310, alerts: 902, max_sev: 5 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "exploit_public_app", n: 1140, alerts: 310, max_sev: 5 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "path_traversal", n: 880, alerts: 240, max_sev: 4 },
-    { tactic_uid: "TA0007", technique_uid: "T1046", attack_class: "network_discovery", n: 2890, alerts: 120, max_sev: 3 },
-    { tactic_uid: "TA0007", technique_uid: "T1595", attack_class: "scanner", n: 1740, alerts: 60, max_sev: 2 },
-    { tactic_uid: "TA0005", technique_uid: "T1027", attack_class: "obfuscation", n: 410, alerts: 90, max_sev: 3 },
-    { tactic_uid: null, technique_uid: null, attack_class: "xss", n: 320, alerts: 74, max_sev: 3 },
-  ],
-};
+GEO.countries.sort((a, b) => b.alerts - a.alerts);
 
-const CORRELATIONS = [
-  { src_ip: "192.0.2.14", sensors: 3, sources: SOURCES, attack_classes: ["brute_force", "scanner", "sql_injection"], events: 4210, alerts: 610, first_ms: NOW - 72_000_000, last_ms: NOW - 40_000 },
-  { src_ip: "198.51.100.23", sensors: 2, sources: ["honeypot", "ips"], attack_classes: ["network_discovery", "credential_access"], events: 1890, alerts: 240, first_ms: NOW - 50_000_000, last_ms: NOW - 180_000 },
-  { src_ip: "203.0.113.5", sensors: 2, sources: ["ips", "labctl"], attack_classes: ["path_traversal"], events: 740, alerts: 96, first_ms: NOW - 20_000_000, last_ms: NOW - 900_000 },
+const TECHNIQUES: [string, string, string, string, number, number, number][] = [
+  ["TA0043", "T1595.002", "Active Scanning: Vulnerability Scanning", "scanner", 1740, 1610, 0],
+  ["TA0001", "T1190", "Exploit Public-Facing Application", "sqli", 3310, 902, 610],
+  ["TA0001", "T1190", "Exploit Public-Facing Application", "exploit_public_app", 1140, 310, 310],
+  ["TA0002", "T1059.004", "Command and Scripting Interpreter: Unix Shell", "shell_command", 410, 90, 22],
+  ["TA0002", "T1059.007", "Command and Scripting Interpreter: JavaScript", "xss", 320, 74, 0],
+  ["TA0003", "T1098.004", "Account Manipulation: SSH Authorized Keys", "ssh_key_persistence", 14, 14, 14],
+  ["TA0006", "T1110", "Brute Force", "brute_force", 9120, 1210, 40],
+  ["TA0006", "T1552.001", "Unsecured Credentials: Credentials In Files", "credential_access", 2210, 410, 120],
+  ["TA0007", "T1046", "Network Service Discovery", "network_discovery", 2890, 2120, 0],
+  ["TA0007", "T1083", "File and Directory Discovery", "path_traversal", 880, 240, 240],
+  ["TA0011", "T1105", "Ingress Tool Transfer", "tool_transfer", 38, 38, 38],
+  ["TA0040", "T1496", "Resource Hijacking", "cryptomining", 6, 6, 6],
 ];
+const MATRIX = {
+  observed: TECHNIQUES.map(([tactic_uid, technique_uid, , attack_class, n, alerts, high]) => ({
+    tactic_uid, technique_uid, attack_class, n, alerts, high, max_sev: high ? 4 : 3 })),
+  taxonomy: TECHNIQUES.map(([, technique_uid, technique_name]) => ({ technique_uid, technique_name })),
+};
+
+/** The honeypot over time. The sums are those of its /api/stats. */
+const ACTIVITY = {
+  since_ms: OVERVIEW.since_ms, bucket_seconds: OVERVIEW.bucket_seconds,
+  timeline: OVERVIEW.timeline.map(({ bucket_ms, high, other, scans }, i) => {
+    const part = { high: Math.floor(high / 2), other: Math.floor(other / 2), scans };
+    return { bucket_ms, ...part,
+             events: part.high + part.other + scans + Math.round(40 + 25 * Math.sin(i / 11)) + ((i * 7) % 9) };
+  }),
+};
+
+const ATTACKERS = IPS.map((ip, i) => {
+  const activity = Array.from({ length: 24 }, (_, bar) => {
+    const alerts = Math.max(0, Math.round(9 * Math.sin((bar + i * 5) / (2 + (i % 3)))));
+    return { alerts, high: alerts > 6 && i < 7 ? 2 : 0 };
+  });
+  return {
+    src_ip: ip, sources: SOURCES.slice(0, Math.max(1, 3 - i)),
+    place: ["China", "Russia", "United States", "Brazil", "Private use"][i % 5],
+    events: 5_200 - i * 540, alerts: 410 - i * 44, high: Math.max(0, 92 - i * 14), activity,
+    last_ms: NOW - ((i * 5) % 8) * 1_900_000 - 40_000,
+    last_block_ms: i % 3 === 0 ? NOW - (i + 1) * 3_100_000 : null,
+  };
+});
 
 const HEALTH = {
   sensors: [
@@ -178,16 +206,27 @@ export function installMocks(): void {
     if (path.pathname === "/api/stats") {
       const source = path.searchParams.get("source");
       if (source === "honeypot") {
+        const sum = (key: "events" | "high" | "other" | "scans") => ACTIVITY.timeline.reduce((n, b) => n + b[key], 0);
+        const counts = { high: sum("high"), scans: sum("scans"), other: sum("other") };
         return json({
-          ...STATS, total_events: 31_002, total_alerts: 2_104, unique_sources: 1_102,
-          alert_counts: { high: 344, scans: 1_420, other: 340 },
-          by_source: { honeypot: 31_002 },
+          ...STATS, top_ports: STATS.top_ports.map((p) => ({ ...p, events: Math.round(p.events / 5) })),
+          by_attack_class: Object.fromEntries(CLASSES.map((c, i) => [c, 800 - i * 90])),
+          top_sources: STATS.top_sources.map((s) => ({ ...s, events: Math.round(s.events / 4) })),
+          top_paths: STATS.top_paths.map((p) => ({ ...p, requests: Math.round(p.requests / 5), alerts: Math.round(p.alerts / 5) })),
+          total_events: sum("events"), unique_sources: 1_102, alert_counts: counts,
+          total_alerts: counts.high + counts.scans + counts.other, by_source: { honeypot: sum("events") },
         });
       }
       return json(STATS);
     }
     if (path.pathname === "/api/overview") return json(OVERVIEW);
     if (path.pathname === "/api/geo") return json(GEO);
+    if (path.pathname === "/api/addresses") {
+      const q = path.searchParams.get("q") ?? "";
+      return json(OVERVIEW.top_sources.filter((s) => s.src_ip.includes(q)).map((s, i) => ({
+        src_ip: s.src_ip, events: s.events, alerts: s.alerts, last_ms: NOW - (i + 1) * 700_000,
+      })));
+    }
     if (path.pathname === "/api/events") {
       const limit = Number(path.searchParams.get("limit") ?? 100);
       const offset = Number(path.searchParams.get("offset") ?? 0);
@@ -197,6 +236,12 @@ export function installMocks(): void {
       const srcIp = path.searchParams.get("src_ip");
       const minutes = Number(path.searchParams.get("window") ?? 0);
       let list = EVENTS;
+      const port = path.searchParams.get("dst_port");
+      const since = Number(path.searchParams.get("since_ms") ?? 0);
+      const until = Number(path.searchParams.get("until_ms") ?? Infinity);
+      list = list.filter((r) => r.time_ms >= since && r.time_ms <= until);
+      if (port) list = list.filter((r) => r.dst_port === Number(port));
+      if (path.searchParams.get("blocks_only") === "1") list = list.filter((r) => r.blocked);
       if (minutes) list = list.filter((r) => r.time_ms >= NOW - minutes * 60_000);
       if (path.searchParams.get("alerts_only") === "1") list = list.filter((r) => r.is_alert);
       if (source) list = list.filter((r) => r.source === source);
@@ -210,9 +255,10 @@ export function installMocks(): void {
       const row = EVENTS.find((r) => r.uid === uid) ?? EVENTS[0];
       return json({
         summary: {
+          blocked: row.blocked,
           headline: row.http_path ? "Web request" : row.rule_name ?? row.class_name,
           facts: [
-            { label: "Attack type", value: row.attack_class },
+            { label: "Attack type", value: row.attack_class.replace(/_/g, " ") },
             { label: "From", value: "Documentation (TEST-NET-1)", address: row.src_ip },
             { label: "To", value: `port ${row.dst_port}` },
             { label: "Rule", value: row.rule_name ?? "None" },
@@ -229,25 +275,36 @@ export function installMocks(): void {
           .filter((i) => (i * 7 + s * 5) % 11 < 4 + s)
           .map((i) => ({
             bucket_ms: NOW - (47 - i) * step, events: 3 + ((i * (s + 3)) % 17),
-            alerts: i % 3, high: i % 4 === 0 ? 1 : 0,
+            alerts: i % 3, scans: i % 3 === 1 ? 1 : 0, high: i % 4 === 0 ? 1 : 0,
             blocked: sensor === "ips" && i % 6 === 0 ? 1 : 0,
           }));
-        const sum = (key: "events" | "alerts" | "high" | "blocked") =>
+        const sum = (key: "events" | "alerts" | "high" | "scans" | "blocked") =>
           timeline.reduce((n, b) => n + b[key], 0);
         return {
           sensor, timeline, events: sum("events"), alerts: sum("alerts"),
-          high: sum("high"), blocked: sum("blocked"),
+          high: sum("high"), scans: sum("scans"), blocked: sum("blocked"),
         };
       });
       return json({
-        src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
+        since_ms: 0, src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
         first_ms: NOW - 9 * 86_400_000, last_ms: NOW - 12_000,
         ips: { events: 410, last_block_ms: NOW - 600_000, last_decision_ms: NOW - 600_000 },
         stats: STATS, bucket_seconds: step / 1000, sensors,
       });
     }
+    if (path.pathname === "/api/activity") return json(ACTIVITY);
     if (path.pathname === "/api/attack-matrix") return json(MATRIX);
-    if (path.pathname === "/api/correlations") return json(CORRELATIONS);
+    if (path.pathname === "/api/attackers") {
+      const sort = path.searchParams.get("sort");
+      const rank = (a: (typeof ATTACKERS)[number]) =>
+        sort === "last" ? a.last_ms : sort === "high" ? a.high : a.sources.length;
+      const country = GEO.countries.find((c) => c.code === path.searchParams.get("country"))?.name ?? null;
+      const found = path.searchParams.has("country") ? ATTACKERS.filter((a) => a.place === country) : ATTACKERS;
+      return json({
+        total: found.length, several: found.filter((a) => a.sources.length > 1).length, country,
+        attackers: [...found].sort((a, b) => rank(b) - rank(a)),
+      });
+    }
     if (path.pathname === "/api/health") return json(HEALTH);
     if (path.pathname === "/api/filters") return json(FILTERS);
     if (path.pathname === "/api/ops") return json([]);
@@ -257,6 +314,7 @@ export function installMocks(): void {
   // A stub that emits rather than erroring: a preview with a dead stream
   // would exercise the reconnect path instead of the feed layout.
   class MockEventSource {
+    onopen: (() => void) | null = null;
     onmessage: ((e: MessageEvent) => void) | null = null;
     onerror: ((e: Event) => void) | null = null;
     private timer: number;
@@ -270,6 +328,7 @@ export function installMocks(): void {
         }));
       }, 1800);
     }
+    addEventListener() {}
     close() { window.clearInterval(this.timer); }
   }
   (window as unknown as { EventSource: unknown }).EventSource = MockEventSource;

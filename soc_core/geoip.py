@@ -11,8 +11,8 @@ there. Those ranges resolve to a named *scope* here, never to coordinates.
 **Country level, because that is what the data supports.** GeoLite2's
 city-level accuracy is poor and its coordinates are frequently the centroid
 of a country or a region. Drawing arcs between precise points implies a
-precision the data does not have, which is why the dashboard uses a
-choropleth: a country shaded by volume is exactly as precise as the input.
+precision the data does not have, which is why the dashboard draws
+one dot per country, in the middle of it, and says so.
 
 **Offline, always.** No lookup service is queried. Sending observed attacker
 addresses to a third party is a privacy decision nobody asked for, and a
@@ -207,29 +207,37 @@ def place_name(address: Optional[str]) -> str:
     return "Country unknown" if place == UNKNOWN else place.country_name
 
 
-def by_country(totals: Iterable[tuple[Optional[str], int, int]]) -> dict[str, Any]:
-    """Add up (address, events, alerts) rows per country, for the threat map.
+def group_of(address: Optional[str]) -> Location:
+    """What the map counts an address under. Its country, or else its kind,
+    and the three documentation ranges are one kind."""
+    if address is None:
+        return Location("no-address", "No address recorded", mappable=False)
+    place = locate(address)
+    if place.mappable:
+        return place
+    return Location(place.country_code, _SCOPE_NAMES[place.country_code], mappable=False)
+
+
+def by_country(totals: Iterable[tuple[Optional[str], int, int, int]]) -> dict[str, Any]:
+    """Add up (address, events, alerts, high alerts) rows per country, for the
+    map.
 
     Addresses with no country are grouped by scope and returned beside the
     countries, never dropped: the two lists add up to everything passed in.
     """
     countries: dict[str, dict[str, Any]] = {}
     scopes: dict[str, dict[str, Any]] = {}
-    for address, events, alerts in totals:
-        if address is None:
-            code, name, group = "no-address", "No address recorded", scopes
-        else:
-            place = locate(address)
-            code, group = place.country_code, countries if place.mappable else scopes
-            # The three documentation ranges are one scope here.
-            name = place.country_name if place.mappable else _SCOPE_NAMES[code]
-        entry = group.setdefault(
-            code, {"code": code, "name": name, "events": 0, "alerts": 0})
+    for address, events, alerts, high in totals:
+        place = group_of(address)
+        entry = (countries if place.mappable else scopes).setdefault(
+            place.country_code, {"code": place.country_code, "name": place.country_name,
+                                 "events": 0, "alerts": 0, "high": 0})
         entry["events"] += events
         entry["alerts"] += alerts
+        entry["high"] += high
 
     def busiest(group: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-        return sorted(group.values(), key=lambda e: (-e["events"], e["code"]))
+        return sorted(group.values(), key=lambda e: (-e["alerts"], -e["events"], e["code"]))
 
     return {
         "available": available(),

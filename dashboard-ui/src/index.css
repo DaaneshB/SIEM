@@ -2,53 +2,86 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Part of the bundle, so the page asks nobody for them. Latin letters only:
+   anything else an attacker sends falls back to the system's font. */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+}
+
 /*
   Both themes in one place. Components never name a colour -- they use the
   semantic tokens below, so the light/dark switch is a class on <html> and
   nothing else has to know.
 
-  "Soft" here means desaturated, not pale. Status colours in a SOC dashboard
-  carry meaning, and a washed-out critical is worse than an ugly one; these
-  are muted enough to sit calmly on a page you stare at for hours, and
-  separated enough that severity reads at a glance.
+  Navy and violet are the page itself. Red is danger and nothing else, cyan
+  is routine scans, green is blocked or healthy. `accent` fills shapes and
+  `link` is the same violet where it is text, which needs more contrast.
 */
 @layer base {
   :root {
-    --bg: 248 249 251;
+    color-scheme: light;
+    --bg: 241 242 251;
     --surface: 255 255 255;
-    --raised: 244 246 249;
-    --line: 226 230 237;
-    --ink: 24 31 42;
-    --muted: 94 105 122;
-    --faint: 142 152 168;
-    --accent: 59 110 190;
-    --ok: 46 134 104;
-    --warn: 183 128 30;
-    --danger: 193 76 58;
-    --critical: 158 48 60;
+    --raised: 241 239 254;
+    --line: 226 228 243;
+    --ink: 22 25 58;
+    --muted: 85 92 128;
+    --faint: 92 99 136;
+    --accent: 106 69 240;
+    --link: 90 53 224;
+    --scan: 11 134 168;
+    --info: 34 98 200;
+    --ok: 9 108 76;
+    --warn: 154 84 0;
+    --danger: 190 28 66;
+    --critical: 190 28 66;
+    --glow: 233 227 255;
+    --rail-from: 92 56 222;
+    --rail-to: 67 38 184;
+    --card-shadow: 0 14px 34px rgb(70 60 150 / 0.13);
   }
 
   .dark {
-    --bg: 15 18 24;
-    --surface: 22 26 34;
-    --raised: 29 34 44;
-    --line: 44 52 66;
-    --ink: 226 232 240;
-    --muted: 148 160 178;
-    --faint: 103 115 134;
-    --accent: 106 160 240;
-    --ok: 86 184 148;
-    --warn: 222 170 74;
-    --danger: 227 118 98;
-    --critical: 232 106 120;
+    color-scheme: dark;
+    --bg: 10 15 36;
+    --surface: 18 26 54;
+    --raised: 27 37 73;
+    --line: 38 50 92;
+    --ink: 238 241 255;
+    --muted: 167 177 211;
+    --faint: 146 157 194;
+    --accent: 139 108 255;
+    --link: 185 168 255;
+    --scan: 32 176 206;
+    --info: 110 168 255;
+    --ok: 53 210 154;
+    --warn: 255 180 84;
+    --danger: 255 93 122;
+    --critical: 255 93 122;
+    --glow: 36 26 92;
+    --rail-from: 91 52 214;
+    --rail-to: 42 27 128;
+    --card-shadow: 0 18px 40px rgb(3 6 20 / 0.45);
   }
 
   html, body, #root { height: 100%; }
   body {
-    @apply bg-bg text-ink antialiased;
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    @apply bg-bg text-ink antialiased font-sans;
     font-size: 14px;
   }
+  /* A payload is shown as it was sent, so `!=` stays two characters. */
+  code, pre, .font-mono { font-variant-ligatures: none; }
+  :focus-visible { outline: 2px solid rgb(var(--link)); outline-offset: 2px; }
+  .recharts-surface:focus:not(:focus-visible) { outline: none; }
   /* A scrollbar that does not fight the theme. */
   * { scrollbar-width: thin; scrollbar-color: rgb(var(--line)) transparent; }
   *::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -60,43 +93,58 @@
 
 @layer components {
   .card {
-    @apply bg-surface border border-line rounded-xl;
+    @apply bg-surface rounded-2xl;
+    box-shadow: var(--card-shadow);
+  }
+  /* The one card on a page that says what the page is about. */
+  .card-hero {
+    @apply card;
+    background-image: linear-gradient(105deg, rgb(var(--surface)) 45%, rgb(var(--glow)));
   }
   .card-head {
-    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3 border-b border-line;
+    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 pt-5;
   }
   .card-title {
-    @apply text-[13px] font-medium text-ink;
+    @apply text-[16px] font-semibold text-ink;
   }
   .stat {
-    @apply text-[26px] font-medium tabular-nums leading-none text-ink;
+    @apply text-[32px] font-bold tracking-tight tabular-nums leading-none text-ink;
   }
   .label {
-    @apply text-xxs uppercase tracking-wide text-faint;
+    @apply text-xxs text-muted;
   }
   .pill {
-    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xxs font-medium;
+    @apply inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xxs font-medium whitespace-nowrap;
+  }
+  .rail {
+    background: linear-gradient(180deg, rgb(var(--rail-from)), rgb(var(--rail-to)));
   }
   .rail-item {
-    @apply flex items-center justify-center w-10 h-10 rounded-lg text-faint
-           hover:text-ink hover:bg-raised transition-colors;
+    @apply flex flex-col items-center justify-center gap-1 rounded-xl text-[12px] text-white
+           transition-colors hover:bg-white/10 focus-visible:outline-white;
   }
   .rail-item-active {
-    @apply bg-raised text-accent;
-  }
-  .nav-item {
-    @apply flex items-center gap-2 px-3 py-1.5 min-h-11 md:min-h-0 rounded-lg text-[13px]
-           text-muted hover:text-ink hover:bg-raised transition-colors
-           cursor-pointer w-full text-left;
-  }
-  .nav-item-active {
-    @apply bg-raised text-ink font-medium;
+    @apply bg-white/20 font-semibold;
   }
   .input {
-    @apply bg-raised border border-line rounded-lg px-2.5 py-1.5 text-[13px]
-           text-ink placeholder:text-faint outline-none
+    @apply bg-raised border border-line rounded-xl px-3 py-1.5 text-[13px]
+           text-ink placeholder:text-muted
            focus:border-accent/60 min-w-[140px];
   }
-  .td { @apply px-3 py-2 border-b border-line/60 text-[13px]; }
-  .th-cell { @apply px-3 py-2 text-left label border-b border-line; }
+  .td { @apply px-3 py-2 first:pl-5 last:pr-5 border-t border-line text-[13px]; }
+  .th-cell { @apply px-3 pb-2.5 first:pl-5 last:pr-5 text-left label font-medium whitespace-nowrap; }
+}
+
+/* Short, once, and never for a reader who asked for less movement. */
+@layer utilities {
+  @media (prefers-reduced-motion: no-preference) {
+    .arrive { animation: arrive 0.45s ease-out; }
+    .slide-over { animation: slide-over 0.2s ease-out; }
+  }
+}
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(-10px); background-color: rgb(var(--accent) / 0.25); }
+}
+@keyframes slide-over {
+  from { opacity: 0; transform: translateX(24px); }
 }
