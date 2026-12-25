@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
 description = "SOC platform collector: tails logs, accepts pushed events, matches compiled Sigma, writes OCSF"
-license = "MIT"
 
 [dependencies]
 aho-corasick = "1.1"
