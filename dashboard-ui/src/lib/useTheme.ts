@@ -1,37 +1,37 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 type Theme = "light" | "dark";
-const KEY = "soc.theme";
+// Not "soc.theme": earlier versions stored the operating system's preference
+// there on the first visit, so it does not say that anybody chose it.
+const KEY = "soc.theme.chosen";
 
 /**
- * Light/dark, remembered.
+ * Dark until the reader switches, then whatever they chose.
  *
- * Falls back to the OS preference rather than picking one, so the first
- * load matches the rest of the machine. localStorage is wrapped because it
- * throws outright in a few privacy configurations, and a theme preference
- * is not worth a blank page.
+ * localStorage is wrapped because it throws outright in a few privacy
+ * configurations, and a theme preference is not worth a blank page.
  */
 export function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
-      const saved = localStorage.getItem(KEY);
-      if (saved === "light" || saved === "dark") return saved;
+      return localStorage.getItem(KEY) === "light" ? "light" : "dark";
     } catch {
-      /* unavailable; fall through to the OS preference */
+      return "dark";
     }
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    try {
-      localStorage.setItem(KEY, theme);
-    } catch {
-      /* the toggle still works for this session */
-    }
   }, [theme]);
 
-  return [theme, () => setTheme((t) => (t === "light" ? "dark" : "light"))];
+  const toggle = () => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    try {
+      localStorage.setItem(KEY, next);
+    } catch {
+      /* the switch still works for this session */
+    }
+  };
+  return [theme, toggle];
 }

@@ -37,6 +37,16 @@ export interface SourceRow {
   high: number;
   /** Addresses there are in all. The list is only the first ten. */
   total: number;
+  /** Its first event in the time range. */
+  first_ms: number;
+}
+
+/** A match of the address search, over everything stored. */
+export interface AddressMatch {
+  src_ip: string;
+  events: number;
+  alerts: number;
+  last_ms: number;
 }
 
 export interface OverviewData {
@@ -79,6 +89,9 @@ export interface EventRow {
   is_alert: boolean;
   action?: string;
   disposition?: string;
+  /** An IPS alert whose BLOCK line followed. Not on streamed rows, which are
+   * sent before there can be one. */
+  blocked?: boolean;
   rule_name?: string | null;
   http_method?: string | null;
   http_path?: string | null;
@@ -145,6 +158,7 @@ interface Activity {
   events: number;
   alerts: number;
   high: number;
+  scans: number;
   blocked: number;
 }
 
@@ -156,6 +170,8 @@ export interface SensorActivity extends Activity {
 /** An event in words. Every value is text an attacker may have written. */
 export interface EventSummary {
   headline: string;
+  /** An IPS alert whose BLOCK line followed. */
+  blocked: boolean;
   facts: { label: string; value: string; address?: string; time_ms?: number }[];
 }
 
@@ -212,6 +228,7 @@ export const api = {
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
   event: (uid: string) => get<EventRecord>(`/api/event/${encodeURIComponent(uid)}`, { summary: 1 }),
+  addresses: (q: string) => get<AddressMatch[]>("/api/addresses", { q }),
   source: (src_ip: string, window?: number) =>
     get<SourceProfile>("/api/source", { src_ip, window }),
   geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),

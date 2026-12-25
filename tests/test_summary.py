@@ -40,6 +40,15 @@ def test_an_ips_event_names_its_rule_and_what_the_ips_did(kind, did):
     assert named["Message"] == "Signature match"
 
 
+def test_an_alert_that_was_blocked_shows_the_block_line():
+    block = ips.map_line(BLOCK.format(kind="BLOCK"))
+    summary = describe(ips.map_line(BLOCK.format(kind="ALERT")), {"events": 2}, block)
+    named = {f["label"]: f for f in summary["facts"]}
+    assert named["IPS"]["value"] == "Reported it, then blocked the address"
+    assert named["IPS"]["time_ms"] == block["time"]
+    assert named["Block log line"]["value"] == block["raw_data"]
+
+
 def _pushed(**fields):
     from soc_core.ingest import protocol, receiver
 

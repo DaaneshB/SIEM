@@ -2,10 +2,10 @@ import { Fragment, useEffect, useRef } from "react";
 import { X } from "lucide-react";
 import { api } from "@/lib/api";
 import { usePoll } from "@/lib/usePoll";
-import { SEVERITY, dateTimeOf, severityTone } from "@/lib/format";
+import { dateTimeOf } from "@/lib/format";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { Address } from "@/components/Address";
-import { Pill, State } from "@/components/ui";
+import { Severity, State } from "@/components/ui";
 
 /**
  * One event: what happened in words, then the full OCSF record.
@@ -26,6 +26,8 @@ export function EventDrawer({ uid, onClose }: { uid: string; onClose: () => void
   // A modal <dialog>: the browser keeps the focus inside it and closes it on
   // Escape, neither of which a <div> does.
   const dialog = useRef<HTMLDialogElement>(null);
+  // Closed and only then taken down, so the focus goes back where it was.
+  const close = () => dialog.current?.close();
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
   }, []);
@@ -34,21 +36,21 @@ export function EventDrawer({ uid, onClose }: { uid: string; onClose: () => void
     <dialog
       ref={dialog}
       onClose={onClose}
-      onClick={onClose}
+      onClick={close}
       aria-label="Event"
-      className="flex justify-end w-full h-full max-w-none max-h-none m-0 p-0 border-0 bg-black/30 text-ink"
+      className="flex justify-end w-full h-full max-w-none max-h-none m-0 p-0 border-0 bg-black/50 text-ink"
     >
       <div
-        className="w-full max-w-xl h-full bg-surface border-l border-line overflow-y-auto"
+        className="slide-over w-full max-w-xl h-full bg-surface border-l border-line overflow-y-auto"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="sticky top-0 bg-surface border-b border-line px-5 py-3 flex items-center justify-between">
           <div className="min-w-0">
-            <h3 className="text-[13px] font-medium">Event</h3>
+            <h3 className="text-[15px] font-semibold">Event</h3>
             <p className="font-mono text-xxs text-faint truncate">{uid}</p>
           </div>
           <button
-            onClick={onClose}
+            onClick={close}
             aria-label="Close"
             className="grid place-items-center w-11 h-11 md:w-8 md:h-8 rounded-lg text-faint hover:bg-raised hover:text-ink"
           >
@@ -59,17 +61,15 @@ export function EventDrawer({ uid, onClose }: { uid: string; onClose: () => void
           <State loading={loading} error={error}>
             {data && (
               <>
-                <h4 className="text-[15px] font-medium break-words">{data.summary.headline}</h4>
+                <h4 className="text-[20px] font-semibold break-words">{data.summary.headline}</h4>
                 <div className="flex flex-wrap items-center gap-2 mt-2">
-                  <Pill tone={severityTone(data.event.severity_id)}>
-                    {SEVERITY[data.event.severity_id]?.label ?? "Unknown"}
-                  </Pill>
+                  <Severity row={{ severity_id: data.event.severity_id, blocked: data.summary.blocked }} />
                   <span className={`pill ${sensorStyle(data.event.metadata.log_provider).pill}`}>
                     {sensorLabel(data.event.metadata.log_provider)}
                   </span>
                   <span className="text-xxs text-faint">{dateTimeOf(data.event.time)}</span>
                 </div>
-                <dl className="grid grid-cols-[96px_1fr] gap-x-4 gap-y-2.5 mt-5 text-[13px]">
+                <dl className="grid grid-cols-[104px_1fr] gap-x-4 gap-y-2.5 mt-5 text-[13px]">
                   {data.summary.facts.map((fact) => (
                     <Fragment key={fact.label}>
                       <dt className="text-faint">{fact.label}</dt>

@@ -52,7 +52,7 @@ stream with an outcome field, rather than two incompatible pipelines.
 | Sensor / situation | `action_id` | `disposition_id` | `is_alert` |
 |---|---|---|---|
 | IPS `ALERT` (matched, not blocked) | 3 Observed | 0 Unknown | `true` |
-| IPS `BLOCK` (firewall rule installed) | 2 Denied | 2 Blocked | `true` |
+| IPS `BLOCK` (firewall rule installed) | 2 Denied | 2 Blocked | `false`: the hit has an `ALERT` line, which is the alert |
 | labctl hostile request | 3 Observed | 1 Allowed | `true` |
 | labctl benign request | 1 Allowed | 1 Allowed | `false` |
 
@@ -396,6 +396,11 @@ which is not theoretical in a tool designed to load rules from a shared repo.
 one line a minute: `Detected ... from 192.0.2.9:80, 990 more since the last
 line`. That line becomes one event, so attack counts are lines, not packets.
 The number is in the event's message.
+
+A hit that was blocked is two events, its `ALERT` and its `BLOCK` line, but one
+alert. So counts of events, by attack class for example, include both. In a
+flood, or once the log is at its size limit, `ipsd` may write the `BLOCK` line
+alone; the block is then shown, and counts as no alert.
 
 ### Why legacy names are preserved for the IPS but not for labctl
 

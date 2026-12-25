@@ -73,7 +73,16 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
   the rest, as three numbers that add up to `total_alerts`.
 
+- A search box finds any address ever stored (`/api/addresses?q=`), and an
+  alert the IPS blocked carries `blocked` and shows its BLOCK line.
+
 ### Changed
+- An attack the IPS blocked is one alert, not two: a `BLOCK` line is no longer
+  an alert of its own. Both lines stay stored. An existing store is changed
+  when it is first opened (schema version 2), so its past totals go down, and
+  an older build then refuses to open it. Stop the collector before the
+  upgrade, and copy the file first to be able to go back. The threshold rules
+  no longer count a BLOCK line as one more attempt either.
 - `run-stack` plays recorded traffic through `ipsd`, so its IPS alerts are real
   detections. It needs Rust instead of the IPS's Python environment, and the
   demo adds no blocks any more.

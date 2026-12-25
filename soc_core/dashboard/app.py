@@ -400,7 +400,8 @@ def api_events():
         limit=_int_arg("limit", 100, minimum=1, maximum=MAX_LIMIT) or 100,
         offset=_int_arg("offset", 0, minimum=0, maximum=2**31) or 0,
         **_filters())
-    return jsonify([_summarize(e) for e in events])
+    return jsonify([
+        {**_summarize(e), "blocked": store.block_line_for(e) is not None} for e in events])
 
 
 @app.route("/api/event/<uid>")
@@ -420,7 +421,18 @@ def api_event(uid: str):
         return jsonify(event)
     src_ip = (event.get("src_endpoint") or {}).get("ip")
     ips = store.ips_record(src_ip) if src_ip else None
-    return jsonify({"summary": describe(event, ips), "event": event})
+    return jsonify({"summary": describe(event, ips, store.block_line_for(event)),
+                    "event": event})
+
+
+@app.route("/api/addresses")
+def api_addresses():
+    """Source addresses containing `q`, for the search box. Over everything
+    stored: whether an address was ever seen does not depend on the range."""
+    text = request.args.get("q", "").strip()
+    if not text:
+        raise BadRequest("'q' is required")
+    return jsonify(_store().find_addresses(text))
 
 
 @app.route("/api/source")
@@ -880,7 +892,8 @@ def metrics() -> Response:
 
     Counters here are derived from store row counts rather than from
     in-process increments, so they are monotonic exactly as long as nobody
-    deletes rows; a purge or a replaced database shows up as a counter
+    deletes rows; a purge, a replaced database or an upgrade that stops
+    counting some rows as alerts (schema version 2) shows up as a counter
     reset, which is a case Prometheus already handles. `_stream_dropped`
     and the client gauge are genuinely per-process and reset on restart.
 

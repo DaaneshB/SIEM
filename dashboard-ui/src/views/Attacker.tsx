@@ -1,14 +1,15 @@
 import { ReactNode } from "react";
 import { clsx } from "clsx";
+import { Lock } from "lucide-react";
 import { api, EventRow, SensorActivity, SourceProfile } from "@/lib/api";
-import { compact, dateTimeOf, titleOf } from "@/lib/format";
+import { compact, count, dateTimeOf, titleOf, whenOf } from "@/lib/format";
 import { linkTo, useRoute } from "@/lib/route";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { useRangePoll } from "@/lib/usePoll";
-import { EventTable } from "@/components/EventTable";
-import { BarRow, Card, Stat, State, Table } from "@/components/ui";
+import { AlertTable } from "@/components/AlertTable";
+import { BarRow, Card, Count, Stat, State, Table } from "@/components/ui";
 
-const NEWEST = 50;
+const NEWEST = 25;
 
 /** Everything the sensors know about one address. */
 export function Attacker() {
@@ -16,8 +17,8 @@ export function Attacker() {
   const ip = params.get("src_ip") ?? "";
   if (!ip) {
     return (
-      <Card title="Attacker">
-        <State empty emptyText="Click any address in the dashboard to see its page">{null}</State>
+      <Card>
+        <State empty emptyText="Search for an address, or click one anywhere in the dashboard">{null}</State>
       </Card>
     );
   }
@@ -38,12 +39,15 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
     .sort((a, b) => b[1] - a[1]);
 
   return (
-    <div className="flex flex-col gap-4">
-      <Card>
-        <h2 className="font-mono text-[20px] font-medium break-all">{ip}</h2>
+    <div className="flex flex-col gap-5">
+      <Card hero>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+          <h2 className="font-mono text-[24px] md:text-[34px] font-medium leading-tight break-all">{ip}</h2>
+          {data && <IpsBadge ips={data.ips} />}
+        </div>
         <State loading={source.loading && !data} error={source.error}>
           {data && (
-            <dl className="grid grid-cols-2 lg:grid-cols-5 gap-x-6 gap-y-4 mt-4">
+            <dl className="grid grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-4 mt-5">
               <Fact label="Country">{data.place}</Fact>
               <Fact label="First seen">{dateTimeOf(data.first_ms)}</Fact>
               <Fact label="Last seen">{dateTimeOf(data.last_ms)}</Fact>
@@ -57,13 +61,6 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
                   ))}
                 </span>
               </Fact>
-              <Fact label="IPS">
-                {data.ips.last_block_ms != null
-                  ? `Last blocked ${dateTimeOf(data.ips.last_block_ms)}`
-                  : data.ips.last_decision_ms != null
-                    ? `Last decided to block ${dateTimeOf(data.ips.last_decision_ms)}`
-                    : data.ips.events > 0 ? "Reported, no block recorded" : "Never reported"}
-              </Fact>
             </dl>
           )}
         </State>
@@ -75,26 +72,26 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
 
       {data && data.last_ms !== null && (
         <>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <Stat label="Events" value={compact(data.stats.total_events)} tone="ink" />
-            <Stat label="High and critical" value={compact(data.stats.alert_counts.high)} tone="danger" />
-            <Stat label="Other alerts" value={compact(data.stats.alert_counts.other)} />
-            <Stat label="Routine scans" value={compact(data.stats.alert_counts.scans)} tone="ink" />
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-5">
+            <Stat label="Events" value={<Count n={data.stats.total_events} />} tone="ink" />
+            <Stat label="High and critical" value={<Count n={data.stats.alert_counts.high} />} tone="danger" />
+            <Stat label="Other alerts" value={<Count n={data.stats.alert_counts.other} />} />
+            <Stat label="Routine scans" value={<Count n={data.stats.alert_counts.scans} />} tone="scan" />
           </div>
 
-          <Card title="Timeline">
+          <Card title="What each sensor saw">
             <State empty={data.sensors.length === 0}>
               <Timeline sensors={data.sensors} bucketMs={data.bucket_seconds * 1000} />
             </State>
           </Card>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             <Card title="Attack types">
               <State empty={classes.length === 0} emptyText={`No attack recognised ${phrase}`}>
                 <div className="flex flex-col gap-3.5">
                   {classes.map(([name, n]) => (
                     <BarRow key={name} label={titleOf(name)} value={n} max={classes[0][1]}
-                            suffix={compact(n)} />
+                            suffix={count(n)} tone="bg-accent" />
                   ))}
                 </div>
               </State>
@@ -106,7 +103,7 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
                     <tr key={p.port}>
                       <td className="td tabular-nums">{p.port}</td>
                       <td className="td tabular-nums">{compact(p.events)}</td>
-                      <td className="td tabular-nums text-danger">{compact(p.alerts)}</td>
+                      <td className="td tabular-nums">{compact(p.alerts)}</td>
                     </tr>
                   ))}
                 </Table>
@@ -126,12 +123,12 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
             </Card>
           </div>
 
-          <Card title="Events" action={
-            <a href={linkTo("explorer", { src_ip: ip })} className="text-xxs text-accent hover:underline">
+          <Card title="Newest events" action={
+            <a href={linkTo("explorer", { src_ip: ip })} className="text-[13px] text-link hover:underline">
               Open in the event explorer
             </a>
           }>
-            <EventTable rows={events.data ?? []} error={events.error}
+            <AlertTable hideAddress rows={events.data ?? []} error={events.error}
                         loading={events.loading && !events.data} />
             {events.data?.length === NEWEST && (
               <p className="text-xxs text-faint mt-6">The newest {NEWEST}.</p>
@@ -143,11 +140,26 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
   );
 }
 
+/** What the IPS did about this address, whatever the time range. */
+function IpsBadge({ ips }: { ips: SourceProfile["ips"] }) {
+  if (ips.last_block_ms != null) {
+    return (
+      <span className="pill bg-ok/15 text-ok text-[14px] font-semibold px-3.5 py-2 whitespace-normal">
+        <Lock size={16} aria-hidden /> Last blocked by the IPS {whenOf(ips.last_block_ms)}
+      </span>
+    );
+  }
+  const said = ips.last_decision_ms != null
+    ? `The IPS last decided to block it ${whenOf(ips.last_decision_ms)}`
+    : ips.events > 0 ? "Reported by the IPS, no block recorded" : "Never reported by the IPS";
+  return <span className="pill bg-raised text-muted text-[14px] px-3.5 py-2 whitespace-normal">{said}</span>;
+}
+
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
       <dt className="label mb-1">{label}</dt>
-      <dd className="text-[13px] break-words">{children}</dd>
+      <dd className="text-[14px] md:text-[15px] font-semibold break-words">{children}</dd>
     </div>
   );
 }
@@ -163,6 +175,7 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
   const buckets = sensors.flatMap((s) => s.timeline);
   const from = Math.min(...buckets.map((b) => b.bucket_ms));
   const to = Math.max(...buckets.map((b) => b.bucket_ms)) + bucketMs;
+  const short = to - from < 2 * 3_600_000;
   const most = Math.max(...buckets.map((b) => b.events));
 
   return (
@@ -198,7 +211,8 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
                 {b.blocked > 0 && <span className="w-1.5 h-1.5 mb-0.5 rounded-full bg-ink" />}
                 <span
                   className={clsx("w-full rounded-t-sm",
-                                  b.high > 0 ? "bg-danger" : b.alerts > 0 ? "bg-accent" : "bg-faint")}
+                                  b.high > 0 ? "bg-danger" : b.alerts > b.scans ? "bg-accent"
+                                    : b.scans > 0 ? "bg-scan" : "bg-faint")}
                   style={{ height: 4 + 40 * Math.sqrt(b.events / most) }}
                 />
               </div>
@@ -207,12 +221,13 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
         </div>
       ))}
       <div className="flex justify-between text-xxs text-faint tabular-nums md:pl-40">
-        <span>{dateTimeOf(from)}</span>
-        <span>{dateTimeOf(to)}</span>
+        <span>{whenOf(from, short)}</span>
+        <span>{whenOf(to, short)}</span>
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xxs text-faint">
         <Key className="bg-danger rounded-sm">High or critical</Key>
-        <Key className="bg-accent rounded-sm">Other alerts and scans</Key>
+        <Key className="bg-accent rounded-sm">Other alerts</Key>
+        <Key className="bg-scan rounded-sm">Routine scans</Key>
         <Key className="bg-faint rounded-sm">No alert</Key>
         <Key className="bg-ink rounded-full">Blocked by the IPS</Key>
       </div>

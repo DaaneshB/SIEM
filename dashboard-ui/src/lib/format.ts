@@ -2,20 +2,18 @@
 
 export const SEVERITY: Record<number, { label: string; tone: string }> = {
   1: { label: "Informational", tone: "faint" },
-  2: { label: "Low", tone: "ok" },
-  3: { label: "Medium", tone: "warn" },
-  4: { label: "High", tone: "danger" },
+  2: { label: "Low", tone: "faint" },
+  3: { label: "Medium", tone: "accent" },
+  4: { label: "High", tone: "warn" },
   5: { label: "Critical", tone: "critical" },
   6: { label: "Fatal", tone: "critical" },
 };
 
 const toneClass: Record<string, string> = {
   faint: "bg-faint/10 text-faint",
-  ok: "bg-ok/10 text-ok",
   warn: "bg-warn/10 text-warn",
-  danger: "bg-danger/10 text-danger",
   critical: "bg-critical/15 text-critical",
-  accent: "bg-accent/10 text-accent",
+  accent: "bg-accent/15 text-link",
 };
 
 export function severityTone(id: number): string {
@@ -29,6 +27,15 @@ export function compact(n: number): string {
   if (Math.abs(n) >= 1_000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
 }
+
+/** In full while there is room for it, which is up to five digits. */
+export function count(n: number): string {
+  return Math.abs(n) < 100_000 ? n.toLocaleString() : compact(n);
+}
+
+export const PORT_NAMES: Record<number, string> = {
+  22: "SSH", 23: "Telnet", 80: "HTTP", 443: "HTTPS", 445: "SMB", 2323: "Telnet", 3389: "RDP",
+};
 
 /**
  * A timestamp the reader can act on.
@@ -51,6 +58,20 @@ export function dateTimeOf(ms: number | null | undefined): string {
   return date.toLocaleString([], { hour12: false });
 }
 
+/** The time alone for today, with the day for anything older. */
+export function whenOf(ms: number | null | undefined, seconds = false): string {
+  if (!ms && ms !== 0) return "--";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "invalid";
+  const now = new Date();
+  const today = date.toDateString() === now.toDateString();
+  return date.toLocaleString([], {
+    ...(date.getFullYear() !== now.getFullYear() && { year: "numeric" }),
+    ...(!today && { month: "short", day: "numeric" }),
+    hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }), hour12: false,
+  });
+}
+
 export function sinceOf(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined) return "never";
   if (seconds < 90) return `${Math.round(seconds)}s ago`;
@@ -59,7 +80,11 @@ export function sinceOf(seconds: number | null | undefined): string {
   return `${Math.round(seconds / 86400)}d ago`;
 }
 
+/** Words of an attack class that are not just capitalised. */
+const WORDS = new Map([["sqli", "SQL Injection"], ["sql", "SQL"], ["xss", "XSS"], ["ssh", "SSH"], ["cmd", "Command"]]);
+
 export function titleOf(value: string | null | undefined): string {
   if (!value) return "--";
-  return value.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return value.split("_")
+    .map((word) => WORDS.get(word) ?? word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 }

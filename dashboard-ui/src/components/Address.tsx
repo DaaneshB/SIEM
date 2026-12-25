@@ -24,7 +24,7 @@ export function Address({ ip, className, onOpen }: {
         onOpen?.();
       }}
       className={clsx("font-mono underline decoration-faint/50 underline-offset-2",
-                      "hover:text-accent hover:decoration-accent", className)}
+                      "text-link hover:text-ink hover:decoration-ink", className)}
     >
       {ip}
     </a>

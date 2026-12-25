@@ -11,10 +11,12 @@ from soc_core import geoip
 from soc_core.ocsf.constants import DispositionId
 
 
-def describe(event: dict[str, Any], ips: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """`{"headline": ..., "facts": [{"label", "value", ...}]}`.
+def describe(event: dict[str, Any], ips: Optional[dict[str, Any]] = None,
+             block: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """`{"headline": ..., "blocked": ..., "facts": [{"label", "value", ...}]}`.
 
-    `ips` is `EventStore.ips_record()` for the source address, if it has one. A fact may also
+    `ips` is `EventStore.ips_record()` for the source address, if it has one, and
+    `block` the event of the BLOCK line that answered this alert. A fact may also
     carry `address`, to link, or `time_ms`, for the browser to put in the
     reader's own time zone. Every value is text an attacker may have written.
     """
@@ -100,6 +102,9 @@ def describe(event: dict[str, Any], ips: Optional[dict[str, Any]] = None) -> dic
     if source == "ips" and event.get("disposition_id") == DispositionId.BLOCKED:
         fact("IPS", "Blocked the address" if event.get("raw_data")
              else "Decided to block the address. Its log says if that worked.")
+    elif block:
+        fact("IPS", "Reported it, then blocked the address", time_ms=block["time"])
+        fact("Block log line", block.get("raw_data"))
     elif src_ip:
         did = "Reported it. " if source == "ips" else ""
         record = ips or {}
@@ -113,4 +118,4 @@ def describe(event: dict[str, Any], ips: Optional[dict[str, Any]] = None) -> dic
         else:
             fact("IPS", "Never reported this address")
 
-    return {"headline": headline, "facts": facts}
+    return {"headline": headline, "blocked": block is not None, "facts": facts}

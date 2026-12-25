@@ -1,11 +1,11 @@
 import { ComponentProps, useState } from "react";
 import { EventRow } from "@/lib/api";
-import { SEVERITY, dateTimeOf, severityTone, titleOf } from "@/lib/format";
+import { dateTimeOf, titleOf } from "@/lib/format";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
-import { Pill, State, Table } from "@/components/ui";
+import { Severity, State, Table } from "@/components/ui";
 
 /**
  * Events of any kind, each opening its record.
@@ -29,9 +29,7 @@ export function EventTable({ rows, ...state }: {
                 <button type="button" aria-haspopup="dialog">{dateTimeOf(row.time_ms)}</button>
               </td>
               <td className="td">
-                <Pill tone={severityTone(row.severity_id)}>
-                  {SEVERITY[row.severity_id]?.label ?? "?"}
-                </Pill>
+                <Severity row={row} />
               </td>
               <td className="td text-xxs"><Address ip={row.src_ip} /></td>
               <td className="td tabular-nums">{row.dst_port ?? "--"}</td>

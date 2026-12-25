@@ -31,13 +31,12 @@ DEFAULT_DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
 #: schema.sql changes in a way an existing database cannot pick up from
 #: `CREATE ... IF NOT EXISTS` alone, and add the catch-up statements to
 #: _MIGRATIONS under the new number.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: version -> statements that bring a database at (version - 1) up to it.
 #:
-#: Empty today, and the empty dict is the point: before this there was no
-#: versioning at all -- no `user_version`, no migration script -- and the
-#: whole strategy was replaying `CREATE TABLE/INDEX IF NOT EXISTS` on every
+#: Before this there was no versioning at all -- no `user_version`, no
+#: migration script -- and the whole strategy was replaying `CREATE TABLE/INDEX IF NOT EXISTS` on every
 #: open. That is additive-only: a new *table* or *index* is picked up, and a
 #: new *column* on an existing table is silently skipped, because the
 #: CREATE TABLE is a no-op once the table exists. So a column added to
@@ -48,7 +47,15 @@ SCHEMA_VERSION = 1
 #: statements run only on a database already past the fresh-install path
 #: (see _apply_schema), so they are never run against the schema.sql
 #: baseline that already contains their effect.
-_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    # A BLOCK line stopped being an alert: the ALERT line of the same hit
+    # already is one, so every block counted twice. Both lines stay.
+    2: ("UPDATE events SET is_alert = 0, "
+        "ocsf = json_set(ocsf, '$.is_alert', json('false')) "
+        "WHERE source = 'ips' AND is_alert = 1 "
+        f"AND disposition_id = {int(DispositionId.BLOCKED)} "
+        "AND instr(ocsf, '\"raw_data\":') > 0",),
+}
 
 #: Names of every table and index schema.sql creates, parsed from the file
 #: rather than restated, so the two cannot drift. Used as a cheap presence
@@ -825,13 +832,11 @@ class EventStore:
                 f"WHERE time_ms >= :before AND time_ms < :since AND is_alert = 1 "
                 f"GROUP BY kind", before))
 
-        # A BLOCK line follows the ALERT line of the same hit, so it is not
-        # another detection.
         blocked = f"({_BLOCK_LINE})"
         ips = {"detected": 0, "blocked": 0}
         for row in self._conn.execute(
             f"SELECT {bar} AS bar, SUM({blocked}) AS blocked, "
-            f"SUM(is_alert AND NOT {blocked}) AS detected "
+            f"SUM(is_alert) AS detected "
             f"FROM events INDEXED BY idx_events_source_time "
             f"WHERE source = 'ips' AND time_ms >= :since GROUP BY bar", params,
         ):
@@ -851,7 +856,7 @@ class EventStore:
             return [dict(row) for row in self._conn.execute(
                 f"SELECT src_ip, COUNT(*) AS events, SUM(is_alert) AS alerts, "
                 f"SUM(is_alert AND severity_id >= {int(Severity.HIGH)}) AS high, "
-                f"COUNT(*) OVER () AS total "
+                f"MIN(time_ms) AS first_ms, COUNT(*) OVER () AS total "
                 f"FROM events AS e INDEXED BY idx_events_facets "
                 f"WHERE time_ms >= :since AND src_ip IS NOT NULL {rest} "
                 f"ORDER BY high DESC, alerts DESC, events DESC, src_ip LIMIT 10", params)]
@@ -883,15 +888,16 @@ class EventStore:
             f"SELECT source, (time_ms / :bucket) * :bucket AS bucket_ms, "
             f"COUNT(*) AS n, SUM(is_alert) AS alerts, "
             f"SUM(is_alert AND severity_id >= {int(Severity.HIGH)}) AS high, "
+            f"SUM(is_alert AND {_ALERT_KIND} = 'scans') AS scans, "
             f"SUM(CASE WHEN source = 'ips' AND {_BLOCK_LINE} THEN 1 ELSE 0 END) AS blocked "
             f"FROM events {where} GROUP BY source, bucket_ms ORDER BY source, bucket_ms",
             {**params, "bucket": seconds * 1000},
         ):
             sensor = sensors.setdefault(row["source"], {
                 "sensor": row["source"], "events": 0, "alerts": 0, "high": 0,
-                "blocked": 0, "timeline": []})
+                "scans": 0, "blocked": 0, "timeline": []})
             bucket = {"events": row["n"], "alerts": row["alerts"], "high": row["high"],
-                      "blocked": row["blocked"]}
+                      "scans": row["scans"], "blocked": row["blocked"]}
             for key, n in bucket.items():
                 sensor[key] += n
             sensor["timeline"].append({"bucket_ms": row["bucket_ms"], **bucket})
@@ -909,6 +915,47 @@ class EventStore:
             f"THEN time_ms END) AS last_decision_ms "
             f"FROM events WHERE src_ip = ? AND +source = 'ips'", (src_ip,)).fetchone()
         return dict(row)
+
+    #: How long after its ALERT line a BLOCK line may come. The IPS asks
+    #: conntrack and the firewall in between; it is usually well under 0.1 s.
+    BLOCK_FOLLOWS_MS = 10_000
+
+    def block_line_for(self, event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """The BLOCK line that answered this IPS alert, or None.
+
+        The log does not link the two, so this is the likeliest one: the last
+        ALERT before the BLOCK line with the same address, rule and port. The
+        IPS goes on reporting while the firewall works, so in a fast attack
+        the hit that led to the block can be a few lines earlier.
+        """
+        if ((event.get("metadata") or {}).get("log_provider") != "ips"
+                or not event.get("is_alert") or not event.get("raw_data")):
+            return None
+        row = self._conn.execute(
+            f"SELECT ocsf, {_BLOCK_LINE} AS blocked FROM events "
+            f"WHERE src_ip = :ip AND time_ms BETWEEN :at AND :until "
+            f"AND +source = 'ips' AND uid <> :uid AND rule_name IS :rule "
+            f"AND dst_port IS :port AND instr(ocsf, '\"raw_data\":') > 0 "
+            # In the same millisecond the lines are in the order they came in.
+            f"AND (time_ms > :at OR rowid > (SELECT rowid FROM events WHERE uid = :uid)) "
+            f"ORDER BY time_ms, rowid LIMIT 1",
+            {"ip": (event.get("src_endpoint") or {}).get("ip"),
+             "at": event["time"], "until": event["time"] + self.BLOCK_FOLLOWS_MS,
+             "uid": event["metadata"].get("uid"),
+             "rule": ((event.get("finding_info") or {}).get("analytic") or {}).get("name"),
+             "port": (event.get("dst_endpoint") or {}).get("port")}).fetchone()
+        return json.loads(row["ocsf"]) if row and row["blocked"] else None
+
+    def find_addresses(self, text: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Source addresses that contain `text`, over everything stored. The
+        address itself first, then those that start with it, then by alerts."""
+        return [dict(row) for row in self._conn.execute(
+            "SELECT src_ip, COUNT(*) AS events, SUM(is_alert) AS alerts, "
+            "MAX(time_ms) AS last_ms FROM events INDEXED BY idx_events_correlate "
+            "WHERE src_ip IS NOT NULL AND instr(src_ip, :text) > 0 GROUP BY src_ip "
+            "ORDER BY src_ip = :text DESC, instr(src_ip, :text) = 1 DESC, "
+            "alerts DESC, events DESC, src_ip LIMIT :limit",
+            {"text": text.lower(), "limit": limit})]
 
     def newer_than(self, ingest_cursor: int, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
         """Events ingested after a cursor, oldest first, plus the new cursor.
@@ -1282,7 +1329,11 @@ class EventStore:
         # where 31 had happened, and would have climbed on every run. A
         # detection that counts its own output is a feedback loop, and the
         # numbers it reports are simply false.
-        clauses = [f"{field} IS NOT NULL", "source != 'correlation'"]
+        #
+        # Nor is an IPS line that is not an alert: that is a BLOCK line, and
+        # the hit it answers has an ALERT line of its own.
+        clauses = [f"{field} IS NOT NULL", "source != 'correlation'",
+                   "NOT (source = 'ips' AND is_alert = 0)"]
         params: dict[str, Any] = {}
         if attack_class:
             # One class, or a set of them: an unidentified brute force shows

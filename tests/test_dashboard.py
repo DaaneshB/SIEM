@@ -106,6 +106,24 @@ def test_paths_and_statuses_reach_the_ui(client):
     assert client.get("/api/stats?source=ips").get_json()["top_paths"] == []
 
 
+def test_a_blocked_alert_is_marked(client):
+    """The sample log blocks two of its eight alerts."""
+    alerts = client.get("/api/events?limit=500&source=ips&alerts_only=1").get_json()
+    assert len(alerts) == 8
+    blocked = [e for e in alerts if e["blocked"]]
+    assert len(blocked) == 2
+    summary = client.get(f"/api/event/{blocked[0]['uid']}?summary=1").get_json()["summary"]
+    assert summary["blocked"]
+    assert any(f["label"] == "Block log line" for f in summary["facts"])
+
+
+def test_address_search(client):
+    found = client.get("/api/addresses?q=198.51").get_json()
+    assert found[0]["src_ip"] == "198.51.100.23"
+    assert client.get("/api/addresses?q=nobody").get_json() == []
+    assert client.get("/api/addresses?q=%20").status_code == 400
+
+
 def test_drilldown_returns_full_ocsf(client):
     uid = client.get("/api/events?limit=1").get_json()[0]["uid"]
     full = client.get(f"/api/event/{uid}").get_json()

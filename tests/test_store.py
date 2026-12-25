@@ -326,11 +326,14 @@ NOW = 1_796_000_000_000
 HOUR = 3_600_000
 
 
-def _ips_line(ago_ms, level, src_ip, attack="SQL Injection (Union Based)"):
+RULE = ("SQL Injection (Union Based)",)
+
+
+def _ips_line(ago_ms, level, src_ip, attack=RULE[0], port=80):
     at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime((NOW - ago_ms) / 1000))
     said = "Signature match on inbound packet" if level == "ALERT" else f"Blocked IP: {src_ip}"
     return ips.map_line(f"[{at}.000] [{level}] {said} | SRC_IP: {src_ip} | "
-                        f"ATTACK: {attack} | PORT: 80 | RESPONSE_TIME: 0.84ms")
+                        f"ATTACK: {attack} | PORT: {port} | RESPONSE_TIME: 0.84ms")
 
 
 def test_overview_compares_the_window_with_the_one_before(store):
@@ -379,6 +382,80 @@ def test_overview_counts_only_confirmed_blocks(store):
     assert store.overview(now_ms=NOW)["ips"]["failed"] == 2
 
 
+def test_a_blocked_attack_is_one_alert(store):
+    """The IPS writes an ALERT line and then a BLOCK line for the same hit."""
+    alert, block = (_ips_line(ago, level, "192.0.2.1")
+                    for ago, level in ((5000, "ALERT"), (4000, "BLOCK")))
+    store.insert_many([alert, block])
+    assert store.overview(3600, now_ms=NOW)["counts"]["high"] == 1
+    assert store.stats()["alert_counts"]["high"] == 1
+    assert [e["is_alert"] for e in store.query()] == [False, True]
+    assert store.block_line_for(alert) == block
+    assert store.block_line_for(block) is None
+
+
+def test_a_block_line_written_first_answers_an_earlier_hit(store):
+    """Within one millisecond only the order of the lines tells."""
+    alert, block = (_ips_line(5000, level, "192.0.2.1") for level in ("ALERT", "BLOCK"))
+    store.insert_many([block, alert])
+    assert store.block_line_for(alert) is None
+
+
+def test_a_block_is_not_one_more_attempt_for_the_threshold_rules(store):
+    store.insert_many([_ips_line(ago, level, "192.0.2.1") for ago, level in (
+        (5000, "ALERT"), (4000, "ALERT"), (3000, "BLOCK"))])
+    assert len(store.threshold_candidates(field="src_ip")["192.0.2.1"]) == 2
+
+
+@pytest.mark.parametrize("between,block,found", [
+    ((), (3000, "BLOCK", "192.0.2.1"), True),
+    ((), (3000, "BLOCK", "192.0.2.2"), False),              # somebody else
+    ((), (6000, "BLOCK", "192.0.2.1"), False),              # an earlier hit
+    (((4000, "ALERT", "192.0.2.1"),), (3000, "BLOCK", "192.0.2.1"), False),
+    (((4000, "ALERT", "192.0.2.2"),), (3000, "BLOCK", "192.0.2.1"), True),
+    ((), (3000, "BLOCK", "192.0.2.1", "Log4j"), False),     # another rule
+    ((), (3000, "BLOCK", "192.0.2.1", *RULE, 8080), False),
+    ((), (-7000, "BLOCK", "192.0.2.1"), False),             # too late
+    ((), (5000, "BLOCK", "192.0.2.1"), True),               # the same moment
+])
+def test_a_block_belongs_to_the_last_alert_before_it(store, between, block, found):
+    alert = _ips_line(5000, "ALERT", "192.0.2.1")
+    store.insert_many([alert, *(_ips_line(*line) for line in between), _ips_line(*block)])
+    assert (store.block_line_for(alert) is not None) is found
+
+
+def test_blocks_stored_before_the_change_stop_being_alerts(tmp_path):
+    path = str(tmp_path / "old.db")
+    alert, block = (_ips_line(ago, level, "192.0.2.1")
+                    for ago, level in ((5000, "ALERT"), (4000, "BLOCK")))
+    pushed = {**block, "metadata": {**block["metadata"], "uid": "pushed"}, "is_alert": True}
+    del pushed["raw_data"]                  # a decision, with no log line
+    with EventStore(path) as old:
+        # Another sensor that blocks: its alerts are its own business.
+        other = {**block, "is_alert": True, "metadata": {
+            **block["metadata"], "uid": "other", "log_provider": "labctl"}}
+        old.insert_many([alert, {**block, "is_alert": True}, pushed, other])
+        old._conn.execute("PRAGMA user_version = 1")
+        old._conn.commit()
+    with EventStore(path) as store:
+        assert store.stats()["total_alerts"] == 3
+        assert store.get(block["metadata"]["uid"]) == block
+        assert store.count() == 4
+
+
+def test_find_addresses_puts_the_best_match_first(store):
+    store.insert_many([_harmless("192.0.2.1", 1000), _ips_line(1000, "ALERT", "192.0.2.10"),
+                       _ips_line(1000, "ALERT", "198.51.100.192"),
+                       _ips_line(1000, "ALERT", "2001:db8::a")])
+    found = store.find_addresses
+    assert [r["src_ip"] for r in found("192.0.2.1")] == ["192.0.2.1", "192.0.2.10"]
+    assert [r["src_ip"] for r in found("192")] == ["192.0.2.10", "192.0.2.1", "198.51.100.192"]
+    assert [r["src_ip"] for r in found("2001:DB8")] == ["2001:db8::a"]
+    # Not a pattern: these match themselves only.
+    assert found("%") == found("_") == []
+    assert len(found("1", limit=2)) == 2
+
+
 def test_overview_puts_an_event_on_the_edge_in_one_period(store):
     """None is counted twice and none is lost between the two hours."""
     store.insert_many([_ips_line(ago, "ALERT", ip) for ip, ago in [
@@ -417,18 +494,20 @@ def test_overview_ranks_attackers_and_leaves_the_harmless_out(store):
         _finding("192.0.2.2", "xss", 4),
         *(_finding("192.0.2.3", "xss", 3, i) for i in range(2)),
         *(_finding(f"198.51.100.{i}", "scanner", 2) for i in range(12)),
-        _ips_line(5000, "BLOCK", "192.0.2.4"), _ips_line(7000, "BLOCK", "192.0.2.4")])
+        _ips_line(5000, "ALERT", "192.0.2.4"), _ips_line(7000, "ALERT", "192.0.2.4"),
+        _ips_line(4000, "BLOCK", "192.0.2.4")])
     view = store.overview(3600, now_ms=NOW)
     top = view["top_sources"]
     assert [row["src_ip"] for row in top[:4]] == [
         "192.0.2.4", "192.0.2.2", "192.0.2.1", "192.0.2.3"]
-    assert top[2] == {"src_ip": "192.0.2.1", "events": 5, "alerts": 5, "high": 0, "total": 16}
+    assert top[2] == {"src_ip": "192.0.2.1", "events": 5, "alerts": 5, "high": 0, "total": 16,
+                      "first_ms": NOW - 5000}
     assert len(top) == 10
     # A harmless address is no attacker, but it is new.
     assert view["new_sources"][0]["total"] == 17
     assert view["previous"] == {"high": 0, "other": 0, "scans": 0}
-    assert view["ips"] == {"detected": 0, "blocked": 2, "addresses_blocked": 1, "failed": 0}
-    assert view["counts"] == {"events": 24, "high": 4, "other": 2, "scans": 17}
+    assert view["ips"] == {"detected": 2, "blocked": 1, "addresses_blocked": 1, "failed": 0}
+    assert view["counts"] == {"events": 25, "high": 4, "other": 2, "scans": 17}
 
 
 @pytest.mark.parametrize("window", [3600, 86_400, 7 * 86_400, 30 * 86_400, None])
@@ -601,6 +680,7 @@ def test_a_new_column_reaches_a_fresh_and_an_existing_database(tmp_path, monkeyp
 
     existing = str(tmp_path / "existing.db")
     EventStore(existing).close()            # a database at the current version
+    newer = sqlite_store.SCHEMA_VERSION + 1
 
     schema = sqlite_store._SCHEMA_PATH.read_text(encoding="utf-8").replace(
         "    ocsf            TEXT    NOT NULL\n",
@@ -611,9 +691,9 @@ def test_a_new_column_reaches_a_fresh_and_an_existing_database(tmp_path, monkeyp
     patched.write_text(schema, encoding="utf-8")
 
     monkeypatch.setattr(sqlite_store, "_SCHEMA_PATH", patched)
-    monkeypatch.setattr(sqlite_store, "SCHEMA_VERSION", 2)
+    monkeypatch.setattr(sqlite_store, "SCHEMA_VERSION", newer)
     monkeypatch.setattr(sqlite_store, "_MIGRATIONS", {
-        2: ("ALTER TABLE events ADD COLUMN sensor_zone TEXT",),
+        newer: ("ALTER TABLE events ADD COLUMN sensor_zone TEXT",),
     })
 
     def columns(path):
@@ -631,7 +711,7 @@ def test_a_new_column_reaches_a_fresh_and_an_existing_database(tmp_path, monkeyp
 
     store = EventStore(existing)
     try:
-        assert store.schema_version() == 2
+        assert store.schema_version() == newer
     finally:
         store.close()
 

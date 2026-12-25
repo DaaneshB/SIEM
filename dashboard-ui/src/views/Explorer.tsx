@@ -68,9 +68,9 @@ export function Explorer() {
         action={
           <div className="flex items-center gap-2">
             <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}
-                    className="pill py-1.5 md:py-0.5 bg-raised text-muted disabled:opacity-40">Previous</button>
+                    className="pill py-1.5 md:py-0.5 bg-raised text-muted disabled:opacity-60">Previous</button>
             <button disabled={rows.length < PAGE} onClick={() => setOffset(offset + PAGE)}
-                    className="pill py-1.5 md:py-0.5 bg-raised text-muted disabled:opacity-40">Next</button>
+                    className="pill py-1.5 md:py-0.5 bg-raised text-muted disabled:opacity-60">Next</button>
           </div>
         }
       >

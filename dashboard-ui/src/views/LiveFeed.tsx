@@ -90,12 +90,12 @@ export function LiveFeed() {
       }
     >
       <State loading={loading} error={error} empty={rows.length === 0}>
-        <ul className="flex flex-col divide-y divide-line/60 -mx-4 -mb-4">
+        <ul className="flex flex-col divide-y divide-line/60 -mx-5 -mb-5">
           {rows.map((row) => (
             <li
               key={row.uid}
               onClick={() => setSelected(row.uid)}
-              className="flex flex-wrap md:flex-nowrap items-center gap-x-3 gap-y-1 px-4 py-2.5 hover:bg-raised/60 cursor-pointer"
+              className="flex flex-wrap md:flex-nowrap items-center gap-x-3 gap-y-1 px-5 py-2.5 hover:bg-raised/60 cursor-pointer"
             >
               <span className="font-mono text-xxs text-faint tabular-nums w-[64px] shrink-0">
                 {timeOf(row.time_ms)}

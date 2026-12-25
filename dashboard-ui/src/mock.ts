@@ -35,8 +35,9 @@ function rows(n: number) {
       class_name: i % 3 === 0 ? "Detection Finding" : "HTTP Activity",
       class_uid: i % 3 === 0 ? 2004 : 4002,
       is_alert: severity >= 3,
-      action: "Denied",
-      disposition: severity >= 4 ? "Blocked" : "Logged",
+      action: "Observed",
+      disposition: "Unknown",
+      blocked: SOURCES[i % SOURCES.length] === "ips" && severity === 5,
       rule_name: severity >= 3 ? `${CLASSES[i % CLASSES.length]} attempt detected` : null,
       http_method: !web ? null : i % 2 ? "GET" : "POST",
       http_path: !web ? null : PATHS[i % PATHS.length],
@@ -92,7 +93,7 @@ const OVERVIEW = (() => {
     timeline.reduce((n, b) => n + b[key], 0);
   const source = (ip: string, i: number) => ({
     src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44, high: 92 - i * 11,
-    total: IPS.length,
+    total: IPS.length, first_ms: NOW - (i + 1) * 5_400_000,
   });
   return {
     counts: { events: 48_213, high: sum("high"), other: sum("other"), scans: sum("scans") },
@@ -188,6 +189,12 @@ export function installMocks(): void {
     }
     if (path.pathname === "/api/overview") return json(OVERVIEW);
     if (path.pathname === "/api/geo") return json(GEO);
+    if (path.pathname === "/api/addresses") {
+      const q = path.searchParams.get("q") ?? "";
+      return json(OVERVIEW.top_sources.filter((s) => s.src_ip.includes(q)).map((s, i) => ({
+        src_ip: s.src_ip, events: s.events, alerts: s.alerts, last_ms: NOW - (i + 1) * 700_000,
+      })));
+    }
     if (path.pathname === "/api/events") {
       const limit = Number(path.searchParams.get("limit") ?? 100);
       const offset = Number(path.searchParams.get("offset") ?? 0);
@@ -210,9 +217,10 @@ export function installMocks(): void {
       const row = EVENTS.find((r) => r.uid === uid) ?? EVENTS[0];
       return json({
         summary: {
+          blocked: row.blocked,
           headline: row.http_path ? "Web request" : row.rule_name ?? row.class_name,
           facts: [
-            { label: "Attack type", value: row.attack_class },
+            { label: "Attack type", value: row.attack_class.replace(/_/g, " ") },
             { label: "From", value: "Documentation (TEST-NET-1)", address: row.src_ip },
             { label: "To", value: `port ${row.dst_port}` },
             { label: "Rule", value: row.rule_name ?? "None" },
@@ -229,14 +237,14 @@ export function installMocks(): void {
           .filter((i) => (i * 7 + s * 5) % 11 < 4 + s)
           .map((i) => ({
             bucket_ms: NOW - (47 - i) * step, events: 3 + ((i * (s + 3)) % 17),
-            alerts: i % 3, high: i % 4 === 0 ? 1 : 0,
+            alerts: i % 3, scans: i % 3 === 1 ? 1 : 0, high: i % 4 === 0 ? 1 : 0,
             blocked: sensor === "ips" && i % 6 === 0 ? 1 : 0,
           }));
-        const sum = (key: "events" | "alerts" | "high" | "blocked") =>
+        const sum = (key: "events" | "alerts" | "high" | "scans" | "blocked") =>
           timeline.reduce((n, b) => n + b[key], 0);
         return {
           sensor, timeline, events: sum("events"), alerts: sum("alerts"),
-          high: sum("high"), blocked: sum("blocked"),
+          high: sum("high"), scans: sum("scans"), blocked: sum("blocked"),
         };
       });
       return json({

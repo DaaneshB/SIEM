@@ -2,12 +2,12 @@ import { useState } from "react";
 import { api, EventRow } from "@/lib/api";
 import { setParam, useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
-import { Card, Pill, State, Table } from "@/components/ui";
+import { Card, Severity, State, Table } from "@/components/ui";
 import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
-import { SEVERITY, severityTone, dateTimeOf, titleOf } from "@/lib/format";
+import { SEVERITY, dateTimeOf, titleOf } from "@/lib/format";
 
 const LIMIT = 200;
 
@@ -51,9 +51,7 @@ export function Detections() {
                 className="hover:bg-raised/60 cursor-pointer">
               <td className="td font-mono text-xxs whitespace-nowrap">{dateTimeOf(row.time_ms)}</td>
               <td className="td">
-                <Pill tone={severityTone(row.severity_id)}>
-                  {SEVERITY[row.severity_id]?.label ?? "?"}
-                </Pill>
+                <Severity row={row} />
               </td>
               <td className="td max-w-[260px] truncate">{row.rule_name ?? "--"}</td>
               <td className="td text-xxs"><Address ip={row.src_ip} /></td>

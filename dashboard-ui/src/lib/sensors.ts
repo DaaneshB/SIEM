@@ -25,12 +25,12 @@ export interface SensorStyle {
 
 const STYLES: Record<string, SensorStyle> = {
   ips: {
-    pill: "bg-danger/15 text-danger",
-    edge: "border-l-danger",
+    pill: "bg-info/15 text-info",
+    edge: "border-l-info",
     label: "IPS",
   },
   labctl: {
-    pill: "bg-accent/15 text-accent",
+    pill: "bg-accent/15 text-link",
     edge: "border-l-accent",
     label: "labctl",
   },

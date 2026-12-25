@@ -52,7 +52,7 @@ export function ThreatMap() {
           <Card title="Countries">
             <State empty={countries.length === 0}
                    emptyText={geo?.available ? undefined : "No geolocation database loaded"}>
-              <div className="-m-4 p-4 max-h-[480px] overflow-y-auto">
+              <div className="-m-5 p-5 max-h-[480px] overflow-y-auto">
                 <Table head={["Country", "Events", "Alerts"]}>
                   {countries.map((c) => (
                     <tr key={c.code} aria-current={c.code === chosen || undefined}
@@ -148,7 +148,7 @@ function WorldChoropleth({ countries, max, chosen }: {
               <text
                 x={x + SIZE / 2} y={y + SIZE / 2 + 3.5}
                 textAnchor="middle" fontSize="10" fontWeight={hit ? 600 : 400}
-                fill={hit && weight > 0.55 ? "rgb(var(--bg))" : "rgb(var(--faint))"}
+                fill={!hit ? "rgb(var(--faint))" : weight > 0.7 ? "rgb(var(--bg))" : "rgb(var(--ink))"}
               >
                 {tile.code}
               </text>

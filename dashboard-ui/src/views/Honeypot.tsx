@@ -1,4 +1,5 @@
 import { api, EventRow, Stats } from "@/lib/api";
+import { movementAllowed } from "@/lib/motion";
 import { useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { useState } from "react";
@@ -6,14 +7,10 @@ import { BarRow, Card, State, Stat, Table } from "@/components/ui";
 import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
-import { compact, dateTimeOf, titleOf } from "@/lib/format";
+import { PORT_NAMES, compact, dateTimeOf, titleOf } from "@/lib/format";
 import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
-
-const PORT_NAMES: Record<number, string> = {
-  22: "SSH", 23: "Telnet", 80: "HTTP", 443: "HTTPS", 445: "SMB", 3389: "RDP",
-};
 
 /**
  * Honeypot-only slice: everything here is unsolicited inbound traffic to a
@@ -82,6 +79,7 @@ export function Honeypot() {
                                tick={{ fontSize: 11, fill: "rgb(var(--muted))" }}
                                stroke="rgb(var(--line))" />
                         <Tooltip
+                          isAnimationActive={movementAllowed()}
                           contentStyle={{
                             background: "rgb(var(--surface))",
                             border: "1px solid rgb(var(--line))",

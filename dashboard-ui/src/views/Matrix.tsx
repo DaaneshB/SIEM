@@ -1,7 +1,6 @@
 import { api, MatrixCell } from "@/lib/api";
 import { useRangePoll } from "@/lib/usePoll";
 import { Card, State } from "@/components/ui";
-import { clsx } from "clsx";
 
 /**
  * ATT&CK coverage, observed only.
@@ -33,11 +32,8 @@ export function Matrix() {
                 {list.sort((a, b) => b.n - a.n).map((cell) => (
                   <div
                     key={`${cell.technique_uid}-${cell.attack_class}`}
-                    className={clsx(
-                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2",
-                      cell.alerts > 0 ? "bg-danger/10" : "bg-raised",
-                    )}
-                    style={{ opacity: 0.55 + 0.45 * (cell.n / max) }}
+                    className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+                    style={{ backgroundColor: `rgb(var(--${cell.alerts > 0 ? "danger" : "accent"}) / ${0.06 + 0.12 * (cell.n / max)})` }}
                   >
                     <div className="min-w-0">
                       <p className="text-[13px] truncate">
