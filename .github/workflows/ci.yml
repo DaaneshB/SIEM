@@ -202,6 +202,7 @@ jobs:
   # and labctl's attacks trip the rules they were written for. It compares
   # with the sensors' main branches, so after a rule change merge the
   # recompiled files there first. Until then this job is meant to fail.
+  # The same goes for a new `ipsd` command that a test here asks for.
   # --------------------------------------------------------------------------
   contract:
     name: contract (rules, IPS, labctl)
@@ -219,7 +220,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,detect]" pyahocorasick
+      - run: pip install -e ".[dev,detect]"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build ipsd, which the attacks are matched with
+        working-directory: IPS/ipsd
+        run: cargo build --release --locked
       - name: Sensors match the rules
         env:
           SOC_REQUIRE_SENSORS: "1"   # a missing checkout fails instead of skipping

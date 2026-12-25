@@ -145,8 +145,7 @@ foreach ($p in $projects) {
         if ($LASTEXITCODE -ne 0) {
             Write-Host "  note: pyahocorasick absent; the matcher will fall back to naive scanning" -ForegroundColor Yellow
         }
-        Write-Host "  note: live packet capture also needs Npcap (https://npcap.com). The test" -ForegroundColor DarkGray
-        Write-Host "        suite and the dashboard do not -- they read logs and synthetic traffic." -ForegroundColor DarkGray
+        Write-Host "  note: live capture on this computer runs in Docker, see RUNBOOK.md, section 5" -ForegroundColor DarkGray
     }
 
     $version = (& $vpy -c "import sys; print('%d.%d.%d' % sys.version_info[:3])")

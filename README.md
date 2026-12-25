@@ -98,10 +98,9 @@ Then activate the one you want:
 | `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
 | `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 
-`.venv/` is gitignored in all three. Two notes worth knowing: the IPS needs
-[Npcap](https://npcap.com) for *live* capture but not for its tests or
-dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
-uses `cargo`, not a venv.
+`.venv/` is gitignored in all three. Two notes worth knowing: the IPS sensor
+(`IPS/ipsd`) and `socd/` are Rust, so they use `cargo`, not a venv; and live
+capture on this computer runs in Docker.
 
 ### Quick option: one environment, one file
 
@@ -134,7 +133,8 @@ matcher, the OCSF document and the store, to the pixel on the dashboard.
 
 ## Running the whole thing
 
-Two commands from a clean checkout:
+Two commands from a clean checkout, with [Rust](https://rustup.rs) installed
+(on Windows with the MSVC C++ build tools):
 
 ```powershell
 .\scripts\setup-venvs.ps1        # three virtual environments, once
@@ -157,23 +157,18 @@ Six processes start, in an order that matters:
 | 3 | `soc-dashboard` | HTTP 5100 |
 | 4 | `labctl watch` | CLI_lab's live push: follows the access log, pushes each request to the collector |
 | 5 | `soc-ingest tail` | the IPS log into the store |
-| 6 | two traffic simulators | one per sensor, generating the traffic |
+| 6 | traffic | `ipsd` playing a recorded capture, and labctl's simulator writing an access log |
 
 The collector goes first because the sensors push fire-and-forget: start a
 sensor before the socket is bound and those events are gone, with no error
-anywhere. Both simulators get the same seed deliberately -- they draw source
-addresses from one pool, so some addresses land on **both** sensors, which is
-what the correlation view exists to find.
+anywhere. Most attacks in the capture come from the three addresses that
+labctl's simulator also uses, so some land on **both** sensors, which is what
+the correlation view exists to find.
 
 Useful flags: `-Fresh` / `--fresh` clears the store first, `-Rate` / `--rate`
-sets events per second per sensor, and `-NoTraffic` / `--no-traffic` starts
+sets packets and requests per second, and `-NoTraffic` / `--no-traffic` starts
 just the collector and dashboard so you can drive real Docker targets
-instead:
-
-```powershell
-.\scripts\run-stack.ps1 -NoTraffic
-cd CLI_lab; .\.venv\Scripts\Activate.ps1; labctl up juice-shop
-```
+instead ([section 5 of the run book](RUNBOOK.md)).
 
 Afterwards the store is still there:
 
@@ -183,11 +178,10 @@ Afterwards the store is still there:
 .\.venv\Scripts\python.exe -m soc_core.ingest health
 ```
 
-**What is not exercised:** live packet capture. The IPS sniffer needs
-administrator rights and [Npcap](https://npcap.com), so the stack runs its
-traffic simulator writing the same log format the sniffer writes. Everything
-downstream -- the matcher, the mappers, the store, the dashboard -- is the
-production path.
+**What is not exercised:** live packet capture. `ipsd` finds real alerts in
+recorded packets, and everything after that -- the mappers, the store, the
+dashboard -- is the production path. To watch a real lab target instead, see
+[section 5 of the run book](RUNBOOK.md).
 
 ## Quick start
 
@@ -356,8 +350,8 @@ The load-bearing ones:
 ## Sensor integration
 
 The two sensors live in their own repositories and are **not** vendored here.
-Each carries its own side of the link: `Handling/siem.py` and
-`ipsd/src/siem.rs` in IPS, `labctl/siem.py` in CLI_lab.
+Each carries its own side of the link: `ipsd/src/siem.rs` in IPS,
+`labctl/siem.py` in CLI_lab.
 
 Neither sensor gains a hard dependency on this project:
 `IPS_SIEM_EMIT=0` / `LABCTL_SIEM_EMIT=0` disable the hook, and both suites

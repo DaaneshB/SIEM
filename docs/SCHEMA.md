@@ -286,7 +286,7 @@ IPS `INFO` and `ERROR` lines land in a **separate table**, never in `events`.
 | `src_ip`, `message`, `raw` | as logged |
 
 `kind` classification is deliberately coarse — substring matching against the
-strings `post_detection` and `sniffer` actually emit. The goal is "is the
+strings the IPS actually emits. The goal is "is the
 sensor healthy", not a full ops taxonomy; an over-specific classifier would
 need updating every time a log string is reworded.
 

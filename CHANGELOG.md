@@ -76,6 +76,13 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   the rest, as three numbers that add up to `total_alerts`.
 
 ### Changed
+- `run-stack` plays recorded traffic through `ipsd`, so its IPS alerts are real
+  detections. It needs Rust instead of the IPS's Python environment, and the
+  demo adds no blocks any more.
+- The contract test asks the IPS itself (`ipsd match`) which rules match, not
+  the IPS's Python matcher.
+- Live capture on a computer with Docker is `IPS/tools/watch_lab.py`, which
+  needs neither Npcap nor administrator rights (run book, section 5).
 - Overview no longer lists attack classes, severities, events by sensor or
   requested paths. Attack classes are on the ATT&CK matrix and events by
   sensor on Sensor health. Paths are on Honeypot, for the honeypot, and on the

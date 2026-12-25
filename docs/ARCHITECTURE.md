@@ -22,7 +22,7 @@ collector cannot stop a sensor from inspecting traffic.
 flowchart LR
     subgraph sensors["Sensors — each runs standalone"]
         direction TB
-        IPS["<b>IPS</b><br/>signature IPS<br/>scapy capture, Aho-Corasick"]
+        IPS["<b>IPS</b><br/>signature IPS<br/>libpcap capture, Aho-Corasick"]
         LAB["<b>CLI_lab</b><br/>labctl<br/>Docker vulnerable targets"]
         HP["<b>Honeypot</b><br/>internet-facing VPS"]
     end
@@ -139,7 +139,7 @@ flowchart LR
     C -->|"--target labctl"| A2["labctl/generated_signatures.py"]
     C -->|"--target socd"| A3["socd/rulepack.json"]
 
-    A1 --> IPSM["IPS PatternMatcher<br/>Aho-Corasick automaton"]
+    A1 --> IPSM["ipsd matcher<br/>Aho-Corasick automaton"]
     A2 --> LABM["labctl telemetry.classify"]
     A3 --> RSM["socd matcher"]
 
@@ -176,12 +176,12 @@ flowchart TB
     THRESH -->|no| LOGONLY
     THRESH -->|yes| GUARD{"live interface<br/>and not confirmed?"}
 
-    GUARD -->|refuse| STOP["refuses to start<br/><i>a persistent firewall rule<br/>against your gateway<br/>is not recoverable</i>"]
-    GUARD -->|ok| FW["queue firewall rule<br/>netsh / ipset / iptables<br/>(ipsd: its own nftables table)"]
+    GUARD -->|refuse| STOP["refuses to start<br/><i>a ban on your gateway<br/>cuts this machine off</i>"]
+    GUARD -->|ok| FW["queue the ban<br/>nftables on the VPS"]
 
     FW --> OUT["Detection Finding<br/>action=Denied<br/>disposition=Blocked"]
     LOGONLY --> OUT2["Detection Finding<br/>action=Observed<br/>disposition=Allowed"]
-    FW --> UNDO["tools/unblock.py --all<br/>or ipsd unblock --all<br/>reads rules back from<br/>the firewall itself"]
+    FW --> UNDO["ipsd unblock --all<br/>reads bans back from<br/>the firewall itself"]
 
     classDef danger fill:#fdeeee,stroke:#c96a6a,color:#5c1a1a
     classDef safe fill:#eef6ee,stroke:#6aa86a,color:#1f3d1f
@@ -252,11 +252,11 @@ GET /products?id=1 UNION SELECT password FROM users HTTP/1.1
 
 ### Hop 2 — the sensor matches it
 
-`IPS/Handling/matcher.py` runs one Aho-Corasick pass over the normalised
-payload against all 95 patterns at once. Keyword `union select` hits, port 80
+`IPS/ipsd/src/matcher.rs` runs one Aho-Corasick pass over the normalised
+payload against all patterns at once. Keyword `union select` hits, port 80
 is in the rule's scope, so it returns the rule and the latency it took.
 
-```python
+```json
 {"name": "SQL Injection (Union Based)", "pattern": "union select", "ports": [80, 3306, 5432, 8080]}
 ```
 
@@ -341,6 +341,6 @@ that address's counts if it is already there.
 | System map | `soc_core/`, `IPS/`, `CLI_lab/` |
 | Ingest | `soc_core/ingest/`, `soc_core/mappers/`, `soc_core/ocsf/` |
 | Detection | `rules/`, `soc_core/detect/` |
-| Response | `IPS/Handling/post_detection.py`, `IPS/Configurations/config.py` |
+| Response | `IPS/ipsd/src/decide.rs`, `blocker.rs`, `nft.rs`, `config.rs` |
 | Honeypot | built, tested in a container, not yet on a VPS |
 | Store and queries | `soc_core/store/` |

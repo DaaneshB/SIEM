@@ -8,6 +8,7 @@ still passes its own suite, and quietly detects less.
 These tests need `IPS/` and `CLI_lab/` checked out inside this repository, as
 they are in the workspace. Without them they skip, except where
 SOC_REQUIRE_SENSORS is set, as it is in CI: there a skip would be a false pass.
+The IPS is asked, not copied, so `ipsd` has to be built as well.
 
 If one fails after a rule was edited, recompile for the sensor it names:
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, quote_plus
@@ -67,11 +69,31 @@ def _line(path: str, agent: str = "-", referer: str = "-") -> str:
             f'200 1 "{referer}" "{agent}"')
 
 
+def _ipsd() -> Path:
+    """The IPS itself, from its checkout or wherever IPSD_BIN says."""
+    built = ROOT / "IPS" / "ipsd" / "target" / "release" / ("ipsd.exe" if os.name == "nt" else "ipsd")
+    path = Path(os.environ.get("IPSD_BIN") or built)
+    if not path.exists():
+        missing = f"{path} is not built (cargo build --release, in IPS/ipsd)"
+        if os.environ.get("SOC_REQUIRE_SENSORS"):
+            pytest.fail(missing)
+        pytest.skip(missing)
+    return path
+
+
 @pytest.fixture(scope="module")
-def ips():
-    """The IPS's own matcher, loaded with the rules it ships."""
-    rules = json.loads(_need(IPS_RULES).read_text(encoding="utf-8"))
-    return _sensor_module("IPS", "Handling.matcher").PatternMatcher(rules)
+def ips_rules(attacks) -> dict[str, list[dict]]:
+    """What the IPS says about each labctl attack: its label -> the rules that
+    fire, with the rules the IPS ships."""
+    _need(IPS_RULES)
+    ask = "".join(json.dumps({"payload": p.wire(), "port": 80}) + "\n" for p in attacks.PAYLOADS)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("IPS_", "SOC_"))}
+    answer = subprocess.run([str(_ipsd()), "match", "--rules", str(IPS_RULES)], input=ask,
+                            env=clean, capture_output=True, text=True, encoding="utf-8")
+    assert answer.returncode == 0, answer.stderr
+    found = [json.loads(line) for line in answer.stdout.splitlines()]
+    assert len(found) == len(attacks.PAYLOADS)
+    return {p.label: rules for p, rules in zip(attacks.PAYLOADS, found)}
 
 
 @pytest.fixture(scope="module")
@@ -94,24 +116,22 @@ def test_labctl_ships_what_the_rules_compile_to():
     assert _need(SIGNATURES).read_text(encoding="utf-8") == render_labctl_py(load_rules())[0]
 
 
-def test_every_attack_trips_the_ips_rule_it_was_written_for(attacks, ips):
+def test_every_attack_trips_the_ips_rule_it_was_written_for(attacks, ips_rules):
     assert attacks.PAYLOADS
     for payload in attacks.PAYLOADS:
-        found, _ = ips.find_all_matches(payload.wire(), 80)
         assert (payload.expects_rule, payload.expects_pattern) in {
-            (rule["name"], rule["pattern"]) for rule in found}, payload.label
+            (rule["name"], rule["pattern"]) for rule in ips_rules[payload.label]}, payload.label
 
 
-def test_both_sensors_put_an_attack_in_the_same_class(attacks, ips, telemetry):
+def test_both_sensors_put_an_attack_in_the_same_class(attacks, ips_rules, telemetry):
     """What lets the SIEM join the two sensors' events for one request."""
     in_url = [p for p in attacks.PAYLOADS if p.body is None]
     assert in_url
     for payload in in_url:  # an access log does not hold a request body
         label = telemetry.classify(telemetry.parse_line(_line(payload.path)))
         assert label, f"{payload.label}: labctl sees nothing"
-        found, _ = ips.find_all_matches(payload.wire(), 80)
         assert taxonomy.classify_labctl_label(label).uid in {
-            taxonomy.classify_ips_rule(rule["name"]).uid for rule in found}, payload.label
+            taxonomy.classify_ips_rule(rule["name"]).uid for rule in ips_rules[payload.label]}, payload.label
 
 
 def test_labctl_and_the_siem_read_a_request_the_same_way(telemetry):

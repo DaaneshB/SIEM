@@ -9,16 +9,16 @@
 #
 # Two things are deliberately absent from this file.
 #
-# **The IPS is not containerised.** It is an inline sensor: it reads frames
-# off a host interface in promiscuous mode (CAP_NET_RAW, and Npcap on
-# Windows) and writes firewall rules on the host (CAP_NET_ADMIN plus access
-# to the host's netfilter tables). Putting it in a container means
-# `network_mode: host` and `cap_add: [NET_RAW, NET_ADMIN]`, which is the
-# container sharing the host's network namespace and holding two of the
+# **The IPS is not here.** To protect a host it reads frames off a host
+# interface in promiscuous mode (CAP_NET_RAW) and writes firewall rules on
+# the host (CAP_NET_ADMIN plus access to the host's netfilter tables).
+# Putting it in a container means `network_mode: host` and
+# `cap_add: [NET_RAW, NET_ADMIN]`, which is the container sharing the host's network namespace and holding two of the
 # capabilities that make the host's network namespace worth protecting --
 # the isolation would be a label on a process with the same reach it had
-# before, and it would still not work on Windows, where this is developed.
-# Run it on the host, under the systemd unit, as the RUNBOOK says.
+# before. Run it on the host, under the systemd unit, as the RUNBOOK says.
+# Watching a lab container is another matter: IPS/tools/watch_lab.py runs it
+# in one, sharing that container's network and not the host's.
 #
 # **The honeypot is not containerised either.** It is deployed by
 # `deploy/honeypot-vps.sh` to a disposable remote host, and the pull
