@@ -52,10 +52,9 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   line a minute with their number, with a share for connections whose
   handshake it saw, which forged packets cannot use up. The log stops taking alerts at 512 MB.
 - Sigma rules can set the action of one pattern (`pattern_actions`).
-- `ipsd` can block through a table of its own in nftables
-  (`IPS_FIREWALL=nftables`; the VPS, its service file and its image use it).
-  The allowlist is in the kernel too, a flushed firewall is repaired within
-  10 seconds, bans survive a restart, and an open connection is cut as well.
+- `ipsd` blocks through a table of its own in nftables. The allowlist is in the
+  kernel too, a flushed firewall is repaired within 10 seconds, bans survive a
+  restart, and an open connection is cut as well.
 - `ipsd` follows connections: a keyword cut over two packets or by HTTP chunk
   sizes is found.
 
@@ -105,7 +104,7 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   `CAP_NET_ADMIN` by default. Add it to both capability lines, or ipsd refuses
   to start and systemd retries every 5 seconds; `journalctl -u ipsd` says why
   (the VPS deploy script does it). It also uses nftables now: install
-  `nftables` and `conntrack`, or set `IPS_FIREWALL=ipset` in your override.
+  `nftables` and `conntrack`, and remove `IPS_FIREWALL` from your override.
 - `ipsd` writes `BLOCK` only after the firewall accepted the block. One that
   failed is an error with the reason, and the source's next hit after 2
   seconds tries again.
@@ -122,8 +121,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   only logs one.
 - IPS: `IPS_BLOCK_TIMEOUT` is at most 2147483 (24 days), and an allowlist
   entry such as `::ffff:192.0.2.9` covers the IPv4 address it names.
-- `ipsd list` and `ipsd unblock --all` do what they can when one firewall tool
-  fails, name it, and exit with 1.
+- `ipsd list` and `ipsd unblock --all` exit with 2 when the firewall cannot be
+  read, and never take that for "nothing blocked".
 - A sensor that dropped packets or failed to block is `degraded` for a day,
   not for as long as the record is kept, and the detail says what it lost.
 - IPS: one worker by default (was 2). An unknown rule action or a bad
@@ -182,6 +181,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   `sensor_dashboards`, and `SOC_IPS_DASHBOARD_URL` does nothing. The
   `ips-sniffer`, `ips-simulate` and `ips-unblock` commands are gone: use
   `IPS/tools/watch_lab.py`, `ipsd demo` and `ipsd unblock`.
+- Blocking with ipset or iptables. `ipsd` uses nftables only: the setting
+  `IPS_FIREWALL` can go, and any value but `nftables` stops it at the start.
 - `integration/`: old copies of the two sensors and patches against them.
 
 Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
@@ -192,9 +193,7 @@ Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
   used to count, so forged ACKs "from" the operator's address got the
   operator firewalled off the VPS (reproduced in a netns test, now a test).
 - IPS: block mode on a live interface refuses to start without an operator
-  `IPS_ALLOWED_IPS`, or with the uncapped iptables backend. `ipset` is the
-  default backend, and `unblock`/`list` read both backends, so a block made
-  before the change can still be undone. The SSH peer the sensor was started
+  `IPS_ALLOWED_IPS`. The SSH peer the sensor was started
   from is allowlisted when `SSH_CLIENT` is set (sudo and systemd drop it).
   The block queue is bounded, and a source that fails confirmation is not
   re-queued for 30 s.

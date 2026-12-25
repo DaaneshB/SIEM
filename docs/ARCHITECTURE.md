@@ -177,7 +177,7 @@ flowchart TB
     THRESH -->|yes| GUARD{"live interface<br/>and not confirmed?"}
 
     GUARD -->|refuse| STOP["refuses to start<br/><i>a ban on your gateway<br/>cuts this machine off</i>"]
-    GUARD -->|ok| FW["queue the ban<br/>nftables on the VPS"]
+    GUARD -->|ok| FW["queue the ban<br/>in nftables, once the<br/>source is proven real"]
 
     FW --> OUT["Detection Finding<br/>action=Denied<br/>disposition=Blocked"]
     LOGONLY --> OUT2["Detection Finding<br/>action=Observed<br/>disposition=Allowed"]
@@ -341,6 +341,6 @@ that address's counts if it is already there.
 | System map | `soc_core/`, `IPS/`, `CLI_lab/` |
 | Ingest | `soc_core/ingest/`, `soc_core/mappers/`, `soc_core/ocsf/` |
 | Detection | `rules/`, `soc_core/detect/` |
-| Response | `IPS/ipsd/src/decide.rs`, `blocker.rs`, `nft.rs`, `config.rs` |
+| Response | `IPS/ipsd/src/decide.rs`, `blocker.rs`, `conntrack.rs`, `ledger.rs`, `nft.rs`, `config.rs` |
 | Honeypot | built, tested in a container, not yet on a VPS |
 | Store and queries | `soc_core/store/` |

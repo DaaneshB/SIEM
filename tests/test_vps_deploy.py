@@ -51,7 +51,7 @@ def test_ipsd_reads_the_plain_http_on_443():
 
 
 def test_ipsd_blocks_through_its_own_nftables_table():
-    assert re.search(r"^Environment=IPS_FIREWALL=nftables$", SCRIPT, re.M)
+    assert "IPS_FIREWALL" not in SCRIPT, "ipsd has no such choice any more"
     assert re.search(r"install -y [^>]*\bnftables conntrack\b", SCRIPT)
     # A second run must not take that table for a stranger's.
     assert "^table inet ipsd " in SCRIPT

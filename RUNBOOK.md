@@ -542,8 +542,9 @@ On the VPS: `soc-selftest`, `systemctl status cowrie honeypot ipsd`,
 Cowrie and our listener cannot open a connection or fill the system disk even
 if they are taken over. In alert mode `ipsd` cannot send either: it gives up
 the right to raw sockets once its capture is open and makes that one socket
-receive-only. In block mode it has to keep the right for the firewall tools,
-so there a taken-over `ipsd` could still send forged packets.
+receive-only. In block mode it does the same, but has to keep the right to
+change the network for the firewall tools, so there a taken-over `ipsd` could
+still do harm.
 
 ### What is stored about attackers
 
@@ -616,7 +617,7 @@ On the VPS (Linux), live:
 ```bash
 apt install libpcap0.8 nftables conntrack            # build also needs libpcap-dev
 cargo build --release --features live
-sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables \
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert \
   ./target/release/ipsd run --rules ../Configurations/rules.json
 ipsd status                # 0 working, 1 losing packets or blocks, 2 stopped or silent
 ipsd list                  # what it blocked
@@ -625,7 +626,7 @@ ipsd unblock --all         # undo
 
 To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
 (install steps at the top of the file), or the container in
-`IPS/ipsd/Dockerfile`. Both start in alert mode with the nftables backend. Set
+`IPS/ipsd/Dockerfile`. Both start in alert mode. Set
 `IPS_ALLOWED_IPS` to your own address before switching to `IPS_MODE=block`.
 
 ## 7. Read the results
@@ -647,7 +648,7 @@ Where `ipsd` ran in `block` mode:
 ```bash
 ipsd list                      # what it has blocked
 ipsd unblock --all             # remove every block it made
-ipsd unblock --all --dry-run   # print the commands only
+ipsd unblock --all --dry-run   # only say which
 ```
 
 The blocks are read back from the firewall, not from process memory, because
@@ -764,7 +765,6 @@ web-UI commits:
 | `IPS_MODE` | `alert` | `alert` or `block`; refuses anything else |
 | `IPS_INTERFACE` | `lo` | what `ipsd` captures on |
 | `IPS_ALLOWED_IPS` | — | comma-separated; loopback always included |
-| `IPS_FIREWALL` | `ipset` | what `ipsd` blocks with; `nftables` on the VPS |
 | `IPS_EXTRA_PORTS` | — | ports to inspect that no rule names, section 5 |
 | `IPS_CONFIRM_BLOCK` | — | `1` to allow blocking on a live adapter |
 | `LABCTL_ACCESS_LOG` | bundled | point `watch` and the simulator at one path |
