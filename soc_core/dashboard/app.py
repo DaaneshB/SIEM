@@ -500,21 +500,45 @@ def api_overview():
 
 @app.route("/api/attackers")
 def api_attackers():
-    """Who caused an alert, the busiest or the most widely seen first."""
+    """Who caused an alert, the busiest or the most widely seen first.
+
+    `country` is a code that /api/geo gave, of a country or of a kind of
+    address that has none. It is answered with its name,
+    if any address stored is from there.
+    """
     sort = request.args.get("sort") or "sensors"
     if sort not in EventStore.ATTACKER_SORTS:
         raise BadRequest(f"'sort' must be one of {', '.join(EventStore.ATTACKER_SORTS)}")
-    found = _store().attackers(
-        since_ms=_since_ms(), sort=sort,
+    store, since_ms, code = _store(), _since_ms(), request.args.get("country")
+    name = among = None
+    if code:
+        def there(**filters: Any) -> list[str]:
+            return [src_ip for src_ip, *_ in store.source_totals(**filters)
+                    if src_ip and geoip.group_of(src_ip).country_code == code]
+        among = there(since_ms=since_ms, alerts_only=True)
+        # It keeps its name in a time range with none of its addresses.
+        name = next((geoip.group_of(ip).country_name for ip in among or there()), None)
+    found = store.attackers(
+        since_ms=since_ms, sort=sort, among=among,
         limit=_int_arg("limit", 100, minimum=1, maximum=500) or 100)
+    found["country"] = name
     for row in found["attackers"]:
         row["place"] = geoip.place_name(row["src_ip"])
     return jsonify(found)
 
 
+@app.route("/api/activity")
+def api_activity():
+    """One sensor over time, given as `source`: the chart on Honeypot."""
+    source, minutes = request.args.get("source"), _window_minutes()
+    if not source:
+        raise BadRequest("'source' is required")
+    return jsonify(_store().activity(source, minutes * 60 if minutes else None))
+
+
 @app.route("/api/geo")
 def api_geo():
-    """Events per country, for the threat map.
+    """Events and alerts per country, for the map.
 
     Its own route, not part of /api/overview: it reads every distinct source
     address, and Overview asks for the rest more often.

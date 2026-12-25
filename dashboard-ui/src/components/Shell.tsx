@@ -30,10 +30,10 @@ export const VIEWS: ViewDef[] = [
   { id: "events", label: "Events", short: "Events", tab: true, icon: <ShieldAlert size={20} /> },
   { id: "attackers", label: "Attackers", short: "Attackers", tab: true, icon: <Crosshair size={20} /> },
   { id: "attacker", label: "Attacker", within: "attackers", icon: null },
-  { id: "map", label: "Threat map", short: "Map", tab: true, icon: <Globe2 size={20} /> },
-  { id: "matrix", label: "ATT&CK matrix", short: "ATT&CK", icon: <Grid3x3 size={20} /> },
+  { id: "map", label: "Map", short: "Map", tab: true, icon: <Globe2 size={20} /> },
+  { id: "matrix", label: "ATT&CK", short: "ATT&CK", icon: <Grid3x3 size={20} /> },
   { id: "honeypot", label: "Honeypot", short: "Honeypot", icon: <Server size={20} /> },
-  { id: "sensors", label: "Sensor health", short: "Sensors", icon: <HeartPulse size={20} /> },
+  { id: "sensors", label: "Sensors", short: "Sensors", icon: <HeartPulse size={20} /> },
 ];
 
 const MENU = VIEWS.filter((v) => v.short);

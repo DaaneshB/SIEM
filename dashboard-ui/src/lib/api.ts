@@ -73,8 +73,28 @@ export interface OverviewData {
 export interface GeoTotals {
   available: boolean;
   status: string;
-  countries: { code: string; name: string; events: number; alerts: number }[];
-  scopes: { code: string; name: string; events: number; alerts: number }[];
+  /** The most alerts first. */
+  countries: Place[];
+  /** Addresses that have no country, by kind. */
+  scopes: Place[];
+}
+
+export interface Place {
+  /** Of the country, in two letters, or of the kind of address. */
+  code: string;
+  name: string;
+  events: number;
+  alerts: number;
+  high: number;
+}
+
+/** One sensor over time. */
+export interface ActivityData {
+  /** Where the time range began. */
+  since_ms: number;
+  bucket_seconds: number;
+  /** Every bucket of the range, empty ones too. */
+  timeline: (AlertCounts & { bucket_ms: number; events: number })[];
 }
 
 export interface EventRow {
@@ -123,6 +143,8 @@ export interface AttackerList {
   total: number;
   /** Seen by more than one sensor. */
   several: number;
+  /** The name of the country asked for, if any address is from there. */
+  country: string | null;
   attackers: AttackerRow[];
 }
 
@@ -148,7 +170,13 @@ export interface MatrixCell {
   attack_class: string | null;
   n: number;
   alerts: number;
+  high: number;
   max_sev: number;
+}
+
+export interface MatrixData {
+  observed: MatrixCell[];
+  taxonomy: { technique_uid: string; technique_name: string }[];
 }
 
 /** One address, over the time range asked for. */
@@ -271,10 +299,11 @@ export const api = {
   source: (src_ip: string, window?: number) =>
     get<SourceProfile>("/api/source", { src_ip, window }),
   geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
-  attackers: (sort: AttackerSort, window?: number) =>
-    get<AttackerList>("/api/attackers", { sort, window }),
-  attackMatrix: (f: Filters = {}) =>
-    get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix", f),
+  attackers: (sort: AttackerSort, window?: number, country?: string) =>
+    get<AttackerList>("/api/attackers", { sort, window, country }),
+  activity: (source: string, window?: number) =>
+    get<ActivityData>("/api/activity", { source, window }),
+  attackMatrix: (f: Filters = {}) => get<MatrixData>("/api/attack-matrix", f),
   /** `window` limits the counts. Status and times are always the latest. */
   health: (window?: number) =>
     get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health", { window }),

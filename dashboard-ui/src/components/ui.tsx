@@ -1,5 +1,6 @@
 import { ReactNode } from "react";
 import { clsx } from "clsx";
+import { X } from "lucide-react";
 import { EventRow } from "@/lib/api";
 import { SEVERITY, count, severityTone } from "@/lib/format";
 import { useCountUp } from "@/lib/motion";
@@ -114,22 +115,35 @@ const statTone: Record<string, string> = {
  * Instead of a list of pills: a bar uses the width the card already has and
  * makes the proportions readable without a second glance at the numbers.
  */
-export function BarRow({ label, value, max, suffix, tone = "bg-danger" }: {
+export function BarRow({ label, value, high = 0, max, suffix, tone = "bg-danger", href }: {
   label: ReactNode; value: number; max: number; suffix?: ReactNode; tone?: string;
+  /** How much of `value` is High alerts, which is that much in red. */
+  high?: number;
+  /** What a click on any part of the row opens. */
+  href?: string;
 }) {
   const pct = max > 0 && value > 0 ? Math.max(2, Math.round((value / max) * 100)) : 0;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-baseline justify-between gap-3">
-        <span className="text-[13px] truncate max-md:py-2">{label}</span>
+  const row = (
+    <>
+      <span className="flex items-baseline justify-between gap-3">
+        <span className={clsx("text-[13px] truncate max-md:py-2", href && "group-hover:underline")}>{label}</span>
         <span className="text-[13px] font-medium tabular-nums shrink-0">{suffix ?? value}</span>
-      </div>
-      <div className="h-2 rounded-full bg-raised overflow-hidden">
-        <div className={clsx("h-full rounded-full", tone)}
-             style={{ width: `${pct}%` }} />
-      </div>
-    </div>
+      </span>
+      <span className="block h-2 rounded-full bg-raised overflow-hidden">
+        <span className={clsx("flex h-full rounded-full overflow-hidden", tone)} style={{ width: `${pct}%` }}>
+          {high > 0 && <span className="bg-danger min-w-[3px]" style={{ width: `${(100 * high) / value}%` }} />}
+        </span>
+      </span>
+    </>
   );
+  const look = "flex flex-col gap-1.5 rounded-lg";
+  return href ? <a href={href} className={clsx("group", look)}>{row}</a> : <div className={look}>{row}</div>;
+}
+
+/** Above data that is still shown although the last refresh failed. */
+export function Outdated({ error }: { error?: string | null }) {
+  if (!error) return null;
+  return <p role="status" className="mb-4 text-[13px] text-danger">Could not refresh, so this is old: {error}</p>;
 }
 
 export function Table({ head, children }: { head: string[]; children: ReactNode }) {
@@ -142,5 +156,18 @@ export function Table({ head, children }: { head: string[]; children: ReactNode 
         <tbody>{children}</tbody>
       </table>
     </div>
+  );
+}
+
+/** A filter that a link set, to take off again. */
+export function Chip({ name, onRemove, children }: { name: string; onRemove: () => void; children: ReactNode }) {
+  return (
+    <span className="inline-flex items-center rounded-xl bg-accent/20 pl-3 text-[13px] tabular-nums">
+      {children}
+      <button type="button" onClick={onRemove} aria-label={`Remove the filter: ${name}`}
+              className="grid place-items-center w-11 h-11 md:w-9 md:h-9 rounded-xl hover:text-link">
+        <X size={14} />
+      </button>
+    </span>
   );
 }

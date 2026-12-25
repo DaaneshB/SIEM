@@ -1,70 +1,13 @@
-import { api, MatrixCell } from "@/lib/api";
+import { api, MatrixCell, MatrixData } from "@/lib/api";
+import { compact, count, titleOf } from "@/lib/format";
+import { linkTo } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
-import { Card, State } from "@/components/ui";
+import { Card, Outdated, State } from "@/components/ui";
 
-/**
- * ATT&CK coverage, observed only.
- *
- * Deliberately not the full enterprise matrix with everything greyed out:
- * a 14-by-200 grid of empty cells communicates nothing about this estate
- * and invites the reading that unlit cells were checked and found clean.
- * What is shown is what the sensors actually produced, grouped by tactic.
- */
-export function Matrix() {
-  const { data, error, loading } = useRangePoll((window) => api.attackMatrix({ window }), 15000);
-  const cells: MatrixCell[] = Array.isArray(data) ? data : data?.observed ?? [];
-  const byTactic = new Map<string, MatrixCell[]>();
-  for (const cell of cells) {
-    const key = cell.tactic_uid ?? "unmapped";
-    const list = byTactic.get(key) ?? [];
-    list.push(cell);
-    byTactic.set(key, list);
-  }
-  const max = Math.max(1, ...cells.map((c) => c.n));
-
-  return (
-    <State loading={loading && !data} error={error}>
-      <State empty={cells.length === 0}>
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {[...byTactic.entries()].map(([tactic, list]) => (
-            <Card key={tactic} title={TACTICS[tactic] ?? tactic}>
-              <div className="flex flex-col gap-1.5">
-                {list.sort((a, b) => b.n - a.n).map((cell) => (
-                  <div
-                    key={`${cell.technique_uid}-${cell.attack_class}`}
-                    className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
-                    style={{ backgroundColor: `rgb(var(--${cell.alerts > 0 ? "danger" : "accent"}) / ${0.06 + 0.12 * (cell.n / max)})` }}
-                  >
-                    <div className="min-w-0">
-                      <p className="text-[13px] truncate">
-                        {cell.attack_class?.replace(/_/g, " ") ?? "--"}
-                      </p>
-                      <p className="font-mono text-xxs text-faint">
-                        {cell.technique_uid ?? "untagged"}
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-[13px] tabular-nums">{cell.n}</p>
-                      {cell.alerts > 0 && (
-                        <p className="text-xxs text-danger tabular-nums">{cell.alerts} alert</p>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </Card>
-          ))}
-        </div>
-        <p className="text-xxs text-faint mt-4">
-          Observed techniques only. An absent technique means nothing was
-          seen, not that it was ruled out.
-        </p>
-      </State>
-    </State>
-  );
-}
-
-const TACTICS: Record<string, string> = {
+/** As ATT&CK orders them: how an attack goes on. */
+const TACTICS = new Map(Object.entries({
+  TA0043: "Reconnaissance",
+  TA0042: "Resource Development",
   TA0001: "Initial Access",
   TA0002: "Execution",
   TA0003: "Persistence",
@@ -74,9 +17,91 @@ const TACTICS: Record<string, string> = {
   TA0007: "Discovery",
   TA0008: "Lateral Movement",
   TA0009: "Collection",
-  TA0010: "Exfiltration",
   TA0011: "Command and Control",
+  TA0010: "Exfiltration",
   TA0040: "Impact",
-  TA0043: "Reconnaissance",
-  unmapped: "Unmapped",
-};
+}));
+
+/** The fill of the most common one. More, and its text is hard to read. */
+const HOTTEST = 0.6;
+const fill = (part: number) => `rgb(var(--accent) / ${(0.08 + (HOTTEST - 0.08) * part).toFixed(2)})`;
+
+/**
+ * The techniques that were seen, in a column for each tactic.
+ *
+ * Not the whole of ATT&CK with the rest in grey: hundreds of empty cells say
+ * nothing about this network, and look as if somebody had checked them.
+ */
+export function Matrix() {
+  const { data, error, loading } = useRangePoll<MatrixData>((window) => api.attackMatrix({ window }), 15000);
+  const cells = data?.observed ?? [];
+  const most = Math.max(1, ...cells.map((c) => c.n));
+  const names = new Map(data?.taxonomy.map((t) => [t.technique_uid, t.technique_name]));
+  const order = [...TACTICS.keys()];
+  const tactics = [...new Set(cells.map((c) => c.tactic_uid ?? ""))]
+    // One that is not in the list comes last.
+    .sort((a, b) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99));
+
+  return (
+    <State loading={loading && !data} error={cells.length ? null : error} empty={cells.length === 0}>
+      <Outdated error={error} />
+      <Card title="Techniques seen, by tactic" action={
+        <span className="flex items-center gap-2 text-xxs text-muted">
+          Fewer events
+          <span className="w-24 h-2.5 rounded-full" style={{ background: `linear-gradient(90deg, ${fill(0)}, ${fill(1)})` }} />
+          More
+        </span>
+      }>
+        {/* The names share a row, so the columns begin at one height. */}
+        <div className="grid gap-x-3 gap-y-6 md:grid-cols-2 xl:gap-y-2 xl:grid-rows-[auto_1fr] xl:grid-cols-[repeat(var(--tactics),minmax(124px,260px))] xl:overflow-x-auto xl:-m-1 xl:p-1"
+             style={{ "--tactics": tactics.length } as React.CSSProperties}>
+          {tactics.map((tactic) => {
+            const own = cells.filter((c) => (c.tactic_uid ?? "") === tactic);
+            return (
+              <section key={tactic} className="min-w-0 flex flex-col gap-2 xl:grid xl:row-span-2 xl:grid-rows-subgrid">
+                <h3 className="text-[13px] font-semibold">
+                  {TACTICS.get(tactic) ?? "Other tactic"}
+                  <span className="block font-mono font-normal text-xxs text-muted">{tactic || "none given"}</span>
+                </h3>
+                <ul className="grid content-start grid-cols-2 xl:grid-cols-1 gap-2">
+                  {own.map((cell) => (
+                    <li key={`${cell.technique_uid} ${cell.attack_class}`}>
+                      <Cell cell={cell} name={names.get(cell.technique_uid ?? "")} part={Math.sqrt(cell.n / most)} />
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })}
+        </div>
+        <p className="mt-6 text-xxs text-muted">
+          Only what was seen. A technique that is not here was not seen, which does not mean that nobody tried it.
+        </p>
+      </Card>
+    </State>
+  );
+}
+
+function Cell({ cell, name, part }: { cell: MatrixCell; name?: string; part: number }) {
+  const inside = (
+    <>
+      <span className="text-[13px] font-semibold leading-snug break-words">{titleOf(cell.attack_class)}</span>
+      <span className="text-xxs leading-snug break-words">
+        <span className="font-mono">{cell.technique_uid}</span> {name}
+      </span>
+      <span className="mt-auto pt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="text-[20px] font-bold leading-none tabular-nums" title={`${count(cell.n)} events`}>{compact(cell.n)}</span>
+        {cell.alerts > 0 && <span className="text-xxs tabular-nums">{compact(cell.alerts)} {cell.alerts === 1 ? "alert" : "alerts"}</span>}
+        {cell.high > 0 && <span className="pill py-0.5 bg-surface text-danger tabular-nums">{compact(cell.high)} high</span>}
+      </span>
+    </>
+  );
+  const look = { style: { background: fill(part) }, className: "flex flex-col gap-1 h-full min-h-[124px] rounded-xl p-3" };
+  if (!cell.attack_class) return <div {...look}>{inside}</div>;
+  return (
+    <a {...look} href={linkTo("events", { tab: "all", attack_class: cell.attack_class })}
+       className={`${look.className} hover:ring-2 hover:ring-link`}>
+      {inside}
+    </a>
+  );
+}

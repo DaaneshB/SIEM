@@ -1,6 +1,6 @@
 import { ReactNode, useEffect, useId, useRef, useState } from "react";
 import { clsx } from "clsx";
-import { Pause, Play, RefreshCw, SlidersHorizontal, X } from "lucide-react";
+import { Pause, Play, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { addressIn } from "@/lib/address";
 import { api, EventRow, Filters, subscribe } from "@/lib/api";
 import { isBlock, markBlocked, matches, merge } from "@/lib/events";
@@ -9,7 +9,7 @@ import { setParams, useRoute } from "@/lib/route";
 import { sensorLabel } from "@/lib/sensors";
 import { usePoll } from "@/lib/usePoll";
 import { AlertTable } from "@/components/AlertTable";
-import { Card } from "@/components/ui";
+import { Chip, Card } from "@/components/ui";
 
 const PAGE = 100;
 /** The most a live list keeps. A tab left open would grow without end. */
@@ -197,18 +197,6 @@ function AddressFilter({ value }: { value: string }) {
              className={clsx(FIELD, "font-mono")} />
       {wrong && <span id={said} role="alert" className="text-xxs text-danger">Not a whole address, so not applied</span>}
     </div>
-  );
-}
-
-function Chip({ name, onRemove, children }: { name: string; onRemove: () => void; children: ReactNode }) {
-  return (
-    <span className="inline-flex items-center rounded-xl bg-accent/20 pl-3 text-[13px] tabular-nums">
-      {children}
-      <button type="button" onClick={onRemove} aria-label={`Remove the filter: ${name}`}
-              className="grid place-items-center w-11 h-11 md:w-9 md:h-9 rounded-xl hover:text-link">
-        <X size={14} />
-      </button>
-    </span>
   );
 }
 

@@ -115,38 +115,56 @@ const GEO = {
   available: true,
   status: "GeoLite2-Country (sample)",
   countries: [
-    { code: "CN", name: "China", events: 9120, alerts: 1210 },
-    { code: "RU", name: "Russia", events: 6840, alerts: 980 },
-    { code: "US", name: "United States", events: 4310, alerts: 402 },
-    { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
-    { code: "IN", name: "India", events: 2140, alerts: 190 },
-    { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
-    { code: "DE", name: "Germany", events: 1180, alerts: 98 },
-    { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
-    { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
-    { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
-    { code: "FR", name: "France", events: 410, alerts: 24 },
-    { code: "SG", name: "Singapore", events: 300, alerts: 19 },
+    { code: "CN", name: "China", events: 9120, alerts: 1210, high: 134 },
+    { code: "RU", name: "Russia", events: 6840, alerts: 980, high: 108 },
+    { code: "US", name: "United States", events: 4310, alerts: 402, high: 44 },
+    { code: "BR", name: "Brazil", events: 2890, alerts: 221, high: 24 },
+    { code: "IN", name: "India", events: 2140, alerts: 190, high: 21 },
+    { code: "NL", name: "Netherlands", events: 1740, alerts: 142, high: 15 },
+    { code: "DE", name: "Germany", events: 1180, alerts: 98, high: 10 },
+    { code: "VN", name: "Vietnam", events: 960, alerts: 121, high: 13 },
+    { code: "ID", name: "Indonesia", events: 740, alerts: 88, high: 0 },
+    { code: "GB", name: "United Kingdom", events: 520, alerts: 31, high: 0 },
+    { code: "FR", name: "France", events: 410, alerts: 24, high: 0 },
+    { code: "SG", name: "Singapore", events: 300, alerts: 19, high: 0 },
   ],
   scopes: [
-    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 0 },
-    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0 },
-    { code: "private", name: "Private use", events: 1_340, alerts: 0 },
+    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 310, high: 12 },
+    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0, high: 0 },
+    { code: "private", name: "Private use", events: 1_340, alerts: 0, high: 0 },
   ],
 };
 
+GEO.countries.sort((a, b) => b.alerts - a.alerts);
+
+const TECHNIQUES: [string, string, string, string, number, number, number][] = [
+  ["TA0043", "T1595.002", "Active Scanning: Vulnerability Scanning", "scanner", 1740, 1610, 0],
+  ["TA0001", "T1190", "Exploit Public-Facing Application", "sqli", 3310, 902, 610],
+  ["TA0001", "T1190", "Exploit Public-Facing Application", "exploit_public_app", 1140, 310, 310],
+  ["TA0002", "T1059.004", "Command and Scripting Interpreter: Unix Shell", "shell_command", 410, 90, 22],
+  ["TA0002", "T1059.007", "Command and Scripting Interpreter: JavaScript", "xss", 320, 74, 0],
+  ["TA0003", "T1098.004", "Account Manipulation: SSH Authorized Keys", "ssh_key_persistence", 14, 14, 14],
+  ["TA0006", "T1110", "Brute Force", "brute_force", 9120, 1210, 40],
+  ["TA0006", "T1552.001", "Unsecured Credentials: Credentials In Files", "credential_access", 2210, 410, 120],
+  ["TA0007", "T1046", "Network Service Discovery", "network_discovery", 2890, 2120, 0],
+  ["TA0007", "T1083", "File and Directory Discovery", "path_traversal", 880, 240, 240],
+  ["TA0011", "T1105", "Ingress Tool Transfer", "tool_transfer", 38, 38, 38],
+  ["TA0040", "T1496", "Resource Hijacking", "cryptomining", 6, 6, 6],
+];
 const MATRIX = {
-  observed: [
-    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "brute_force", n: 9120, alerts: 1210, max_sev: 4 },
-    { tactic_uid: "TA0006", technique_uid: "T1110", attack_class: "credential_access", n: 2210, alerts: 410, max_sev: 4 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "sql_injection", n: 3310, alerts: 902, max_sev: 5 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "exploit_public_app", n: 1140, alerts: 310, max_sev: 5 },
-    { tactic_uid: "TA0001", technique_uid: "T1190", attack_class: "path_traversal", n: 880, alerts: 240, max_sev: 4 },
-    { tactic_uid: "TA0007", technique_uid: "T1046", attack_class: "network_discovery", n: 2890, alerts: 120, max_sev: 3 },
-    { tactic_uid: "TA0007", technique_uid: "T1595", attack_class: "scanner", n: 1740, alerts: 60, max_sev: 2 },
-    { tactic_uid: "TA0005", technique_uid: "T1027", attack_class: "obfuscation", n: 410, alerts: 90, max_sev: 3 },
-    { tactic_uid: null, technique_uid: null, attack_class: "xss", n: 320, alerts: 74, max_sev: 3 },
-  ],
+  observed: TECHNIQUES.map(([tactic_uid, technique_uid, , attack_class, n, alerts, high]) => ({
+    tactic_uid, technique_uid, attack_class, n, alerts, high, max_sev: high ? 4 : 3 })),
+  taxonomy: TECHNIQUES.map(([, technique_uid, technique_name]) => ({ technique_uid, technique_name })),
+};
+
+/** The honeypot over time. The sums are those of its /api/stats. */
+const ACTIVITY = {
+  since_ms: OVERVIEW.since_ms, bucket_seconds: OVERVIEW.bucket_seconds,
+  timeline: OVERVIEW.timeline.map(({ bucket_ms, high, other, scans }, i) => {
+    const part = { high: Math.floor(high / 2), other: Math.floor(other / 2), scans };
+    return { bucket_ms, ...part,
+             events: part.high + part.other + scans + Math.round(40 + 25 * Math.sin(i / 11)) + ((i * 7) % 9) };
+  }),
 };
 
 const ATTACKERS = IPS.map((ip, i) => {
@@ -188,10 +206,15 @@ export function installMocks(): void {
     if (path.pathname === "/api/stats") {
       const source = path.searchParams.get("source");
       if (source === "honeypot") {
+        const sum = (key: "events" | "high" | "other" | "scans") => ACTIVITY.timeline.reduce((n, b) => n + b[key], 0);
+        const counts = { high: sum("high"), scans: sum("scans"), other: sum("other") };
         return json({
-          ...STATS, total_events: 31_002, total_alerts: 2_104, unique_sources: 1_102,
-          alert_counts: { high: 344, scans: 1_420, other: 340 },
-          by_source: { honeypot: 31_002 },
+          ...STATS, top_ports: STATS.top_ports.map((p) => ({ ...p, events: Math.round(p.events / 5) })),
+          by_attack_class: Object.fromEntries(CLASSES.map((c, i) => [c, 800 - i * 90])),
+          top_sources: STATS.top_sources.map((s) => ({ ...s, events: Math.round(s.events / 4) })),
+          top_paths: STATS.top_paths.map((p) => ({ ...p, requests: Math.round(p.requests / 5), alerts: Math.round(p.alerts / 5) })),
+          total_events: sum("events"), unique_sources: 1_102, alert_counts: counts,
+          total_alerts: counts.high + counts.scans + counts.other, by_source: { honeypot: sum("events") },
         });
       }
       return json(STATS);
@@ -269,13 +292,17 @@ export function installMocks(): void {
         stats: STATS, bucket_seconds: step / 1000, sensors,
       });
     }
+    if (path.pathname === "/api/activity") return json(ACTIVITY);
     if (path.pathname === "/api/attack-matrix") return json(MATRIX);
     if (path.pathname === "/api/attackers") {
       const sort = path.searchParams.get("sort");
       const rank = (a: (typeof ATTACKERS)[number]) =>
         sort === "last" ? a.last_ms : sort === "high" ? a.high : a.sources.length;
+      const country = GEO.countries.find((c) => c.code === path.searchParams.get("country"))?.name ?? null;
+      const found = path.searchParams.has("country") ? ATTACKERS.filter((a) => a.place === country) : ATTACKERS;
       return json({
-        total: ATTACKERS.length, several: 2, attackers: [...ATTACKERS].sort((a, b) => rank(b) - rank(a)),
+        total: found.length, several: found.filter((a) => a.sources.length > 1).length, country,
+        attackers: [...found].sort((a, b) => rank(b) - rank(a)),
       });
     }
     if (path.pathname === "/api/health") return json(HEALTH);

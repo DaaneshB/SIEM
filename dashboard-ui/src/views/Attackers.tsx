@@ -6,7 +6,7 @@ import { linkTo, openView, setParams, useRoute } from "@/lib/route";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
 import { useRangePoll } from "@/lib/usePoll";
 import { Address } from "@/components/Address";
-import { Card, State } from "@/components/ui";
+import { Card, Chip, Outdated, State } from "@/components/ui";
 
 const SORTS: Record<AttackerSort, string> = { sensors: "Sensors", high: "High alerts", last: "Last seen" };
 
@@ -17,14 +17,18 @@ const SORTS: Record<AttackerSort, string> = { sensors: "Sensors", high: "High al
 export function Attackers() {
   const { params, range } = useRoute();
   const sort = (Object.keys(SORTS) as AttackerSort[]).find((s) => s === params.get("sort")) ?? "sensors";
+  const country = params.get("country") ?? undefined;
   const { data, error, loading } = useRangePoll<AttackerList>(
-    (window) => api.attackers(sort, window), 15000, [sort]);
+    (window) => api.attackers(sort, window, country), 15000, [sort, country]);
   const rows = data?.attackers ?? [];
   const by = { sort, onSort: (next: AttackerSort) => setParams({ sort: next === "sensors" ? "" : next }) };
 
   return (
     <Card title={data ? `${count(data.total)} ${data.total === 1 ? "address" : "addresses"}` : "Addresses"} action={
       <div className="flex flex-wrap items-center gap-3">
+        {country && (
+          <Chip name="country" onRemove={() => setParams({ country: "" })}>{data?.country ?? country}</Chip>
+        )}
         {data && data.several > 0 && (
           <span className="text-[13px] text-muted">{count(data.several)} seen by several sensors</span>
         )}
@@ -38,9 +42,7 @@ export function Attackers() {
         </label>
       </div>
     }>
-      {data && error && (
-        <p className="mb-4 text-[13px] text-danger">Could not refresh, so this list is old: {error}</p>
-      )}
+      <Outdated error={error} />
       <div className="overflow-x-auto -mx-5 -mb-5">
         <table className="w-full border-collapse">
           <thead>
@@ -60,7 +62,7 @@ export function Attackers() {
             {rows.length === 0 && (
               <tr>
                 <td colSpan={7}>
-                  <State loading={loading} error={error} empty emptyText={`No address caused an alert ${range.phrase}`}>
+                  <State loading={loading} error={error} empty emptyText={`No address ${country ? "from there " : ""}caused an alert ${range.phrase}`}>
                     {null}
                   </State>
                 </td>

@@ -1,18 +1,15 @@
-import { Dispatch, KeyboardEvent, MouseEvent, ReactNode, SetStateAction, useRef, useState } from "react";
+import { Dispatch, ReactNode, SetStateAction, useState } from "react";
 import { clsx } from "clsx";
 import { TriangleAlert } from "lucide-react";
-import {
-  Area, Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
-} from "recharts";
-import { api, EventRow, GeoTotals, OverviewData, SensorHealth, SourceRow } from "@/lib/api";
-import { openBar } from "@/lib/events";
+import { Bar, BarChart, ResponsiveContainer, Tooltip } from "recharts";
+import { api, EventRow, GeoTotals, OverviewData, SourceRow } from "@/lib/api";
 import { compact, count, dateTimeOf, sinceOf } from "@/lib/format";
-import { movementAllowed, useEntrance } from "@/lib/motion";
 import { linkTo, Range, useRoute } from "@/lib/route";
-import { sensorLabel } from "@/lib/sensors";
+import { isMild, problemOf, sensorLabel } from "@/lib/sensors";
 import { useRangePoll } from "@/lib/usePoll";
 import { Address } from "@/components/Address";
 import { AlertTable } from "@/components/AlertTable";
+import { AttackChart, BucketTip, ChartWithNumbers, KINDS, SeriesNumber, useBars } from "@/components/AttackChart";
 import { BarRow, Card, Count, State } from "@/components/ui";
 
 const NEWEST = 8;
@@ -28,8 +25,8 @@ export function Overview() {
   const newest = useRangePoll<EventRow[]>(
     (window) => api.events({ min_severity: 4, alerts_only: 1, limit: NEWEST, window }), 10000);
   const geo = useRangePoll<GeoTotals>((window) => api.geo({ window }), 30000);
-  const countries = [...(geo.data?.countries ?? [])]
-    .sort((a, b) => b.alerts - a.alerts || b.events - a.events).slice(0, RANKED);
+  const attacking = (geo.data?.countries ?? []).filter((c) => c.alerts > 0);
+  const countries = attacking.slice(0, RANKED);
   // Ranked by the serious alerts, as long as there are any.
   const attackers = (data?.top_sources ?? []).slice(0, RANKED);
   const by = attackers[0]?.high ? "high" : "alerts";
@@ -55,7 +52,8 @@ export function Overview() {
             <p className="text-xxs text-muted -mt-2 mb-3">By {by === "high" ? "high and critical alerts" : "alerts"}</p>
             <div className="flex flex-col gap-3.5">
               {attackers.map((s) => (
-                <BarRow key={s.src_ip} label={<Address ip={s.src_ip} />} value={s[by]}
+                <BarRow key={s.src_ip} label={<span className="font-mono">{s.src_ip}</span>}
+                        href={linkTo("attacker", { src_ip: s.src_ip })} value={s[by]}
                         max={attackers[0][by]} suffix={count(s[by])}
                         tone={by === "high" ? "bg-danger" : "bg-accent"} />
               ))}
@@ -71,13 +69,12 @@ export function Overview() {
                    : undefined}>
             <div className="flex flex-col gap-3.5">
               {countries.map((c) => (
-                <BarRow key={c.code} value={c.alerts} max={countries[0].alerts} suffix={count(c.alerts)}
-                        tone="bg-accent" label={
-                          <a href={linkTo("map", { country: c.code })} className="hover:underline">{c.name}</a>
-                        } />
+                <BarRow key={c.code} label={c.name} href={linkTo("attackers", { country: c.code })}
+                        value={c.alerts} high={c.high} max={countries[0].alerts} suffix={count(c.alerts)}
+                        tone="bg-accent" />
               ))}
             </div>
-            <OfAll shown={countries.length} all={geo.data?.countries.length ?? 0} first="most alerts" />
+            <OfAll shown={countries.length} all={attacking.length} first="most alerts" />
             {geo.data && geo.error && (
               <p className="mt-3 text-xxs text-danger">Could not refresh, so this is old: {geo.error}</p>
             )}
@@ -126,32 +123,6 @@ function More({ href, children }: { href: string; children: ReactNode }) {
   return <a href={href} className="text-[13px] text-link hover:underline max-md:py-3 max-md:-my-3">{children}</a>;
 }
 
-/** What a sensor said about itself, which starts in lower case. */
-function sentence(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-/** What is wrong with a sensor, or null. */
-function problemOf(s: SensorHealth): string | null {
-  const heard = `Last heard from ${sinceOf(s.silent_seconds)}.`;
-  switch (s.status) {
-    case "healthy": return null;
-    case "down": return `is down. ${s.detail ?? heard}`;
-    case "degraded": return `has a problem. ${s.detail ? sentence(s.detail) : heard}`;
-    // The collector knows why. For the others the detail is their last check,
-    // which may well have been good.
-    case "unreachable":
-      return `cannot be reached. ${(s.sensor === "collector" && s.detail) || heard}`;
-    // One that is checked is stale when the checks stop, even if it still talks.
-    case "stale":
-      return s.detail && s.sensor !== "collector" ? "has not been checked lately." : `is silent. ${heard}`;
-    case "quiet": return "works, but has had no traffic for 12 hours.";
-    default: return "has never reported.";
-  }
-}
-
-const MILD: SensorHealth["status"][] = ["degraded", "quiet"];
-
 /** Only there when something is wrong, or when the answer is not known. */
 function SensorProblems() {
   const { data, error } = useRangePoll((window) => api.health(window), 10000);
@@ -160,7 +131,7 @@ function SensorProblems() {
     return problem ? [{ ...s, problem }] : [];
   });
   const none = data?.sensors.length === 0;
-  const mild = !error && !none && ill.every((s) => MILD.includes(s.status));
+  const mild = !error && !none && ill.every(isMild);
   if (!error && !none && ill.length === 0) return null;
   return (
     <section aria-label="Sensor problems" className={clsx("rounded-2xl px-5 py-3.5 flex flex-col gap-2", mild ? "bg-warn/15" : "bg-danger/15")}>
@@ -169,7 +140,7 @@ function SensorProblems() {
       {ill.map((s) => (
         <p key={s.sensor} className="flex items-start gap-3 text-[14px] min-w-0">
           <TriangleAlert size={18} aria-hidden
-                         className={clsx("mt-0.5 shrink-0", MILD.includes(s.status) ? "text-warn" : "text-danger")} />
+                         className={clsx("mt-0.5 shrink-0", isMild(s) ? "text-warn" : "text-danger")} />
           <span className="min-w-0 break-words">
             <a href={linkTo("sensors")} className="font-semibold underline underline-offset-2 max-md:py-2">{sensorLabel(s.sensor)}</a>
             {" "}{s.problem}
@@ -180,160 +151,38 @@ function SensorProblems() {
   );
 }
 
-/** From the axis up: what matters most has the flat baseline. */
-const SERIES = [
-  { key: "high", label: "High and critical", color: "rgb(var(--danger))", swatch: "bg-danger", fill: [0.95, 0.5] },
-  { key: "other", label: "Other alerts", color: "rgb(var(--accent))", swatch: "bg-accent", fill: [0.85, 0.35] },
-  { key: "scans", label: "Routine scans", color: "rgb(var(--scan))", swatch: "bg-scan", fill: [0.45, 0.05] },
-] as const;
-
-type Bucket = OverviewData["timeline"][number];
-type Series = (typeof SERIES)[number];
-/** Names a line that the tooltip leaves out: its area is there already. */
-const EDGE = "edge";
-
-/** The top of one kind's area at bucket `i`. Null away from its alerts. */
-function edge(bars: Bucket[], i: number, kind: number, shown: Series[]): number | null {
-  const { key } = shown[kind];
-  if (![i - 1, i, i + 1].some((at) => bars[at]?.[key] > 0)) return null;
-  return shown.slice(0, kind + 1).reduce((sum, s) => sum + bars[i][s.key], 0);
-}
-
-const NO_HOVER = "(hover: none)";
-
-/**
- * Opens the events of a bar in a chart over time, with the filters that
- * `filtersFor` gives, if any: by a click, or by the arrow keys and Enter. On a
- * touch screen the first tap only shows the numbers, and a second one on the
- * same bar opens it.
- */
-function useBars(data: OverviewData, filtersFor: (bar: Bucket) => Record<string, string> | false) {
-  const at = useRef<number>();
-  const open = (index: number | undefined) => {
-    const bar = index === undefined ? undefined : data.timeline[index];
-    const filters = bar && filtersFor(bar);
-    if (!bar || !filters) return;
-    openBar({ from: bar.bucket_ms, seconds: data.bucket_seconds, last: index === data.timeline.length - 1 },
-            data.since_ms, filters);
-  };
-  type At = { activeTooltipIndex?: number } | null;
-  const [tapped, setTapped] = useState<number>();
-  return {
-    // Stays after a tap. A mouse shows and hides it by itself.
-    tip: { active: tapped === undefined ? undefined : true, isAnimationActive: movementAllowed() },
-    chart: {
-      // The arrow keys. On a touch screen it would move the numbers to the
-      // first bar at every tap.
-      accessibilityLayer: !window.matchMedia(NO_HOVER).matches, className: "cursor-pointer",
-      onMouseMove: (state: At) => { at.current = state?.activeTooltipIndex; },
-      onClick: (state: At) => {
-        const index = state?.activeTooltipIndex;
-        if (tapped === index || !window.matchMedia(NO_HOVER).matches) open(index);
-        else setTapped(index);
-      },
-    },
-    frame: {
-      role: "group",
-      // A press would focus the chart, which moves the numbers to the first bar.
-      onMouseDown: (event: MouseEvent) => event.preventDefault(),
-      onKeyDown: (event: KeyboardEvent) => { if (event.key === "Enter") open(at.current); },
-    },
-  };
-}
-
 /** The chart, and beside it the numbers, which are its legend too. */
 function Attacks({ data, range, hidden, setHidden }: {
   data: OverviewData; range: Range; hidden: string[]; setHidden: Dispatch<SetStateAction<string[]>>;
 }) {
-  const entering = useEntrance();
-  const bars = data.timeline;
-  const shown = SERIES.filter((s) => !hidden.includes(s.key));
-  // A time of day names nothing once the chart covers more than a day, and
-  // over a few days the date alone repeats.
-  const days = (bars.length * data.bucket_seconds) / 86_400;
-  const tick = (ms: number) => new Date(ms).toLocaleString([], {
-    ...(days > 1.5 && { month: "short", day: "numeric" }),
-    ...(days < 10 && { hour: "2-digit", minute: "2-digit", hour12: false }),
-  });
-
-  const { chart, frame, tip } = useBars(data, (bar) => shown.some((s) => bar[s.key] > 0) && {
-    min_severity: "1", ...(hidden.length > 0 && { kinds: shown.map((s) => s.key).join(",") }) });
-
+  const shown = KINDS.filter((s) => !hidden.includes(s.key));
   return (
     <Card hero>
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_230px] gap-x-8 gap-y-5">
-        <div className="min-w-0 order-2 lg:order-1">
-          <h2 className="sr-only lg:not-sr-only lg:mb-4 text-[18px] font-semibold">
-            {range.window ? `Attacks ${range.phrase}` : "All attacks stored"}
-          </h2>
-          <div {...frame} className="h-56 md:h-72 lg:h-80"
-               aria-label={`Alerts ${dateTimeOf(bars[0].bucket_ms)} to now: ${data.counts.high} high or critical, `
-                 + `${data.counts.other} other, ${data.counts.scans} routine scans. `
-                 + "Arrow keys choose a period, Enter opens it."}>
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={bars} margin={{ top: 4, right: 4, bottom: 0, left: -16 }}
-                             {...chart}>
-                <defs>
-                  {SERIES.map((s) => (
-                    <linearGradient key={s.key} id={`fill-${s.key}`} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0" stopColor={s.color} stopOpacity={s.fill[0]} />
-                      <stop offset="1" stopColor={s.color} stopOpacity={s.fill[1]} />
-                    </linearGradient>
-                  ))}
-                </defs>
-                <CartesianGrid vertical={false} stroke="rgb(var(--line))" />
-                <XAxis dataKey="bucket_ms" tickFormatter={tick} minTickGap={36} tickLine={false} axisLine={false}
-                       scale="point" tick={{ fontSize: 12, fill: "rgb(var(--muted))" }} />
-                <YAxis allowDecimals={false} tickFormatter={compact} tickLine={false} axisLine={false}
-                       tick={{ fontSize: 12, fill: "rgb(var(--muted))" }} />
-                <Tooltip cursor={{ stroke: "rgb(var(--muted))" }} {...tip}
-                         content={<BucketTip seconds={data.bucket_seconds} />} />
-                {/* monotoneX: a smooth line that never dips below the counts
-                    it joins, so none of it is under zero. */}
-                {shown.map((s) => (
-                  <Area key={s.key} dataKey={s.key} name={s.label} stackId="alerts" type="monotoneX"
-                        stroke="none" fill={`url(#fill-${s.key})`} color={s.color} activeDot={false}
-                        isAnimationActive={entering} animationDuration={700} />
-                ))}
-                {/* The edges apart from the areas, the most serious last and
-                    so on top, and none where a kind has no alert. As strokes
-                    of the areas, the scans' line covered a spike of red. */}
-                {[...shown].reverse().map((s) => (
-                  <Line key={`${s.key}-edge`} type="monotoneX" stroke={s.color} strokeWidth={2} name={EDGE}
-                        dataKey={(bar: Bucket) => edge(bars, bars.indexOf(bar), shown.indexOf(s), shown)}
-                        dot={bars.length < 3} activeDot={false} isAnimationActive={false} />
-                ))}
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-        <div className="order-1 lg:order-2 grid grid-cols-2 lg:grid-cols-1 gap-x-4 gap-y-4 lg:content-between">
-          {SERIES.map((s, i) => {
-            const off = hidden.includes(s.key);
-            return (
-              <button key={s.key} type="button" aria-pressed={!off} title={`Show or hide in the chart: ${s.label}`}
-                      // The last one stays, or the chart would be empty.
-                      onClick={() => setHidden((old) =>
-                        off ? old.filter((k) => k !== s.key)
-                          : old.length < SERIES.length - 1 ? [...old, s.key] : old)}
-                      className={clsx("text-left rounded-xl min-w-0", i === 0 && "col-span-2 lg:col-span-1")}>
-                <span className="flex items-center gap-2 text-[14px] text-muted">
-                  <span className={clsx("w-2.5 h-2.5 rounded-[3px] shrink-0", off ? "bg-line" : s.swatch)} />
-                  <span className={clsx(off && "line-through")}>{s.label}</span>
-                </span>
-                <span className={clsx("block font-bold tracking-tight leading-tight tabular-nums",
-                                      i === 0 ? "text-[46px] lg:text-[52px]" : "text-[28px]")}>
-                  <Count n={data.counts[s.key]} />
-                </span>
-                <span className="block text-xxs text-muted">{change(data.counts[s.key], data.previous?.[s.key], range)}</span>
-              </button>
-            );
-          })}
-          <p className="col-span-2 lg:col-span-1 text-xxs text-muted">
-            {count(data.counts.events)} events in all, with and without an alert
-          </p>
-        </div>
-      </div>
+      <ChartWithNumbers title={range.window ? `Attacks ${range.phrase}` : "All attacks stored"} chart={
+        <AttackChart data={data} shown={shown}
+                     filtersFor={(bar) => shown.some((s) => bar[s.key] > 0) && {
+                       min_severity: "1", ...(hidden.length > 0 && { kinds: shown.map((s) => s.key).join(",") }) }}
+                     label={`Alerts ${dateTimeOf(data.timeline[0].bucket_ms)} to now: ${data.counts.high} high or critical, `
+                       + `${data.counts.other} other, ${data.counts.scans} routine scans.`} />
+      }>
+        {KINDS.map((s, i) => {
+          const off = hidden.includes(s.key);
+          return (
+            <button key={s.key} type="button" aria-pressed={!off} title={`Show or hide in the chart: ${s.label}`}
+                    // The last one stays, or the chart would be empty.
+                    onClick={() => setHidden((old) =>
+                      off ? old.filter((k) => k !== s.key)
+                        : old.length < KINDS.length - 1 ? [...old, s.key] : old)}
+                    className={clsx("text-left rounded-xl min-w-0", i === 0 && "col-span-2 lg:col-span-1")}>
+              <SeriesNumber series={s} off={off} big={i === 0} n={data.counts[s.key]}
+                            note={change(data.counts[s.key], data.previous?.[s.key], range)} />
+            </button>
+          );
+        })}
+        <p className="col-span-2 lg:col-span-1 text-xxs text-muted">
+          {count(data.counts.events)} events in all, with and without an alert
+        </p>
+      </ChartWithNumbers>
     </Card>
   );
 }
@@ -353,7 +202,7 @@ function Ips({ data, phrase }: { data: OverviewData; phrase: string }) {
         <p className="mt-3 flex items-center gap-2 text-[13px]">
           <TriangleAlert size={16} aria-hidden className="text-danger shrink-0" />
           {count(failed)} {failed === 1 ? "block" : "blocks"} failed.
-          <a href={linkTo("sensors")} className="text-link hover:underline">Sensor health</a>
+          <a href={linkTo("sensors")} className="text-link hover:underline">Sensors</a>
         </p>
       )}
       <p className="text-xxs text-muted mt-3">Blocked counts only what the IPS log confirms.</p>
@@ -386,29 +235,6 @@ function IpsRow({ data, field, filters, label, total, note, color }: {
           </BarChart>
         </ResponsiveContainer>
       </div>
-    </div>
-  );
-}
-
-function BucketTip({ active, payload, seconds }: {
-  active?: boolean; seconds: number;
-  payload?: { name: string; value: number; color: string; payload: { bucket_ms: number } }[];
-}) {
-  if (!active || !payload?.length) return null;
-  const from = payload[0].payload.bucket_ms;
-  const kinds = payload.filter((p) => p.name !== EDGE);
-  const short = (ms: number) => new Date(ms).toLocaleString([], {
-    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-  return (
-    <div className="rounded-xl border border-line bg-surface px-3 py-2 text-xxs shadow-lg">
-      <p className="text-muted mb-1">{short(from)} to {short(from + seconds * 1000)}</p>
-      {kinds.map((p) => (
-        <p key={p.name} className="flex items-center gap-1.5 tabular-nums">
-          <span className="w-2 h-2 rounded-sm" style={{ background: SERIES.find((s) => s.label === p.name)?.color ?? p.color }} />
-          {p.name}<span className="ml-auto pl-3 font-medium">{p.value.toLocaleString()}</span>
-        </p>
-      ))}
-      {kinds.some((p) => p.value > 0) && <p className="text-muted mt-1">{window.matchMedia(NO_HOVER).matches ? "Tap again" : "Click"} to see them</p>}
     </div>
   );
 }

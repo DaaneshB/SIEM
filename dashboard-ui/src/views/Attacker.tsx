@@ -92,9 +92,8 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
                 <div className="flex flex-col gap-3.5">
                   {classes.map(([name, n]) => (
                     <BarRow key={name} value={n} max={classes[0][1]}
-                            suffix={count(n)} tone="bg-accent" label={
-                              <Behind filters={{ src_ip: ip, attack_class: name }}>{titleOf(name)}</Behind>
-                            } />
+                            suffix={count(n)} tone="bg-accent" label={titleOf(name)}
+                            href={linkTo("events", { tab: "all", src_ip: ip, attack_class: name })} />
                   ))}
                 </div>
               </State>

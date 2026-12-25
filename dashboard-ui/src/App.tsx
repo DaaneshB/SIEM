@@ -1,4 +1,5 @@
 import { ComponentType, lazy, Suspense } from "react";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Shell, VIEWS } from "@/components/Shell";
 import { useRoute } from "@/lib/route";
 
@@ -8,7 +9,7 @@ import { useRoute } from "@/lib/route";
 // which have no charts at all.
 const PANES: Record<string, ComponentType> = {
   overview: lazy(() => import("@/views/Overview").then((m) => ({ default: m.Overview }))),
-  map: lazy(() => import("@/views/ThreatMap").then((m) => ({ default: m.ThreatMap }))),
+  map: lazy(() => import("@/views/Map").then((m) => ({ default: m.WorldMap }))),
   events: lazy(() => import("@/views/Events").then((m) => ({ default: m.Events }))),
   matrix: lazy(() => import("@/views/Matrix").then((m) => ({ default: m.Matrix }))),
   attackers: lazy(() => import("@/views/Attackers").then((m) => ({ default: m.Attackers }))),
@@ -24,7 +25,7 @@ export default function App() {
   return (
     <Shell view={view}>
       <Suspense fallback={<p className="text-[13px] text-faint py-10 text-center">Loading view…</p>}>
-        <Pane />
+        <ErrorBoundary key={view}><Pane /></ErrorBoundary>
       </Suspense>
     </Shell>
   );

@@ -48,7 +48,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/overview", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/attackers", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
+    "/api/attack-matrix", "/api/attackers", "/api/geo", "/api/activity?source=ips", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
 
@@ -163,6 +163,25 @@ def test_attackers(client):
     assert high == sorted(high, reverse=True) and found["total"] == len(high)
     assert all(row["place"] for row in found["attackers"])
     assert client.get("/api/attackers?sort=src_ip").status_code == 400
+
+
+def test_activity_covers_every_event_of_one_sensor(client):
+    chart = client.get("/api/activity?source=ips").get_json()["timeline"]
+    stats = client.get("/api/stats?source=ips").get_json()
+    assert sum(bar["events"] for bar in chart) == stats["total_events"] > 0
+    for kind, n in stats["alert_counts"].items():
+        assert sum(bar[kind] for bar in chart) == n
+    assert client.get("/api/activity").status_code == 400
+    # The samples are older than an hour, and the range is in minutes.
+    hour = client.get("/api/activity?source=ips&window=60").get_json()
+    assert hour["bucket_seconds"] == 60
+    assert sum(bar["events"] for bar in hour["timeline"]) == 0
+
+
+def test_every_high_alert_is_in_the_matrix(client):
+    cells = client.get("/api/attack-matrix").get_json()["observed"]
+    high = client.get("/api/stats").get_json()["alert_counts"]["high"]
+    assert sum(cell["high"] for cell in cells) == high > 0
 
 
 def test_address_search(client):
@@ -1462,6 +1481,7 @@ def test_the_map_accounts_for_every_event(client, query):
     rows = geo["countries"] + geo["scopes"]
     assert sum(r["events"] for r in rows) == stats["total_events"]
     assert sum(r["alerts"] for r in rows) == stats["total_alerts"]
+    assert sum(r["high"] for r in rows) == stats["alert_counts"]["high"] > 0
 
 
 def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
@@ -1480,3 +1500,26 @@ def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
     assert [(c["code"], c["name"], c["events"]) for c in geo["countries"]] == [
         ("NL", "Netherlands", events)]
     assert "documentation" in [s["code"] for s in geo["scopes"]]
+
+    # A country opens its attackers, and so does a kind of address with none.
+    everyone = client.get("/api/attackers").get_json()
+    dutch = client.get("/api/attackers?country=NL").get_json()
+    others = client.get("/api/attackers?country=documentation").get_json()
+    assert (dutch["country"], [r["src_ip"] for r in dutch["attackers"]]) == (
+        "Netherlands", ["198.51.100.23"])
+    assert (others["country"], everyone["country"]) == ("Documentation", None)
+    assert dutch["total"] + others["total"] == everyone["total"]
+    assert client.get("/api/attackers?country=ZZ").get_json()["attackers"] == []
+    # The samples are older than an hour. The country keeps its name.
+    hour = client.get("/api/attackers?country=NL&window=60").get_json()
+    assert (hour["country"], hour["attackers"]) == ("Netherlands", [])
+
+
+def test_countries_are_ranked_by_alerts(monkeypatch):
+    from soc_core import geoip
+
+    monkeypatch.setattr(geoip, "locate", lambda address: geoip.Location(
+        *{"192.0.2.1": ("NL", "Netherlands"), "192.0.2.2": ("FR", "France")}[address], mappable=True))
+    ranked = geoip.by_country([("192.0.2.1", 900, 1, 0), ("192.0.2.2", 5, 4, 2)])["countries"]
+    assert [(c["code"], c["events"], c["alerts"], c["high"]) for c in ranked] == [
+        ("FR", 5, 4, 2), ("NL", 900, 1, 0)]

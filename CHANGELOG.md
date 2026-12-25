@@ -79,6 +79,10 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   those that several sensors saw first, sortable, with its last block.
 - A click on a chart opens the events behind it. `/api/events` and the other
   filtered routes take `since_ms`, `until_ms`, `dst_port` and `blocks_only`.
+- The map is a real one, kept in the app: a dot for each country, sized by its
+  alerts, that opens its attackers (`/api/attackers?country=`). `/api/geo` and
+  `/api/attack-matrix` count High alerts apart, as `high`.
+- Honeypot begins with a chart of every connection (`/api/activity?source=`).
 
 ### Changed
 - One Events page replaces Live feed, Detections and Event explorer, and
@@ -97,8 +101,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - Live capture on a computer with Docker is `IPS/tools/watch_lab.py`, which
   needs neither Npcap nor administrator rights (run book, section 5).
 - Overview no longer lists attack classes, severities, events by sensor or
-  requested paths. Attack classes are on the ATT&CK matrix and events by
-  sensor on Sensor health. Paths are on Honeypot, for the honeypot, and on the
+  requested paths. Attack classes are on ATT&CK and events by
+  sensor on Sensors. Paths are on Honeypot, for the honeypot, and on the
   page of each attacker. No page has the severity breakdown any more.
 - The dashboard opens on the last 24 hours, not on everything. Older data,
   the bundled samples included, is under "All time".

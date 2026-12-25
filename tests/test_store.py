@@ -310,12 +310,17 @@ def test_a_filtered_aggregate_never_reads_the_documents(store, filters):
 def test_unfiltered_alert_counts_never_read_the_documents(store):
     statements = []
     store._conn.set_trace_callback(statements.append)
+    store.source_totals()
+    store.attack_matrix()
     store.stats()
     store._conn.set_trace_callback(None)
-    sql, = [s for s in statements if "'scans'" in s]
-    plan = " ".join(row["detail"] for row in
-                    store._conn.execute("EXPLAIN QUERY PLAN " + sql))
-    assert "COVERING INDEX" in plan, plan
+    # Of stats() only the counts by kind.
+    statements = statements[:2] + [s for s in statements if "'scans'" in s]
+    assert len(statements) == 3
+    for sql in statements:
+        plan = " ".join(row["detail"] for row in
+                        store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "COVERING INDEX" in plan, (sql, plan)
 
 
 # ---------------------------------------------------------------------------
@@ -1137,6 +1142,33 @@ def test_attackers_lists_who_caused_an_alert_and_when(store):
 
 def test_attackers_of_an_empty_store(store):
     assert store.attackers()["attackers"] == []
+    assert store.activity("honeypot")["timeline"][0]["events"] == 0
+
+
+def test_attackers_among_some_addresses(store):
+    store.insert_many([_ips_line(1000, "ALERT", f"192.0.2.{n}") for n in range(1, 4)])
+    found = store.attackers(among=["192.0.2.1", "192.0.2.3", "192.0.2.9"])
+    assert found["total"] == 2
+    assert {r["src_ip"] for r in found["attackers"]} == {"192.0.2.1", "192.0.2.3"}
+    assert store.attackers(among=[])["attackers"] == []
+
+
+def test_activity_is_one_sensors_with_its_quiet_hours(store):
+    store.insert_many([
+        _finding("192.0.2.1", "scanner", 3, ago_ms=HOUR + 60_000),   # just outside
+        _finding("192.0.2.1", "scanner", 3, ago_ms=30 * 60_000),
+        _finding("192.0.2.1", "brute_force", 3),
+        _finding("192.0.2.2", "sqli", 4, ago_ms=-HOUR),              # a clock that is ahead
+        _finding("192.0.2.3", "sqli", 4, source="labctl")])
+    found = store.activity("honeypot", 3600, now_ms=NOW)
+    bars = found["timeline"]
+    assert (found["since_ms"], found["bucket_seconds"], len(bars)) == (NOW - HOUR, 60, 61)
+    assert [sum(bar[k] for bar in bars) for k in ("events", "high", "other", "scans")] == [3, 1, 1, 1]
+    assert bars[-1]["high"] == 1
+    # All time begins at the first event of this sensor.
+    everything = store.activity("honeypot", now_ms=NOW)
+    assert everything["since_ms"] == NOW - HOUR - 60_000
+    assert sum(bar["events"] for bar in everything["timeline"]) == 4
 
 
 def test_an_attacker_shows_its_last_confirmed_block(store):
