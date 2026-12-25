@@ -9,16 +9,16 @@
 #
 # Two things are deliberately absent from this file.
 #
-# **The IPS is not containerised.** It is an inline sensor: it reads frames
-# off a host interface in promiscuous mode (CAP_NET_RAW, and Npcap on
-# Windows) and writes firewall rules on the host (CAP_NET_ADMIN plus access
-# to the host's netfilter tables). Putting it in a container means
-# `network_mode: host` and `cap_add: [NET_RAW, NET_ADMIN]`, which is the
-# container sharing the host's network namespace and holding two of the
+# **The IPS is not here.** To protect a host it reads frames off a host
+# interface in promiscuous mode (CAP_NET_RAW) and writes firewall rules on
+# the host (CAP_NET_ADMIN plus access to the host's netfilter tables).
+# Putting it in a container means `network_mode: host` and
+# `cap_add: [NET_RAW, NET_ADMIN]`, which is the container sharing the host's network namespace and holding two of the
 # capabilities that make the host's network namespace worth protecting --
 # the isolation would be a label on a process with the same reach it had
-# before, and it would still not work on Windows, where this is developed.
-# Run it on the host, under the systemd unit, as the RUNBOOK says.
+# before. Run it on the host, under the systemd unit, as the RUNBOOK says.
+# Watching a lab container is another matter: IPS/tools/watch_lab.py runs it
+# in one, sharing that container's network and not the host's.
 #
 # **The honeypot is not containerised either.** It is deployed by
 # `deploy/honeypot-vps.sh` to a disposable remote host, and the pull
@@ -27,7 +27,7 @@
 # A honeypot sharing a host, a volume or a bridge network with the collector
 # that reads it would invert that: an attacker who got out of the honeypot
 # would be on the machine holding the event store. The collector pulls from
-# it over SSH (`soc-ingest pull`), and the `puller` service below does that
+# it over SSH (`soc-ingest collect`), and the `puller` service below does that
 # on an interval. It is the only coupling there should be.
 #
 # Optional services, off by default (profiles):
@@ -41,7 +41,7 @@
 services:
 
   # The collector goes up first, because the sensors push fire-and-forget: an
-  # event sent before the socket is bound is gone, with no error anywhere.
+  # event sent before the socket is bound is not sent again later.
   # `depends_on` below enforces the same order the bring-up scripts do.
   collector:
     build:
@@ -119,6 +119,10 @@ services:
       # starts one (the `proxy` service) on 127.0.0.1:5101.
       SOC_DASHBOARD_TOKEN: ${SOC_DASHBOARD_TOKEN:?set SOC_DASHBOARD_TOKEN -- a dashboard published off loopback refuses to serve without one; see the comment in docker-compose.yml}
       SOC_DASHBOARD_PORT: "5100"
+      # Optional, for the threat map. Not in the image (MaxMind's licence):
+      # docker compose cp GeoLite2-Country.mmdb dashboard:/var/lib/soc/
+      # docker compose restart dashboard
+      SOC_GEOIP_DB: /var/lib/soc/GeoLite2-Country.mmdb
     ports:
       - "127.0.0.1:5100:5100"
     volumes:

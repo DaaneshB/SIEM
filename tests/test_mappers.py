@@ -269,8 +269,8 @@ def test_a_dropped_timestamp_does_not_move_the_bucket_ladder(tmp_path):
 
 
 def test_a_dropped_packet_warning_reaches_the_ops_table():
-    """WARNING was in neither mapper, and it has exactly one producer:
-    the sniffer's packet-queue-full line. So a sensor shedding packets --
+    """WARNING was in neither mapper, and it had exactly one producer:
+    the packet-queue-full line. So a sensor shedding packets --
     inspecting less traffic than arrives -- reported status: healthy."""
     from soc_core.mappers import ops as ops_mapper
 

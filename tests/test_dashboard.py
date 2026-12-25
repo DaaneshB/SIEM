@@ -47,10 +47,15 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 
 ROUTES = [
-    "/", "/api/filters", "/api/stats", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/health", "/api/ops",
+    "/", "/api/filters", "/api/stats", "/api/overview", "/api/events", "/api/correlations",
+    "/api/attack-matrix", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
+
+
+def test_the_overview_window_is_in_minutes(client):
+    view = client.get("/api/overview?window=60").get_json()
+    assert view["bucket_seconds"] == 60 and len(view["timeline"]) == 61
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -613,34 +618,6 @@ def test_counts_render_as_numbers_or_as_a_dash():
         assert "<" not in value and '"' not in value
 
 
-def test_sensor_link_hrefs_are_restricted_to_a_scheme_allowlist():
-    """esc() is the wrong tool for an href.
-
-    `<a href="${esc(url)}">` was the sensor-links markup. HTML-entity
-    escaping leaves `javascript:alert(1)` and `data:text/html,...`
-    completely intact -- the browser decodes the entities and then runs the
-    scheme. Only an allowlist stops that.
-    """
-    hostile = [
-        "javascript:alert(1)",
-        "JaVaScRiPt:alert(1)",
-        "  javascript:alert(1)",
-        "java\nscript:alert(1)",
-        "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
-        "vbscript:msgbox(1)",
-        "file:///etc/passwd",
-        "//evil.example/console",
-        "/\\evil.example/console",
-        HOSTILE,
-    ]
-    got = _eval(f"{json.dumps(hostile)}.map(safeUrl)")
-    for raw, out in zip(hostile, got):
-        assert out == "#", f"safeUrl({raw!r}) returned {out!r}, which still navigates"
-
-    allowed = ["http://127.0.0.1:5000/", "https://soc.example/ips/", "/legacy", "/"]
-    assert _eval(f"{json.dumps(allowed)}.map(safeUrl)") == allowed
-
-
 def test_every_interpolation_site_in_the_page_is_accounted_for():
     """A ratchet over the enumeration, not a substitute for executing it.
 
@@ -675,7 +652,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
             found.append(src[start + 2:k - 1])
             i = k
 
-    safe_calls = ("esc(", "num(", "sevClass(", "safeUrl(", "fmtTime(",
+    safe_calls = ("esc(", "num(", "sevClass(", "fmtTime(", "fmtDateTime(",
                   "timeLabel(", "bucketLabel(", "lagLabel(")
     # Interpolations that are safe for a reason other than escaping: each is
     # a literal chosen by the expression itself, a fragment assembled from
@@ -689,13 +666,11 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
         "feedRows.length",                               # textContent
     }
 
-    # An href is the one context where esc() is not enough, so it is pinned
-    # separately: the site, not just the helper, has to use safeUrl().
+    # An href is the one context where esc() is not enough: it leaves
+    # `javascript:` and `data:` URLs working. The page builds none from data;
+    # one that does needs a scheme allowlist.
     hrefs = re.findall(r'href="\$\{([^}]*)\}"', script)
-    assert hrefs, "no interpolated href found; has the markup moved?"
-    assert all(h.strip().startswith("safeUrl(") for h in hrefs), (
-        f"href interpolated through something other than safeUrl(): {hrefs}. "
-        f"Entity-escaping leaves javascript: and data: URLs working.")
+    assert not hrefs, f"href built from data: {hrefs}"
 
     offenders = []
     queue = interpolations(script)
@@ -711,7 +686,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
         offenders.append(expression)
     assert not offenders, (
         f"interpolated without an escaping helper: {offenders}. Wrap each in "
-        f"esc()/num()/sevClass()/safeUrl(), or add it to allowed_raw with the "
+        f"esc()/num()/sevClass(), or add it to allowed_raw with the "
         f"reason it is safe.")
 
 
@@ -1150,6 +1125,7 @@ def test_metrics_exposes_what_an_operator_alerts_on(client):
         "soc_events_ingested_total",
         "soc_alerts_total",
         "soc_sensor_last_seen_age_seconds",
+        "soc_sensor_up",
         "soc_store_size_bytes",
         "soc_stream_clients",
         "soc_stream_dropped_events_total",
@@ -1170,6 +1146,69 @@ def test_metrics_exposes_what_an_operator_alerts_on(client):
                 in families["soc_sensor_last_seen_age_seconds"]["samples"])
     assert set(ages) == {"ips", "labctl"}, ages
     assert all(age >= 0 for age in ages.values()), ages
+
+
+def test_metrics_and_health_agree_on_when_a_sensor_was_last_seen(client):
+    """The age came from the newest detection alone, so a sensor that worked
+    and had nothing to report looked dead to an alert on this number."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+    from soc_core.store import EventStore
+
+    with EventStore(app_module.DB_PATH) as store:
+        store.insert_ops({
+            "uid": "heartbeat-now", "time_ms": int(time.time() * 1000) - 5_000,
+            "source": "ips", "level": "INFO", "kind": "heartbeat",
+            "src_ip": None, "message": "sniffing", "raw": "",
+        })
+    families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+    ages = {
+        labels["sensor"]: value for labels, value in
+        families["soc_sensor_last_seen_age_seconds"]["samples"]
+    }
+    silent = {s["sensor"]: s["silent_seconds"]
+              for s in client.get("/api/health").get_json()["sensors"]}
+    assert ages["ips"] < 60
+    assert ages.keys() == silent.keys()
+    for sensor, age in ages.items():
+        assert abs(age - silent[sensor]) < 5, sensor
+
+
+def test_metrics_show_a_sensor_the_vps_reports_as_dead(client):
+    """The report itself is fresh, so the age stays low."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+    from soc_core.mappers import vps
+    from soc_core.store import EventStore
+
+    def up():
+        families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+        return {labels["sensor"]: value for labels, value
+                in families["soc_sensor_up"]["samples"]}
+
+    now = int(time.time() * 1000)
+    with EventStore(app_module.DB_PATH) as store:
+        store.insert_ops(vps.record("ips", "INFO", "check", "working", now - 60_000))
+        assert up()["ips"] == 1
+        store.insert_ops(vps.record("ips", "ERROR", "check", "service not running", now))
+    assert up()["ips"] == 0
+
+
+@pytest.mark.parametrize("status, up", [
+    ("healthy", 1), ("quiet", 1), ("degraded", 1),
+    ("down", 0), ("stale", 0), ("unreachable", 0), ("unknown", 0),
+])
+def test_metrics_up_for_every_status(client, monkeypatch, status, up):
+    from soc_core.store import EventStore
+
+    real = EventStore.sensor_health
+    monkeypatch.setattr(EventStore, "sensor_health", lambda self, *a, **kw: [
+        {**entry, "status": status} for entry in real(self, *a, **kw)])
+    families = _parse_exposition(client.get("/metrics").get_data(as_text=True))
+    samples = families["soc_sensor_up"]["samples"]
+    assert samples and {value for _, value in samples} == {up}
 
 
 def test_metrics_uses_no_attacker_controlled_label(client):
@@ -1251,3 +1290,125 @@ def test_metrics_counts_stream_clients_and_dropped_events(
     assert gauge("soc_stream_dropped_events_total") >= 1, (
         "events were skipped to keep the feed current and nothing recorded it")
     assert gauge("soc_stream_clients") == 0
+
+
+# --------------------------------------------------------------------------
+# Totals the charts read
+# --------------------------------------------------------------------------
+
+def _honeypot_events(count: int, port: int = 23) -> list[dict]:
+    """`count` connections, each from its own documentation address."""
+    from soc_core.mappers.honeypot import map_record
+
+    return [map_record({
+        "service": "telnet", "src_ip": f"203.0.113.{i + 1}", "src_port": 40000 + i,
+        "dst_port": port, "time_ms": 1796000000000 + i, "duration_ms": 10,
+        "bytes_received": 0, "bytes_captured": 0, "truncated": False,
+        "payload": "", "payload_hex": "", "credentials": [["root", "x"]],
+        "detail": {"phase": "login"},
+    }) for i in range(count)]
+
+
+def test_unique_sources_and_ports_count_every_event(client):
+    """The honeypot page used the length of `top_sources`, which stops at
+    ten, and counted ports over the newest 200 events."""
+    import soc_core.dashboard.app as app_module
+
+    app_module._store().insert_many(
+        _honeypot_events(230) + _honeypot_events(5, port=445))
+    stats = client.get("/api/stats?source=honeypot").get_json()
+    assert stats["unique_sources"] == 230
+    assert [(p["port"], p["events"]) for p in stats["top_ports"]] == [(23, 230), (445, 5)]
+    assert len(stats["top_sources"]) == 10
+
+
+@pytest.mark.parametrize("query", [
+    "", "source=honeypot", "min_severity=4", "alerts_only=1", "src_ip=203.0.113.1"])
+def test_every_alert_is_counted_as_one_of_three_kinds(client, query):
+    import soc_core.dashboard.app as app_module
+
+    import soc_core.taxonomy as taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    app_module._store().insert_many(_honeypot_events(20) + [
+        build_detection_finding(
+            time_ms=1796000000000, finding_uid=attack, title=attack, severity_id=3,
+            source="honeypot", src_ip="203.0.113.1", attack=taxonomy.BY_UID[attack])
+        for attack in ("scanner", "network_discovery", "xss")])
+    stats = client.get(f"/api/stats?{query}").get_json()
+    alerts = client.get(f"/api/events?limit=500&alerts_only=1&{query}").get_json()
+    high = [a for a in alerts if a["severity_id"] >= 4]
+    scans = [a for a in alerts if a["severity_id"] < 4
+             and a["attack_class"] in ("scanner", "network_discovery")]
+    assert high or scans
+    assert stats["alert_counts"] == {
+        "high": len(high), "scans": len(scans),
+        "other": len(alerts) - len(high) - len(scans)}
+    assert sum(stats["alert_counts"].values()) == stats["total_alerts"]
+
+
+def test_the_time_range_reaches_every_view(client):
+    """The bundled logs are months old, so an hour holds only what is new."""
+    import time
+
+    import soc_core.dashboard.app as app_module
+
+    fresh = _honeypot_events(3)
+    for event in fresh:
+        event["time"] = int(time.time() * 1000) - 60_000
+    app_module._store().insert_many(fresh)
+
+    def get(path):
+        return client.get(path).get_json()
+
+    ten_years = 10 * 525_600
+    assert get("/api/stats?window=60")["total_events"] == 3
+    assert len(get("/api/events?window=60")) == 3
+    assert sum(c["n"] for c in get("/api/attack-matrix?window=60")["observed"]) == 3
+    assert len(get("/api/attack-matrix")["observed"]) > 1
+    assert get("/api/correlations?window=60") == []
+    assert get(f"/api/correlations?window={ten_years}")
+
+    before = {s["sensor"]: s for s in get("/api/health")["sensors"]}
+    for sensor in get("/api/health?window=60")["sensors"]:
+        old = before[sensor["sensor"]]
+        assert sensor["events"] == (3 if sensor["sensor"] == "honeypot" else 0)
+        if sensor["sensor"] != "honeypot":
+            assert old["events"] and not sensor["alerts"] and not sensor["errors"]
+        # The range is about the counts. A dead sensor is dead in every range.
+        for key in ("last_event_ms", "last_ops_ms"):
+            assert sensor[key] == old[key]
+
+
+@pytest.mark.parametrize("path", ["attack-matrix", "correlations", "health"])
+def test_a_bad_time_range_is_refused(client, path):
+    assert client.get(f"/api/{path}?window=soon").status_code == 400
+    assert client.get(f"/api/{path}?window=0").status_code == 400
+
+
+@pytest.mark.parametrize("query", ["", "source=ips", "alerts_only=1"])
+def test_the_map_accounts_for_every_event(client, query):
+    """Addresses with no country are listed beside the map, not dropped."""
+    geo = client.get(f"/api/geo?{query}").get_json()
+    stats = client.get(f"/api/stats?{query}").get_json()
+    rows = geo["countries"] + geo["scopes"]
+    assert sum(r["events"] for r in rows) == stats["total_events"]
+    assert sum(r["alerts"] for r in rows) == stats["total_alerts"]
+
+
+def test_the_map_gets_countries_when_there_is_a_database(client, monkeypatch):
+    """The map asked /api/stats for a `geo` block that no code produced."""
+    from soc_core import geoip
+
+    # Only documentation addresses are allowed in here, and those have no
+    # country, so one of them is given one.
+    real = geoip.locate
+    monkeypatch.setattr(geoip, "locate", lambda address: (
+        geoip.Location("NL", "Netherlands", mappable=True)
+        if address == "198.51.100.23" else real(address)))
+    events = client.get("/api/stats?src_ip=198.51.100.23").get_json()["total_events"]
+    geo = client.get("/api/geo").get_json()
+    assert events > 0
+    assert [(c["code"], c["name"], c["events"]) for c in geo["countries"]] == [
+        ("NL", "Netherlands", events)]
+    assert "documentation" in [s["code"] for s in geo["scopes"]]

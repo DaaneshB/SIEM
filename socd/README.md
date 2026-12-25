@@ -97,7 +97,7 @@ half-understands its rule set looks healthy and protects nothing.
 
 **NDJSON over TCP** — `soc_core/ingest/protocol.py` is the spec,
 `receiver.py` the reference receiver. At-most-once delivery; a collector
-restart costs a measured two messages before delivery resumes. The sensor
+restart costs the reference client a measured two messages. The sensor
 still writes its text log, so only the real-time copy is affected.
 
 ## Things that must not drift from Python

@@ -5,12 +5,12 @@
 #     pip install -r requirements.txt
 #
 # One venv then runs all three test suites (the root, IPS/ and CLI_lab/) and
-# every tool except live packet capture, which also needs Npcap on Windows or
-# libpcap on Linux. socd/ is Rust and uses cargo, not pip.
+# every Python tool. The IPS sensor (IPS/ipsd) and socd/ are Rust and use
+# cargo, not pip.
 #
 # This installs third-party packages only. It does not install the projects
-# themselves, because the IPS ships top-level packages named `tools` and
-# `dashboard` that would shadow this repo's own. Run each project from its
+# themselves, because the IPS ships a top-level package named `tools` that
+# would shadow this repo's own. Run each project from its
 # own folder, or use scripts/setup-venvs.ps1 for the three separate venvs
 # with editable installs and console scripts.
 #
@@ -20,19 +20,15 @@
 
 # --- SIEM (soc-core) --------------------------------------------------------
 pyyaml>=6.0                 # Sigma rules (detect extra); also labctl
-flask>=3.0.0                # dashboards: SIEM, IPS
+flask>=3.0.0                # dashboard
+geoip2>=4                   # threat map (geoip extra); also needs a GeoLite2 file (soc_core/geoip.py)
 gunicorn>=21 ; sys_platform != "win32"   # server extra; the container's WSGI server, Unix only
 
 # --- IPS --------------------------------------------------------------------
-scapy>=2.4.5                # packet capture and parsing
-pyahocorasick>=2.1.0        # required in practice: ~15x faster matching (IPS/REQUIREMENTS.txt)
+scapy>=2.4.5                # its tests and tools write captures with it
 
 # --- Tests and lint ---------------------------------------------------------
 pytest>=8.0                 # CLI_lab needs 8; the others need 7
 ruff>=0.6                   # CLI_lab lint
 setuptools>=68              # the packaging tests skip without these two
 build>=1.0
-
-# --- Optional ---------------------------------------------------------------
-# geoip2                    # country lookup on the dashboard; also needs a
-#                           # GeoLite2 database file (soc_core/geoip.py)

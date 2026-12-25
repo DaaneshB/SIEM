@@ -239,6 +239,10 @@ _CLASSES: tuple[AttackClass, ...] = (
 
 BY_UID: dict[str, AttackClass] = {c.uid: c for c in _CLASSES}
 
+#: Somebody looking for something to attack, not yet attacking it. Nearly every
+#: honeypot connection is one of these, so the dashboard counts them apart.
+ROUTINE_SCANS = frozenset({"scanner", "network_discovery"})
+
 
 # ---------------------------------------------------------------------------
 # Alias tables

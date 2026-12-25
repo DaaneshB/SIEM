@@ -701,6 +701,32 @@ def test_two_targets_with_a_colon_do_not_collide(tmp_path):
     assert state.offset("root@h:/var/log", "rotated/a.ndjson") == 222
 
 
+def test_a_lock_that_windows_is_still_deleting_is_waited_for(tmp_path, monkeypatch):
+    """Windows refuses to create a file that is just being deleted with
+    "permission denied", not "exists". That was read as "no lock is possible
+    here", and the save went on without one and lost another writer's offset."""
+    from soc_core.ingest import pull as pull_mod
+
+    real_open, refused = os.open, []
+
+    def deleting(path, *args, **kwargs):
+        if str(path).endswith(".lock") and len(refused) < 3:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deleting)
+    state = PullState(str(tmp_path / "s.json"))
+    monkeypatch.setattr(pull_mod, "ON_WINDOWS", True)
+    lock = state._acquire_lock()
+    assert lock is not None and len(refused) == 3
+    os.unlink(lock)
+    # Elsewhere it means what it says, and is not waited for.
+    refused.clear()
+    monkeypatch.setattr(pull_mod, "ON_WINDOWS", False)
+    assert state._acquire_lock() is None and len(refused) == 1
+
+
 def test_concurrent_saves_do_not_raise(tmp_path):
     """A fixed `path + ".tmp"` was shared by every writer, so os.replace
     raised FileNotFoundError out of save() -- after the database write, so

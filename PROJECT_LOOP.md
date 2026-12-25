@@ -70,10 +70,11 @@ Agent 3 tests on fake data only. For this project that means:
 
 - **Allowed:** `samples/benign.log`, `samples/access.log`,
   `samples/ips_events.log`, anything from `tools/benign_traffic_generator.py`
-  or either repo's traffic simulator, and throwaway SQLite stores under a
-  scratch directory.
-- **Allowed addresses:** RFC 5737 documentation ranges only — `192.0.2.0/24`,
-  `198.51.100.0/24`, `203.0.113.0/24` — plus `127.0.0.1`.
+  labctl's traffic simulator or the IPS's `demo/traffic.pcap`, and throwaway
+  SQLite stores under a scratch directory.
+- **Allowed addresses:** documentation ranges only — `192.0.2.0/24`,
+  `198.51.100.0/24`, `203.0.113.0/24` (RFC 5737), `2001:db8::/32` (RFC 3849),
+  `3fff::/20` (RFC 9637) — plus `127.0.0.1`, except in a stored capture.
 - **Never:** real capture files, a store carrying traffic from a real network,
   real credentials of any kind, or the user's own `soc_events.db`.
 - **Never:** binding a listener to anything but `127.0.0.1`. The ingest
@@ -106,7 +107,7 @@ python scripts/preflight.py --quick  # authorship, identity, hygiene only
 |---|---|
 | authorship: working tree, full history, commit messages | repo visibility is what you intend |
 | author **and** committer identity on every commit | `git diff --cached --name-only` shows only what you meant |
-| tracked-artefact hygiene (`.db`, keys, stray logs) | the commit message |
+| tracked-artefact hygiene (`.db`, keys, stray logs, captures unless every address is a documentation one) | the commit message |
 | compiled-artefact drift | the merge decision |
 | `pytest`, `soc-sigma validate / test / falsepositives` | |
 

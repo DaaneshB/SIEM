@@ -5,29 +5,28 @@
 #
 #   1. soc-ingest listen      the collector, TCP 5140, writes the event store
 #   2. soc-ingest backfill    the bundled sample logs, so the dashboard has
-#                             history on first load instead of an empty page
+#                             history under "All time" (they are from July)
 #   3. soc-dashboard          HTTP 5100, reads the store
 #   4. labctl watch           CLI_lab's live push -- follows the access log
 #                             and pushes each request to the collector
 #   5. soc-ingest tail        the IPS log -> the store
-#   6. two traffic simulators one per sensor, generating the traffic
+#   6. traffic                ipsd playing a recorded capture, and labctl's
+#                             simulator writing an access log
 #
 # The collector goes first because the sensors push fire-and-forget: start a
 # sensor before the collector is listening and those events are simply gone.
 #
-# Both simulators get the SAME seed on purpose. They draw source addresses
-# from one pool, so some addresses appear on BOTH sensors -- which is what the
-# correlation view exists to find, and with independent seeds it has nothing
-# to show.
+# Most attacks in the capture come from the three addresses that labctl's
+# simulator also uses, so some appear on BOTH sensors -- which is what the
+# correlation view exists to find.
 #
 #   ./scripts/run-stack.sh                    # until Ctrl+C
 #   ./scripts/run-stack.sh --fresh --rate 20
 #   ./scripts/run-stack.sh --no-traffic       # then: labctl up juice-shop
 #
-# Live packet capture is NOT part of this: the IPS sniffer needs root and a
-# live interface, so what runs is its simulator writing the same log format.
-# Everything downstream -- matching, mapping, the store, the dashboard -- is
-# the real path.
+# Live packet capture is NOT part of this: ipsd finds real alerts in recorded
+# packets, and blocks nothing. To watch a real lab target, use --no-traffic
+# and IPS/tools/watch_lab.py.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,7 +40,7 @@ while [ $# -gt 0 ]; do
         --rate) RATE="$2"; shift 2 ;;
         --no-traffic) NO_TRAFFIC=1; shift ;;
         --fresh) FRESH=1; shift ;;
-        -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -50,8 +49,8 @@ done
 #
 # SOC_IPS_LOG_TZ tells the IPS mapper how to read naive timestamps. The
 # BUNDLED SAMPLE logs are written in UTC, so backfilling them needs
-# SOC_IPS_LOG_TZ=UTC -- which is what the README shows. The LIVE log the
-# simulator writes uses naive local time, so it needs the default, 'local'.
+# SOC_IPS_LOG_TZ=UTC -- which is what the README shows. The LIVE log that
+# ipsd writes uses naive local time, so it needs the default, 'local'.
 #
 # Setting UTC globally, as the first version of this script did, applies the
 # sample-log rule to the live log: on a machine at UTC-8 every live event
@@ -59,7 +58,9 @@ done
 # that is receiving traffic right now as "stale". Nothing errors. The
 # dashboard just quietly shows the wrong times.
 #
-# So it is set per command, not for the whole script.
+# So it is set per command, not for the whole script, and one from the
+# caller's shell (the README has you export it) is dropped.
+unset SOC_IPS_LOG_TZ
 export SOC_INGEST_HOST=127.0.0.1
 export SOC_INGEST_PORT=5140
 export SOC_STORE_PATH="$ROOT/soc_events.db"
@@ -67,15 +68,28 @@ export LABCTL_ACCESS_LOG="$ROOT/lab-access.log"
 IPS_LOG="$ROOT/ips_events.log"
 
 SIEM_PY="$ROOT/.venv/bin/python"
-IPS_PY="$ROOT/IPS/.venv/bin/python"
+IPSD="$ROOT/IPS/ipsd/target/release/ipsd"
 LAB_PY="$ROOT/CLI_lab/.venv/bin/python"
-for pair in "root:$SIEM_PY" "IPS:$IPS_PY" "CLI_lab:$LAB_PY"; do
+for pair in "root:$SIEM_PY" "CLI_lab:$LAB_PY"; do
     name="${pair%%:*}"; path="${pair#*:}"
     if [ ! -x "$path" ]; then
         echo "error: no virtual environment for $name. Run ./scripts/setup-venvs.sh first." >&2
         exit 1
     fi
 done
+if [ "$NO_TRAFFIC" = 0 ]; then
+    # Every time, or an old ipsd would play on after a change to its source.
+    # Without a change it takes a second.
+    if command -v cargo >/dev/null 2>&1; then
+        echo "building ipsd (a minute or two the first time)"
+        ( cd "$ROOT/IPS/ipsd" && cargo build --release --locked --quiet \
+            --target-dir target ) || exit 1
+    elif [ ! -x "$IPSD" ]; then
+        echo "error: ipsd is not built, and there is no cargo to build it." >&2
+        echo "  Install Rust from https://rustup.rs, or use --no-traffic." >&2
+        exit 1
+    fi
+fi
 
 if [ "$FRESH" = 1 ]; then
     echo "clearing the event store and sensor logs"
@@ -131,7 +145,7 @@ SOC_IPS_LOG_TZ=UTC "$SIEM_PY" -m soc_core.ingest --db "$SOC_STORE_PATH" \
 echo
 echo "3. dashboard + sensor feeds"
 step 'soc-dashboard' "$SIEM_PY" -m soc_core.dashboard
-( cd "$ROOT/CLI_lab" && "$LAB_PY" -m labctl.cli watch --target juice-shop >/dev/null 2>&1 ) &
+( cd "$ROOT/CLI_lab" && exec "$LAB_PY" -m labctl.cli watch --target juice-shop >/dev/null 2>&1 ) &
 PIDS+=($!); printf '  %-22s pid %s\n' 'labctl watch' "$!"
 # No SOC_IPS_LOG_TZ: the live log is naive local time, which is the default.
 step 'soc-ingest tail (IPS)' "$SIEM_PY" -m soc_core.ingest --db "$SOC_STORE_PATH" \
@@ -141,10 +155,13 @@ sleep 2
 if [ "$NO_TRAFFIC" = 0 ]; then
     echo
     echo "4. traffic"
-    ( cd "$ROOT/IPS" && "$IPS_PY" tools/traffic_simulator.py --rate "$RATE" \
-        --duration "$DURATION" --seed 11 --log-file "$IPS_LOG" >/dev/null 2>&1 ) &
-    PIDS+=($!); printf '  %-22s pid %s\n' 'IPS simulator' "$!"
-    ( cd "$ROOT/CLI_lab" && "$LAB_PY" tools/lab_traffic_simulator.py --rate "$RATE" \
+    LENGTH=()
+    [ "$DURATION" = 0 ] || LENGTH=(--seconds "$DURATION")
+    # exec: the pid to stop is then ipsd's, not a shell's around it.
+    ( cd "$ROOT/IPS" && IPS_LOG_FILE="$IPS_LOG" exec "$IPSD" demo --pcap demo/traffic.pcap \
+        --rate "$RATE" ${LENGTH[@]+"${LENGTH[@]}"} >/dev/null 2>&1 ) &
+    PIDS+=($!); printf '  %-22s pid %s\n' 'ipsd demo' "$!"
+    ( cd "$ROOT/CLI_lab" && exec "$LAB_PY" tools/lab_traffic_simulator.py --rate "$RATE" \
         --duration "$DURATION" --seed 11 --log-file "$LABCTL_ACCESS_LOG" >/dev/null 2>&1 ) &
     PIDS+=($!); printf '  %-22s pid %s\n' 'CLI_lab simulator' "$!"
 fi
@@ -187,7 +204,10 @@ cat <<INFO
 INFO
 if [ "$NO_TRAFFIC" = 1 ]; then
     echo "  No synthetic traffic. For real targets (needs Docker):"
-    echo "    cd CLI_lab && source .venv/bin/activate && labctl up juice-shop"
+    echo "    (cd CLI_lab && .venv/bin/labctl up juice-shop)"
+    echo "    .venv/bin/python IPS/tools/watch_lab.py juice-shop"
+    echo "  and, in another window:"
+    echo "    (cd CLI_lab && .venv/bin/labctl attack juice-shop)"
     echo
 fi
 

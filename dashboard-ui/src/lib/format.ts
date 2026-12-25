@@ -9,7 +9,7 @@ export const SEVERITY: Record<number, { label: string; tone: string }> = {
   6: { label: "Fatal", tone: "critical" },
 };
 
-export const toneClass: Record<string, string> = {
+const toneClass: Record<string, string> = {
   faint: "bg-faint/10 text-faint",
   ok: "bg-ok/10 text-ok",
   warn: "bg-warn/10 text-warn",

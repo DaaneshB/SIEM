@@ -2,9 +2,8 @@
 <!--
   Unified SOC dashboard.
 
-  Single file, no build step, Chart.js vendored -- close to what the
-  IPS's own dashboard uses. Matching it was deliberate: a page a reviewer can
-  read end to end beats one that needs npm install.
+  Single file, no build step, Chart.js vendored. That is deliberate: a page a
+  reviewer can read end to end beats one that needs npm install.
 -->
 <html lang="en">
 <head>
@@ -42,9 +41,6 @@
   h1{font-size:15px;margin:0;letter-spacing:.5px}
   h1 span{color:var(--dim);font-weight:400}
   .conn{margin-left:auto;display:flex;align-items:center;gap:10px;color:var(--dim);font-size:11px}
-  .conn a{color:var(--acc);text-decoration:none;border:1px solid var(--line);
-          border-radius:5px;padding:2px 7px}
-  .conn a:hover{border-color:var(--acc)}
   .lag:not(:empty){color:var(--warn);border:1px solid rgba(210,153,34,.35);
         border-radius:5px;padding:2px 7px}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--bad)}
@@ -153,7 +149,6 @@
     <button id="f-reset">reset</button>
   </div>
   <div class="conn">
-    <span id="sensor-links"></span>
     <!-- How far behind the stream is, as reported by the server. The stream
          delivers a bounded batch per poll; when ingest outruns it the lag
          has to be on screen rather than silent. -->
@@ -304,20 +299,6 @@ const sevClass = v => {
   return Number.isInteger(n) && n >= 1 && n <= 5 ? 'sev-' + n : '';
 };
 
-// A URL for an href. HTML-entity escaping does not stop `javascript:` or
-// `data:` -- those survive esc() intact and still execute on click -- so the
-// scheme is checked against an allowlist and anything else renders as an
-// inert '#'. Backslashes and whitespace are refused outright: browsers
-// normalise `/\host` to `//host`, and a newline inside a scheme is ignored
-// by the URL parser but not by a naive regex.
-const safeUrl = u => {
-  const raw = String(u ?? '').trim();
-  if(/[\\\s]/.test(raw)) return '#';
-  if(/^https?:\/\/[^\s]+$/i.test(raw)) return esc(raw);
-  if(raw === '/' || /^\/[^\/\\]/.test(raw)) return esc(raw);
-  return '#';
-};
-
 // An epoch-millisecond timestamp as an ISO string, or null.
 //
 // Date#toISOString throws RangeError for any time outside +-8.64e15 ms, and
@@ -339,6 +320,7 @@ const isoOf = ms => {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
 
+const fmtDateTime = ms => { const iso = isoOf(ms); return iso === null ? '-' : iso.slice(0,19).replace('T',' '); };
 const fmtTime = ms => { const iso = isoOf(ms); return iso === null ? '-' : iso.slice(11,19); };
 
 // Labels shorten as buckets widen: HH:MM is meaningless on a 1-second bucket
@@ -519,7 +501,7 @@ function drawCorrelations(rows){
     <div class="corr">
       <div><span class="ip">${esc(r.src_ip)}</span>
         ${r.sources.map(s=>`<span class="tag src-${esc(s)}">${esc(s)}</span>`).join(' ')}</div>
-      <div class="meta">${fmtTime(r.first_ms)}&ndash;${fmtTime(r.last_ms)} &middot;
+      <div class="meta">${fmtDateTime(r.first_ms)} &ndash; ${fmtDateTime(r.last_ms)} &middot;
         ${num(r.events)} events &middot; ${num(r.alerts)} alerts &middot;
         ${esc(r.attack_classes.join(', ') || '-')}</div>
     </div>`).join('');
@@ -577,18 +559,6 @@ async function loadFilterOptions(){
     f.sources.map(s => `<option>${esc(s)}</option>`).join('');
   $('#f-attack').innerHTML = '<option value="">all attack classes</option>' +
     f.attack_classes.map(s => `<option>${esc(s)}</option>`).join('');
-
-  // Link out to a sensor's own console, where it has one.
-  //
-  // The href goes through safeUrl(), not esc(): entity-escaping a
-  // `javascript:` or `data:` URL leaves it working. These URLs come from the
-  // server's environment, which is not the same as being trustworthy -- the
-  // environment of a process that also reads attacker-controlled input is
-  // exactly the thing a scheme allowlist is cheap insurance against.
-  const links = f.sensor_dashboards || {};
-  $('#sensor-links').innerHTML = Object.entries(links)
-    .map(([name, url]) => `<a href="${safeUrl(url)}" target="_blank" rel="noopener">${esc(name)} console ↗</a>`)
-    .join(' ');
 }
 
 // ---- drill-down ------------------------------------------------------------

@@ -9,6 +9,11 @@
 export interface Stats {
   total_events: number;
   total_alerts: number;
+  /** Every alert is in one of these. `high` is High and Critical; `scans` is
+   * port and web scans below that. */
+  alert_counts: { high: number; scans: number; other: number };
+  /** Distinct source addresses. `top_sources` is only the first ten. */
+  unique_sources: number;
   first_event_ms: number | null;
   last_event_ms: number | null;
   by_source: Record<string, number>;
@@ -18,8 +23,46 @@ export interface Stats {
   by_class: Record<string, number>;
   top_sources: { src_ip: string; events: number; alerts: number }[];
   top_paths?: { path: string; requests: number; alerts: number }[];
+  top_ports: { port: number; events: number; alerts: number }[];
   bucket_seconds?: number;
   timeline?: { bucket_ms: number; total: number; alerts: number }[];
+}
+
+type AlertCounts = Stats["alert_counts"];
+
+export interface SourceRow {
+  src_ip: string;
+  events: number;
+  alerts: number;
+  high: number;
+  /** Addresses there are in all. The list is only the first ten. */
+  total: number;
+}
+
+export interface OverviewData {
+  counts: AlertCounts & { events: number };
+  /** The period before, equally long. Null if it is not in the store. */
+  previous: AlertCounts | null;
+  ips: {
+    detected: number;
+    /** Only blocks the IPS log confirms. */
+    blocked: number;
+    addresses_blocked: number;
+    failed: number;
+  };
+  bucket_seconds: number;
+  /** Every bucket of the range, empty ones too. */
+  timeline: (AlertCounts & { bucket_ms: number; ips_detected: number; ips_blocked: number })[];
+  top_sources: SourceRow[];
+  /** Null if the store holds nothing older than the range. */
+  new_sources: SourceRow[] | null;
+}
+
+export interface GeoTotals {
+  available: boolean;
+  status: string;
+  countries: { code: string; name: string; events: number; alerts: number }[];
+  scopes: { code: string; name: string; events: number; alerts: number }[];
 }
 
 export interface EventRow {
@@ -65,6 +108,8 @@ export interface SensorHealth {
   errors: number;
   block_failures: number;
   packet_drops?: number;
+  /** What the last check, or the loss, said. */
+  detail?: string | null;
   restarts: number;
 }
 
@@ -75,6 +120,53 @@ export interface MatrixCell {
   n: number;
   alerts: number;
   max_sev: number;
+}
+
+/** One address, over the time range asked for. */
+export interface SourceProfile {
+  src_ip: string;
+  /** Country, or what kind of address it is when it has none. */
+  place: string;
+  /** Over everything stored, not only the time range. */
+  first_ms: number | null;
+  last_ms: number | null;
+  ips: {
+    events: number;
+    last_block_ms: number | null;
+    /** The IPS wanted to block, which may have failed. */
+    last_decision_ms: number | null;
+  };
+  stats: Stats;
+  bucket_seconds: number;
+  sensors: SensorActivity[];
+}
+
+interface Activity {
+  events: number;
+  alerts: number;
+  high: number;
+  blocked: number;
+}
+
+export interface SensorActivity extends Activity {
+  sensor: string;
+  timeline: (Activity & { bucket_ms: number })[];
+}
+
+/** An event in words. Every value is text an attacker may have written. */
+export interface EventSummary {
+  headline: string;
+  facts: { label: string; value: string; address?: string; time_ms?: number }[];
+}
+
+export interface EventRecord {
+  summary: EventSummary;
+  event: {
+    time: number;
+    severity_id: number;
+    metadata: { log_provider?: string };
+    [field: string]: unknown;
+  };
 }
 
 export class ApiError extends Error {
@@ -108,18 +200,29 @@ export type Filters = {
   source?: string;
   attack_class?: string;
   min_severity?: number;
+  alerts_only?: 1;
+  /** Minutes back from now. */
   window?: number;
   src_ip?: string;
 };
 
 export const api = {
   stats: (f: Filters = {}) => get<Stats>("/api/stats", f),
+  overview: (window?: number) => get<OverviewData>("/api/overview", { window }),
   events: (f: Filters & { limit?: number; offset?: number } = {}) =>
     get<EventRow[]>("/api/events", { limit: 100, ...f }),
-  event: (uid: string) => get<Record<string, unknown>>(`/api/event/${encodeURIComponent(uid)}`),
-  correlations: () => get<Correlation[] | { correlations: Correlation[] }>("/api/correlations"),
-  attackMatrix: () => get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix"),
-  health: () => get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health"),
+  event: (uid: string) => get<EventRecord>(`/api/event/${encodeURIComponent(uid)}`, { summary: 1 }),
+  source: (src_ip: string, window?: number) =>
+    get<SourceProfile>("/api/source", { src_ip, window }),
+  geo: (f: Filters = {}) => get<GeoTotals>("/api/geo", f),
+  // Without a window this route answers for 24 hours, so "all" is ten years.
+  correlations: (window = 5_256_000) =>
+    get<Correlation[] | { correlations: Correlation[] }>("/api/correlations", { window }),
+  attackMatrix: (f: Filters = {}) =>
+    get<{ observed: MatrixCell[] } | MatrixCell[]>("/api/attack-matrix", f),
+  /** `window` limits the counts. Status and times are always the latest. */
+  health: (window?: number) =>
+    get<{ sensors: SensorHealth[]; recent_errors: unknown[] }>("/api/health", { window }),
   ops: (f: { limit?: number } = {}) => get<unknown[]>("/api/ops", f),
   filters: () => get<Record<string, string[]>>("/api/filters"),
 };

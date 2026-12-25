@@ -1,5 +1,5 @@
 import { api, MatrixCell } from "@/lib/api";
-import { usePoll } from "@/lib/usePoll";
+import { useRangePoll } from "@/lib/usePoll";
 import { Card, State } from "@/components/ui";
 import { clsx } from "clsx";
 
@@ -12,7 +12,7 @@ import { clsx } from "clsx";
  * What is shown is what the sensors actually produced, grouped by tactic.
  */
 export function Matrix() {
-  const { data, error, loading } = usePoll(() => api.attackMatrix(), 15000);
+  const { data, error, loading } = useRangePoll((window) => api.attackMatrix({ window }), 15000);
   const cells: MatrixCell[] = Array.isArray(data) ? data : data?.observed ?? [];
   const byTactic = new Map<string, MatrixCell[]>();
   for (const cell of cells) {
@@ -26,7 +26,7 @@ export function Matrix() {
   return (
     <State loading={loading && !data} error={error}>
       <State empty={cells.length === 0}>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {[...byTactic.entries()].map(([tactic, list]) => (
             <Card key={tactic} title={TACTICS[tactic] ?? tactic}>
               <div className="flex flex-col gap-1.5">
@@ -81,5 +81,6 @@ const TACTICS: Record<string, string> = {
   TA0010: "Exfiltration",
   TA0011: "Command and Control",
   TA0040: "Impact",
+  TA0043: "Reconnaissance",
   unmapped: "Unmapped",
 };

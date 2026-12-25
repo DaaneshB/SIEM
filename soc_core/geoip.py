@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Iterable, Optional
 
 #: Where to find a GeoLite2 Country or City .mmdb, if you have one.
 GEOIP_DB_ENV = "SOC_GEOIP_DB"
@@ -64,9 +65,11 @@ _SPECIAL = (
     ("224.0.0.0/4", "multicast", "Multicast"),
     ("240.0.0.0/4", "reserved", "Reserved"),
     ("255.255.255.255/32", "broadcast", "Broadcast"),
+    ("::/128", "this-network", "This network"),
     ("::1/128", "loopback", "Loopback"),
     ("fc00::/7", "private", "Unique local address"),
     ("fe80::/10", "link-local", "Link-local"),
+    ("ff00::/8", "multicast", "Multicast"),
     ("2001:db8::/32", "documentation", "Documentation"),
 )
 
@@ -75,6 +78,12 @@ _SPECIAL_NETWORKS = tuple(
 )
 
 UNKNOWN = Location("unknown", "Unknown", mappable=False)
+
+#: One name per scope code, where several ranges share a code.
+_SCOPE_NAMES = {
+    "unknown": "Country not known",
+    **{code: name.split(" (")[0] for _, code, name in reversed(_SPECIAL)},
+}
 
 
 class _Reader:
@@ -87,39 +96,56 @@ class _Reader:
     def __init__(self) -> None:
         self._reader = None
         self._tried = False
+        self._lock = threading.Lock()
         self.path: Optional[str] = None
         self.error: Optional[str] = None
 
     def _open(self):
-        if self._tried:
+        # Locked: the dashboard serves on several threads, and one arriving
+        # while another was still opening the file got None, which `locate`
+        # then cached as "unknown" for good.
+        with self._lock:
+            if not self._tried:
+                self._load()
+                self._tried = True
             return self._reader
-        self._tried = True
+
+    def _load(self) -> None:
         path = os.environ.get(GEOIP_DB_ENV)
         if not path:
             self.error = f"{GEOIP_DB_ENV} is not set"
-            return None
+            return
         if not os.path.exists(path):
             self.error = f"{path} does not exist"
-            return None
+            return
         try:
             import geoip2.database  # noqa: PLC0415
         except ImportError:
             self.error = "geoip2 is not installed (pip install geoip2)"
-            return None
+            return
         try:
-            self._reader = geoip2.database.Reader(path)
+            reader = geoip2.database.Reader(path)
+            kind = reader.metadata().database_type
+            # geoip2 refuses a lookup of the wrong kind on every address,
+            # which looked like a loaded database that knows no country.
+            lookup = (reader.country if "Country" in kind
+                      else reader.city if "City" in kind else None)
+            if lookup is None:
+                reader.close()
+                self.error = f"{path} is a {kind} database, not Country or City"
+                return
+            self._reader = lookup
             self.path = path
         except Exception as exc:  # noqa: BLE001 - a bad file must not be fatal
             self.error = f"could not open {path}: {exc}"
             self._reader = None
-        return self._reader
 
     def country(self, address: str) -> Optional[Location]:
-        reader = self._open()
-        if reader is None:
+        lookup = self._open()
+        if lookup is None:
             return None
         try:
-            response = reader.country(address)
+            response = lookup(address)
         except Exception:  # noqa: BLE001 - AddressNotFound and friends
             return None
         code = (response.country.iso_code or "").upper()
@@ -164,12 +190,53 @@ def locate(address: Optional[str]) -> Location:
     except ValueError:
         return UNKNOWN
 
+    # ::ffff:10.0.0.1 is 10.0.0.1, as a dual-stack socket writes it.
+    parsed = getattr(parsed, "ipv4_mapped", None) or parsed
+
     for network, code, name in _SPECIAL_NETWORKS:
         if parsed.version == network.version and parsed in network:
             return Location(code, name, mappable=False)
 
-    located = _READER.country(address)
+    located = _READER.country(str(parsed))
     return located or UNKNOWN
+
+
+def place_name(address: Optional[str]) -> str:
+    """The country or scope of one address, for a sentence or a label."""
+    place = locate(address)
+    return "Country unknown" if place == UNKNOWN else place.country_name
+
+
+def by_country(totals: Iterable[tuple[Optional[str], int, int]]) -> dict[str, Any]:
+    """Add up (address, events, alerts) rows per country, for the threat map.
+
+    Addresses with no country are grouped by scope and returned beside the
+    countries, never dropped: the two lists add up to everything passed in.
+    """
+    countries: dict[str, dict[str, Any]] = {}
+    scopes: dict[str, dict[str, Any]] = {}
+    for address, events, alerts in totals:
+        if address is None:
+            code, name, group = "no-address", "No address recorded", scopes
+        else:
+            place = locate(address)
+            code, group = place.country_code, countries if place.mappable else scopes
+            # The three documentation ranges are one scope here.
+            name = place.country_name if place.mappable else _SCOPE_NAMES[code]
+        entry = group.setdefault(
+            code, {"code": code, "name": name, "events": 0, "alerts": 0})
+        entry["events"] += events
+        entry["alerts"] += alerts
+
+    def busiest(group: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(group.values(), key=lambda e: (-e["events"], e["code"]))
+
+    return {
+        "available": available(),
+        "status": status(),
+        "countries": busiest(countries),
+        "scopes": busiest(scopes),
+    }
 
 
 def reset() -> None:

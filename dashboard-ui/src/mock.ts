@@ -50,6 +50,8 @@ const EVENTS = rows(240);
 const STATS = {
   total_events: 48_213,
   total_alerts: 3_104,
+  alert_counts: { high: 612, scans: 1_842, other: 650 },
+  unique_sources: 1_274,
   first_event_ms: NOW - 86_400_000,
   last_event_ms: NOW - 12_000,
   by_source: { honeypot: 31_002, ips: 11_890, labctl: 5_321 },
@@ -65,35 +67,70 @@ const STATS = {
   top_paths: PATHS.map((path, i) => ({
     path, requests: 6_100 - i * 1_050, alerts: i * 210,
   })),
+  top_ports: PORTS.map((port, i) => ({
+    port, events: 9_167 - i * 1_600, alerts: 700 - i * 90,
+  })),
   bucket_seconds: 300,
   timeline: Array.from({ length: 48 }, (_, i) => ({
     bucket_ms: NOW - (47 - i) * 300_000,
     total: 420 + Math.round(260 * Math.sin(i / 3.1)) + (i % 5) * 31,
     alerts: 40 + Math.round(26 * Math.sin(i / 2.3)) + (i % 3) * 7,
   })),
-  geo: {
-    available: true,
-    status: "GeoLite2-Country (sample)",
-    countries: [
-      { code: "CN", name: "China", events: 9120, alerts: 1210 },
-      { code: "RU", name: "Russia", events: 6840, alerts: 980 },
-      { code: "US", name: "United States", events: 4310, alerts: 402 },
-      { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
-      { code: "IN", name: "India", events: 2140, alerts: 190 },
-      { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
-      { code: "DE", name: "Germany", events: 1180, alerts: 98 },
-      { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
-      { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
-      { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
-      { code: "FR", name: "France", events: 410, alerts: 24 },
-      { code: "SG", name: "Singapore", events: 300, alerts: 19 },
-    ],
-    scopes: [
-      { code: "documentation", name: "Documentation (RFC 5737)", events: 5_104 },
-      { code: "loopback", name: "Loopback", events: 2_210 },
-      { code: "private", name: "Private use", events: 1_340 },
-    ],
-  },
+};
+
+const OVERVIEW = (() => {
+  const step = 900_000;
+  const timeline = Array.from({ length: 96 }, (_, i) => ({
+    bucket_ms: Math.floor(NOW / step) * step - (95 - i) * step,
+    high: Math.max(0, Math.round(5 + 6 * Math.sin(i / 9) + (i % 7 === 0 ? 9 : 0))),
+    other: 5 + ((i * 5) % 7),
+    scans: Math.round(17 + 9 * Math.sin(i / 14 + 2)) + ((i * 3) % 5),
+    ips_detected: Math.max(0, Math.round(6 + 5 * Math.sin(i / 9)) + (i % 4)),
+    ips_blocked: i % 9 === 0 ? 2 : i % 13 === 0 ? 1 : 0,
+  }));
+  const sum = (key: "high" | "other" | "scans" | "ips_detected" | "ips_blocked") =>
+    timeline.reduce((n, b) => n + b[key], 0);
+  const source = (ip: string, i: number) => ({
+    src_ip: ip, events: 5_200 - i * 540, alerts: 410 - i * 44, high: 92 - i * 11,
+    total: IPS.length,
+  });
+  return {
+    counts: { events: 48_213, high: sum("high"), other: sum("other"), scans: sum("scans") },
+    previous: { high: 498, other: 802, scans: 1_610 },
+    ips: {
+      detected: sum("ips_detected"), blocked: sum("ips_blocked"), addresses_blocked: 17, failed: 2,
+    },
+    bucket_seconds: step / 1000,
+    timeline,
+    top_sources: IPS.map(source),
+    new_sources: [...IPS].reverse().slice(0, 5).map((ip, i) => ({
+      ...source(ip, i), events: 140 - i * 22, alerts: 31 - i * 6, high: 9 - i * 2, total: 5,
+    })),
+  };
+})();
+
+const GEO = {
+  available: true,
+  status: "GeoLite2-Country (sample)",
+  countries: [
+    { code: "CN", name: "China", events: 9120, alerts: 1210 },
+    { code: "RU", name: "Russia", events: 6840, alerts: 980 },
+    { code: "US", name: "United States", events: 4310, alerts: 402 },
+    { code: "BR", name: "Brazil", events: 2890, alerts: 221 },
+    { code: "IN", name: "India", events: 2140, alerts: 190 },
+    { code: "NL", name: "Netherlands", events: 1740, alerts: 142 },
+    { code: "DE", name: "Germany", events: 1180, alerts: 98 },
+    { code: "VN", name: "Vietnam", events: 960, alerts: 121 },
+    { code: "ID", name: "Indonesia", events: 740, alerts: 88 },
+    { code: "GB", name: "United Kingdom", events: 520, alerts: 31 },
+    { code: "FR", name: "France", events: 410, alerts: 24 },
+    { code: "SG", name: "Singapore", events: 300, alerts: 19 },
+  ],
+  scopes: [
+    { code: "documentation", name: "Documentation (RFC 5737)", events: 13_513, alerts: 0 },
+    { code: "loopback", name: "Loopback", events: 2_210, alerts: 0 },
+    { code: "private", name: "Private use", events: 1_340, alerts: 0 },
+  ],
 };
 
 const MATRIX = {
@@ -114,13 +151,12 @@ const CORRELATIONS = [
   { src_ip: "192.0.2.14", sensors: 3, sources: SOURCES, attack_classes: ["brute_force", "scanner", "sql_injection"], events: 4210, alerts: 610, first_ms: NOW - 72_000_000, last_ms: NOW - 40_000 },
   { src_ip: "198.51.100.23", sensors: 2, sources: ["honeypot", "ips"], attack_classes: ["network_discovery", "credential_access"], events: 1890, alerts: 240, first_ms: NOW - 50_000_000, last_ms: NOW - 180_000 },
   { src_ip: "203.0.113.5", sensors: 2, sources: ["ips", "labctl"], attack_classes: ["path_traversal"], events: 740, alerts: 96, first_ms: NOW - 20_000_000, last_ms: NOW - 900_000 },
-  { src_ip: "192.0.2.201", sensors: 1, sources: ["honeypot"], attack_classes: ["scanner"], events: 120, alerts: 4, first_ms: NOW - 9_000_000, last_ms: NOW - 600_000 },
 ];
 
 const HEALTH = {
   sensors: [
     { sensor: "honeypot", status: "healthy", last_event_ms: NOW - 12_000, last_ops_ms: NOW - 30_000, silent_seconds: 12, events: 31_002, alerts: 2_104, errors: 0, block_failures: 0, packet_drops: 0, restarts: 1 },
-    { sensor: "ips", status: "degraded", last_event_ms: NOW - 190_000, last_ops_ms: NOW - 60_000, silent_seconds: 190, events: 11_890, alerts: 890, errors: 3, block_failures: 2, packet_drops: 1_204, restarts: 4 },
+    { sensor: "ips", status: "degraded", last_event_ms: NOW - 190_000, last_ops_ms: NOW - 60_000, silent_seconds: 190, events: 11_890, alerts: 890, errors: 3, block_failures: 2, packet_drops: 1_204, restarts: 4, detail: "dropped 1204 packet(s)" },
     { sensor: "labctl", status: "healthy", last_event_ms: NOW - 45_000, last_ops_ms: NOW - 45_000, silent_seconds: 45, events: 5_321, alerts: 110, errors: 0, block_failures: 0, packet_drops: 0, restarts: 0 },
     { sensor: "socd", status: "stale", last_event_ms: NOW - 9_600_000, last_ops_ms: NOW - 9_600_000, silent_seconds: 9_600, events: 402, alerts: 12, errors: 1, block_failures: 0, packet_drops: 0, restarts: 2 },
   ],
@@ -142,10 +178,16 @@ export function installMocks(): void {
     if (path.pathname === "/api/stats") {
       const source = path.searchParams.get("source");
       if (source === "honeypot") {
-        return json({ ...STATS, total_events: 31_002, total_alerts: 2_104 });
+        return json({
+          ...STATS, total_events: 31_002, total_alerts: 2_104, unique_sources: 1_102,
+          alert_counts: { high: 344, scans: 1_420, other: 340 },
+          by_source: { honeypot: 31_002 },
+        });
       }
       return json(STATS);
     }
+    if (path.pathname === "/api/overview") return json(OVERVIEW);
+    if (path.pathname === "/api/geo") return json(GEO);
     if (path.pathname === "/api/events") {
       const limit = Number(path.searchParams.get("limit") ?? 100);
       const offset = Number(path.searchParams.get("offset") ?? 0);
@@ -153,7 +195,10 @@ export function installMocks(): void {
       const minSeverity = Number(path.searchParams.get("min_severity") ?? 0);
       const attackClass = path.searchParams.get("attack_class");
       const srcIp = path.searchParams.get("src_ip");
+      const minutes = Number(path.searchParams.get("window") ?? 0);
       let list = EVENTS;
+      if (minutes) list = list.filter((r) => r.time_ms >= NOW - minutes * 60_000);
+      if (path.searchParams.get("alerts_only") === "1") list = list.filter((r) => r.is_alert);
       if (source) list = list.filter((r) => r.source === source);
       if (minSeverity) list = list.filter((r) => r.severity_id >= minSeverity);
       if (attackClass) list = list.filter((r) => r.attack_class === attackClass);
@@ -162,7 +207,44 @@ export function installMocks(): void {
     }
     if (path.pathname.startsWith("/api/event/")) {
       const uid = decodeURIComponent(path.pathname.slice("/api/event/".length));
-      return json(EVENTS.find((r) => r.uid === uid) ?? EVENTS[0]);
+      const row = EVENTS.find((r) => r.uid === uid) ?? EVENTS[0];
+      return json({
+        summary: {
+          headline: row.http_path ? "Web request" : row.rule_name ?? row.class_name,
+          facts: [
+            { label: "Attack type", value: row.attack_class },
+            { label: "From", value: "Documentation (TEST-NET-1)", address: row.src_ip },
+            { label: "To", value: `port ${row.dst_port}` },
+            { label: "Rule", value: row.rule_name ?? "None" },
+            { label: "IPS", value: "Last blocked this address", time_ms: NOW - 600_000 },
+          ],
+        },
+        event: { ...row, time: row.time_ms, metadata: { log_provider: row.source } },
+      });
+    }
+    if (path.pathname === "/api/source") {
+      const step = 1_800_000;
+      const sensors = SOURCES.map((sensor, s) => {
+        const timeline = Array.from({ length: 48 }, (_, i) => i)
+          .filter((i) => (i * 7 + s * 5) % 11 < 4 + s)
+          .map((i) => ({
+            bucket_ms: NOW - (47 - i) * step, events: 3 + ((i * (s + 3)) % 17),
+            alerts: i % 3, high: i % 4 === 0 ? 1 : 0,
+            blocked: sensor === "ips" && i % 6 === 0 ? 1 : 0,
+          }));
+        const sum = (key: "events" | "alerts" | "high" | "blocked") =>
+          timeline.reduce((n, b) => n + b[key], 0);
+        return {
+          sensor, timeline, events: sum("events"), alerts: sum("alerts"),
+          high: sum("high"), blocked: sum("blocked"),
+        };
+      });
+      return json({
+        src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
+        first_ms: NOW - 9 * 86_400_000, last_ms: NOW - 12_000,
+        ips: { events: 410, last_block_ms: NOW - 600_000, last_decision_ms: NOW - 600_000 },
+        stats: STATS, bucket_seconds: step / 1000, sensors,
+      });
     }
     if (path.pathname === "/api/attack-matrix") return json(MATRIX);
     if (path.pathname === "/api/correlations") return json(CORRELATIONS);

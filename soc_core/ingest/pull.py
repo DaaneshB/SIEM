@@ -51,6 +51,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
+ON_WINDOWS = os.name == "nt"
+
 DEFAULT_STATE_PATH = os.environ.get(
     "SOC_PULL_STATE", os.path.expanduser("~/.soc-pull-state.json"))
 
@@ -200,11 +202,14 @@ class PullState:
                     # as making a crash unable to wedge later saves.
                     # Fall through to the sleep and the deadline instead.
                     pass
-            except OSError:
-                # An unwritable directory, a read-only filesystem. The save
-                # below will fail for the same reason and report it; do not
-                # turn that into a lock-acquisition error here.
-                return None
+            except OSError as exc:
+                # Windows says "permission denied" for a lock file that its
+                # holder is just deleting: wait, as for one that exists.
+                # Otherwise: an unwritable directory, a read-only filesystem.
+                # The save below will fail for the same reason and report it;
+                # do not turn that into a lock-acquisition error here.
+                if not (ON_WINDOWS and isinstance(exc, PermissionError)):
+                    return None
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.01)

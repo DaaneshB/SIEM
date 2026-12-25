@@ -14,15 +14,15 @@ Two sensors produce evidence. One collector normalises it into a shared
 schema. One store holds it. One dashboard reads it.
 
 The important property is that **the sensors do not depend on the SIEM**.
-Both run standalone, and the IPS has its own dashboard; `soc_core` is an
-optional consumer. That is why the emit path is fire-and-forget and why a dead
-collector cannot stop a sensor from inspecting traffic.
+Both run standalone; `soc_core` is an optional consumer. That is why the emit
+path is fire-and-forget and why a dead collector cannot stop a sensor from
+inspecting traffic.
 
 ```mermaid
 flowchart LR
     subgraph sensors["Sensors — each runs standalone"]
         direction TB
-        IPS["<b>IPS</b><br/>signature IPS<br/>scapy capture, Aho-Corasick"]
+        IPS["<b>IPS</b><br/>signature IPS<br/>libpcap capture, Aho-Corasick"]
         LAB["<b>CLI_lab</b><br/>labctl<br/>Docker vulnerable targets"]
         HP["<b>Honeypot</b><br/>internet-facing VPS"]
     end
@@ -45,7 +45,7 @@ flowchart LR
 
     UI["Dashboard<br/>Flask 5100 + React"]
 
-    IPS -- "push: siem.emit_detection" --> RX
+    IPS -- "push: siem.rs" --> RX
     LAB -- "push: labctl watch" --> RX
     HP  -. "pull over SSH" .-> MAP
     IPS -- "ips_events.log" --> MAP
@@ -139,7 +139,7 @@ flowchart LR
     C -->|"--target labctl"| A2["labctl/generated_signatures.py"]
     C -->|"--target socd"| A3["socd/rulepack.json"]
 
-    A1 --> IPSM["IPS PatternMatcher<br/>Aho-Corasick automaton"]
+    A1 --> IPSM["ipsd matcher<br/>Aho-Corasick automaton"]
     A2 --> LABM["labctl telemetry.classify"]
     A3 --> RSM["socd matcher"]
 
@@ -176,12 +176,12 @@ flowchart TB
     THRESH -->|no| LOGONLY
     THRESH -->|yes| GUARD{"live interface<br/>and not confirmed?"}
 
-    GUARD -->|refuse| STOP["refuses to start<br/><i>a persistent firewall rule<br/>against your gateway<br/>is not recoverable</i>"]
-    GUARD -->|ok| FW["queue firewall rule<br/>netsh / ipset / iptables<br/>(ipsd: its own nftables table)"]
+    GUARD -->|refuse| STOP["refuses to start<br/><i>a ban on your gateway<br/>cuts this machine off</i>"]
+    GUARD -->|ok| FW["queue the ban<br/>in nftables, once the<br/>source is proven real"]
 
     FW --> OUT["Detection Finding<br/>action=Denied<br/>disposition=Blocked"]
     LOGONLY --> OUT2["Detection Finding<br/>action=Observed<br/>disposition=Allowed"]
-    FW --> UNDO["tools/unblock.py --all<br/>or ipsd unblock --all<br/>reads rules back from<br/>the firewall itself"]
+    FW --> UNDO["ipsd unblock --all<br/>reads bans back from<br/>the firewall itself"]
 
     classDef danger fill:#fdeeee,stroke:#c96a6a,color:#5c1a1a
     classDef safe fill:#eef6ee,stroke:#6aa86a,color:#1f3d1f
@@ -252,11 +252,11 @@ GET /products?id=1 UNION SELECT password FROM users HTTP/1.1
 
 ### Hop 2 — the sensor matches it
 
-`IPS/Handling/matcher.py` runs one Aho-Corasick pass over the normalised
-payload against all 95 patterns at once. Keyword `union select` hits, port 80
+`IPS/ipsd/src/matcher.rs` runs one Aho-Corasick pass over the normalised
+payload against all patterns at once. Keyword `union select` hits, port 80
 is in the rule's scope, so it returns the rule and the latency it took.
 
-```python
+```json
 {"name": "SQL Injection (Union Based)", "pattern": "union select", "ports": [80, 3306, 5432, 8080]}
 ```
 
@@ -270,7 +270,7 @@ which is a different fact from one that was.
 
 | | |
 |---|---|
-| **push** | `siem.emit_detection` → NDJSON on TCP 5140 |
+| **push** | `IPS/ipsd/src/siem.rs` → NDJSON on TCP 5140 |
 | **file** | `[ALERT] Detected SQL Injection ...` appended to `ips_events.log` |
 
 Both reach `build_detection_finding` and produce the same document.
@@ -325,10 +325,12 @@ sensor can answer alone, and the reason this project exists:
 ### Hop 8 — the screen
 
 The dashboard reads its aggregates through covering indexes, so those queries
-never touch the 887-byte document they do not need. The one exception is the
-list of most requested paths, which has no index and reads the table. The event appears in the live
+never touch the 887-byte document they do not need. The exceptions are the
+list of most requested paths, which has no index, and the IPS's blocks, which
+only the document can confirm. The event appears in the live
 feed, adds a cell to the ATT&CK matrix under T1190, shades its country on the
-choropleth, and increments the correlation count.
+choropleth, and adds its address to the correlation list, or to
+that address's counts if it is already there.
 
 ---
 
@@ -339,6 +341,6 @@ choropleth, and increments the correlation count.
 | System map | `soc_core/`, `IPS/`, `CLI_lab/` |
 | Ingest | `soc_core/ingest/`, `soc_core/mappers/`, `soc_core/ocsf/` |
 | Detection | `rules/`, `soc_core/detect/` |
-| Response | `IPS/Handling/post_detection.py`, `IPS/Configurations/config.py` |
+| Response | `IPS/ipsd/src/decide.rs`, `blocker.rs`, `conntrack.rs`, `ledger.rs`, `nft.rs`, `config.rs` |
 | Honeypot | built, tested in a container, not yet on a VPS |
 | Store and queries | `soc_core/store/` |

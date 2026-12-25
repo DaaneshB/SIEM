@@ -25,7 +25,7 @@ is told so: IPS_EXTRA_PORTS=443:80. Port
 22 is encrypted after the version line, so only `SSH-` patterns keep it.
 
 One entry per *pattern*, not per rule, because that is what the Aho-Corasick
-automaton consumes -- `PatternMatcher` adds each rule's single pattern as one
+automaton consumes -- `ipsd` adds each rule's single pattern as one
 needle and scopes the hit by `ports`.
 
 **Legacy names are preserved.** Week 1's taxonomy aliases key off the exact

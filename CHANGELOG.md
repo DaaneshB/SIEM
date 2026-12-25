@@ -52,15 +52,49 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   line a minute with their number, with a share for connections whose
   handshake it saw, which forged packets cannot use up. The log stops taking alerts at 512 MB.
 - Sigma rules can set the action of one pattern (`pattern_actions`).
-- `ipsd` can block through a table of its own in nftables
-  (`IPS_FIREWALL=nftables`; the VPS, its service file and its image use it).
-  The allowlist is in the kernel too, a flushed firewall is repaired within
-  10 seconds, bans survive a restart, and an open connection is cut as well.
+- `ipsd` blocks through a table of its own in nftables. The allowlist is in the
+  kernel too, a flushed firewall is repaired within 10 seconds, bans survive a
+  restart, and an open connection is cut as well.
 - `ipsd` follows connections: a keyword cut over two packets or by HTTP chunk
-  sizes is found. `ipsd replay --no-reassembly` looks at single
-  packets, as the Python sensor does.
+  sizes is found.
+
+- One time range for every dashboard page (1 hour, 24 hours, 7 days, 30 days,
+  all), kept in the page address. `/api/attack-matrix`, `/api/correlations`
+  and `/api/health` take `window` in minutes like the other routes.
+- A page for each attacker, opened by a click on any address in the dashboard:
+  country, first and last seen, what the IPS did, attack types, ports, paths,
+  and a timeline with one row for each sensor (`/api/source?src_ip=`).
+- An event opens with a summary in words, above its OCSF record: what
+  happened, from where, which rule matched and what the IPS did.
+- Overview answers what needs attention now (`/api/overview`): sensors in
+  trouble, High and Critical alerts against the period before, one large chart
+  of attacks, what the IPS detected and blocked, the newest serious alerts,
+  addresses never seen before, top attackers and top countries.
+- `/api/stats` returns `alert_counts`: High and Critical, routine scans, and
+  the rest, as three numbers that add up to `total_alerts`.
 
 ### Changed
+- `run-stack` plays recorded traffic through `ipsd`, so its IPS alerts are real
+  detections. It needs Rust instead of the IPS's Python environment, and the
+  demo adds no blocks any more.
+- The contract test asks the IPS itself (`ipsd match`) which rules match, not
+  the IPS's Python matcher.
+- Live capture on a computer with Docker is `IPS/tools/watch_lab.py`, which
+  needs neither Npcap nor administrator rights (run book, section 5).
+- Overview no longer lists attack classes, severities, events by sensor or
+  requested paths. Attack classes are on the ATT&CK matrix and events by
+  sensor on Sensor health. Paths are on Honeypot, for the honeypot, and on the
+  page of each attacker. No page has the severity breakdown any more.
+- The dashboard opens on the last 24 hours, not on everything. Older data,
+  the bundled samples included, is under "All time".
+- Correlation, on the page and in `soc-ingest correlate`, gives one row for
+  each address instead of one for each minute it was seen in. Findings written
+  by the threshold rules no longer count as a second sensor.
+- Stats for one sensor take 1.8 s at 500,000 events, was 8 s, and 0.06 s for
+  the last 24 hours. Stats over everything take about 0.1 s longer. The new
+  index costs ingest about 10% and 5% more disk. It is built when an existing
+  store is first opened, a second for 500,000 events, and nothing can be
+  stored meanwhile: with many millions, stop the collector first.
 - IPS rules are no longer compiled for 443, 636 and 8443, and on 22 only the
   SSH banner rules remain. `'--`, `|id` and `;id` alert and never block. The
   honeypot's 443 is plain HTTP, so the deploy script adds it back there with
@@ -70,7 +104,7 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   `CAP_NET_ADMIN` by default. Add it to both capability lines, or ipsd refuses
   to start and systemd retries every 5 seconds; `journalctl -u ipsd` says why
   (the VPS deploy script does it). It also uses nftables now: install
-  `nftables` and `conntrack`, or set `IPS_FIREWALL=ipset` in your override.
+  `nftables` and `conntrack`, and remove `IPS_FIREWALL` from your override.
 - `ipsd` writes `BLOCK` only after the firewall accepted the block. One that
   failed is an error with the reason, and the source's next hit after 2
   seconds tries again.
@@ -87,8 +121,8 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   only logs one.
 - IPS: `IPS_BLOCK_TIMEOUT` is at most 2147483 (24 days), and an allowlist
   entry such as `::ffff:192.0.2.9` covers the IPv4 address it names.
-- `ipsd list` and `ipsd unblock --all` do what they can when one firewall tool
-  fails, name it, and exit with 1.
+- `ipsd list` and `ipsd unblock --all` exit with 2 when the firewall cannot be
+  read, and never take that for "nothing blocked".
 - A sensor that dropped packets or failed to block is `degraded` for a day,
   not for as long as the record is kept, and the detail says what it lost.
 - IPS: one worker by default (was 2). An unknown rule action or a bad
@@ -109,6 +143,18 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   often send the password in that field.
 
 ### Fixed
+- Sensor health listed the threshold rules as a sensor, which was "stale"
+  whenever nothing breached them. It also named only the newest loss of a
+  sensor, so a failed block hid dropped packets.
+- The dashboard's threat map never drew anything: it read a `geo` block that
+  no route sent. It now reads `/api/geo`. The image has the `geoip` extra.
+- The honeypot page's "Unique sources" stopped at 10, and its ports were
+  counted over the newest 200 events only.
+- Detections could miss alerts: it took the newest 200 events and hid the ones
+  that were not alerts. Correlation always said 0 single-sensor sources were
+  hidden. The live feed could lose an event that arrived while it loaded. A
+  filter change could show the old filter's rows under the new one.
+- The dashboard is usable on a phone: the list of views is behind a button.
 - `ipsd` kept running when a worker, blocker or SIEM thread died. It now stops
   with exit code 3 and is restarted.
 - `ipsd` did not see VLAN-tagged frames or IPv6 packets with extension
@@ -117,6 +163,27 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - A second run of the deploy script stopped at the port 22 check.
 - An attack lasting over a day was a new threshold finding on every run.
 - Two honeypot connections in one millisecond were stored as one.
+- `socd` skipped the decoding of a whole request when one byte of it was not
+  UTF-8, so a `%ff` hid any encoded attack from it.
+- `/metrics` took a sensor's age from its last detection alone, so a quiet
+  sensor that worked looked dead. It now uses the same time as `/api/health`,
+  and `soc_sensor_up` says whether that calls the sensor alive.
+- IPS, both sensors: the first detection after the collector closed the
+  connection was lost, and `ipsd` counted it as sent. They now look for the
+  close first, wait up to a second before they connect again, and count what
+  they do not send. The Python sensor also finds a collector that starts after it.
+- The honeypot page named `soc-ingest pull`, which the VPS refuses.
+
+### Removed
+- The Python version of the IPS sensor and its Flask dashboard. `ipsd`, in Rust,
+  is the only sensor; entries that name "both sensors" are from before.
+  This dashboard no longer links to the other one, `/api/filters` has no
+  `sensor_dashboards`, and `SOC_IPS_DASHBOARD_URL` does nothing. The
+  `ips-sniffer`, `ips-simulate` and `ips-unblock` commands are gone: use
+  `IPS/tools/watch_lab.py`, `ipsd demo` and `ipsd unblock`.
+- Blocking with ipset or iptables. `ipsd` uses nftables only: the setting
+  `IPS_FIREWALL` can go, and any value but `nftables` stops it at the start.
+- `integration/`: old copies of the two sensors and patches against them.
 
 Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
 
@@ -126,9 +193,7 @@ Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.
   used to count, so forged ACKs "from" the operator's address got the
   operator firewalled off the VPS (reproduced in a netns test, now a test).
 - IPS: block mode on a live interface refuses to start without an operator
-  `IPS_ALLOWED_IPS`, or with the uncapped iptables backend. `ipset` is the
-  default backend, and `unblock`/`list` read both backends, so a block made
-  before the change can still be undone. The SSH peer the sensor was started
+  `IPS_ALLOWED_IPS`. The SSH peer the sensor was started
   from is allowlisted when `SSH_CLIENT` is set (sudo and systemd drop it).
   The block queue is bounded, and a source that fails confirmation is not
   re-queued for 30 s.

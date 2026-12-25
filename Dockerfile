@@ -66,7 +66,7 @@ WORKDIR /src
 # record what resolved here and pin it -- `pip freeze` in this stage.
 RUN pip install --no-cache-dir build "setuptools>=68" wheel
 
-COPY pyproject.toml setup.py LICENSE ./
+COPY pyproject.toml setup.py ./
 COPY soc_core ./soc_core
 # setup.py copies these into the wheel as soc_core/rules. Without them the
 # installed mappers found no rules and classified every request as benign.
@@ -90,8 +90,7 @@ FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c9
 #   V=$(python -c "import soc_core.version as v; print(v.__version__)")
 #   docker build -t soc-platform:$V --label org.opencontainers.image.version=$V .
 LABEL org.opencontainers.image.title="soc-platform" \
-      org.opencontainers.image.description="OCSF collector and unified SOC dashboard" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.description="OCSF collector and unified SOC dashboard"
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
@@ -107,7 +106,7 @@ ENV SOC_LOG_LEVEL=INFO SOC_LOG_FORMAT=json
 # /var/lib/soc is created and chowned here: a named volume mounted over an
 # existing directory inherits that directory's ownership on first use, which
 # is what lets an unprivileged process write to it without a chown at boot.
-# openssh-client: `soc-ingest pull` shells out to ssh to fetch the VPS logs.
+# openssh-client: `soc-ingest collect` shells out to ssh to fetch the VPS logs.
 # Without it the `puller` service could not run in this image at all.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client \
@@ -121,10 +120,10 @@ RUN groupadd --system --gid 10001 soc \
 
 # The wheel is mounted, not copied: a COPY would leave it in a layer of the
 # published image forever. Extras: dashboard (Flask), detect (PyYAML, for the
-# rule loader the backtest commands use), server (gunicorn).
+# rule loader the backtest commands use), server (gunicorn), geoip (threat map).
 RUN --mount=type=bind,from=build,source=/dist,target=/dist \
     pip install --no-cache-dir --only-binary=:all: \
-        "$(ls /dist/soc_core-*.whl)[dashboard,detect,server]"
+        "$(ls /dist/soc_core-*.whl)[dashboard,detect,server,geoip]"
 
 USER soc
 WORKDIR /var/lib/soc

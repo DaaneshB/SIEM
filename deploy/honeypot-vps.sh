@@ -430,7 +430,6 @@ Restart=always
 Environment=IPS_INTERFACE=${interface}
 Environment=IPS_MODE=${IPSD_MODE}
 Environment=IPS_CONFIRM_BLOCK=1
-Environment=IPS_FIREWALL=nftables
 Environment=IPS_ALLOWED_IPS=${allow}
 # Our listener speaks plain HTTP on 443, so here the web rules can read it.
 Environment=IPS_EXTRA_PORTS=443:80

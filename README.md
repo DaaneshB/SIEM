@@ -7,8 +7,7 @@ The schema layer that joins two independent security sensors into one SIEM.
 - **[DaaneshB/CLI_lab](https://github.com/DaaneshB/CLI_lab)** — `labctl`, a
   Docker-based vulnerable-target range with HTTP access-log telemetry.
 
-Each already has its own dashboard. Neither can answer the one question that
-matters: *is the traffic my network sensor is alerting on the same traffic my
+Neither can answer the one question that matters: *is the traffic my network sensor is alerting on the same traffic my
 application logs are seeing?*
 
 `soc_core` answers it by normalizing both into
@@ -95,13 +94,12 @@ Then activate the one you want:
 | Project | Activate | Dependencies |
 |---|---|---|
 | soc-platform (root) | `.venv\Scripts\Activate.ps1` | `-e ".[dev,detect,dashboard]"` |
-| `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
+| `IPS/` (its tests and tools) | `cd IPS; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 | `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 
-`.venv/` is gitignored in all three. Two notes worth knowing: the IPS needs
-[Npcap](https://npcap.com) for *live* capture but not for its tests or
-dashboard, which read logs and synthetic traffic; and `socd/` is Rust, so it
-uses `cargo`, not a venv.
+`.venv/` is gitignored in all three. Two notes worth knowing: the IPS sensor
+(`IPS/ipsd`) and `socd/` are Rust, so they use `cargo`, not a venv; and live
+capture on this computer runs in Docker.
 
 ### Quick option: one environment, one file
 
@@ -134,7 +132,8 @@ matcher, the OCSF document and the store, to the pixel on the dashboard.
 
 ## Running the whole thing
 
-Two commands from a clean checkout:
+Two commands from a clean checkout, with [Rust](https://rustup.rs) installed
+(on Windows with the MSVC C++ build tools):
 
 ```powershell
 .\scripts\setup-venvs.ps1        # three virtual environments, once
@@ -153,27 +152,22 @@ Six processes start, in an order that matters:
 | | Process | Role |
 |---|---|---|
 | 1 | `soc-ingest listen` | the collector, TCP 5140, writes the event store |
-| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard opens with history rather than empty |
+| 2 | `soc-ingest backfill` | the bundled sample logs, so the dashboard has history under "All time" |
 | 3 | `soc-dashboard` | HTTP 5100 |
 | 4 | `labctl watch` | CLI_lab's live push: follows the access log, pushes each request to the collector |
 | 5 | `soc-ingest tail` | the IPS log into the store |
-| 6 | two traffic simulators | one per sensor, generating the traffic |
+| 6 | traffic | `ipsd` playing a recorded capture, and labctl's simulator writing an access log |
 
 The collector goes first because the sensors push fire-and-forget: start a
 sensor before the socket is bound and those events are gone, with no error
-anywhere. Both simulators get the same seed deliberately -- they draw source
-addresses from one pool, so some addresses land on **both** sensors, which is
-what the correlation view exists to find.
+anywhere. Most attacks in the capture come from the three addresses that
+labctl's simulator also uses, so some land on **both** sensors, which is what
+the correlation view exists to find.
 
 Useful flags: `-Fresh` / `--fresh` clears the store first, `-Rate` / `--rate`
-sets events per second per sensor, and `-NoTraffic` / `--no-traffic` starts
+sets packets and requests per second, and `-NoTraffic` / `--no-traffic` starts
 just the collector and dashboard so you can drive real Docker targets
-instead:
-
-```powershell
-.\scripts\run-stack.ps1 -NoTraffic
-cd CLI_lab; .\.venv\Scripts\Activate.ps1; labctl up juice-shop
-```
+instead ([section 5 of the run book](RUNBOOK.md)).
 
 Afterwards the store is still there:
 
@@ -183,11 +177,10 @@ Afterwards the store is still there:
 .\.venv\Scripts\python.exe -m soc_core.ingest health
 ```
 
-**What is not exercised:** live packet capture. The IPS sniffer needs
-administrator rights and [Npcap](https://npcap.com), so the stack runs its
-traffic simulator writing the same log format the sniffer writes. Everything
-downstream -- the matcher, the mappers, the store, the dashboard -- is the
-production path.
+**What is not exercised:** live packet capture. `ipsd` finds real alerts in
+recorded packets, and everything after that -- the mappers, the store, the
+dashboard -- is the production path. To watch a real lab target instead, see
+[section 5 of the run book](RUNBOOK.md).
 
 ## Quick start
 
@@ -205,7 +198,7 @@ soc-ingest stats
 soc-ingest health
 soc-ingest correlate
 
-soc-dashboard                       # http://127.0.0.1:5100
+soc-dashboard                       # http://127.0.0.1:5100, choose "All time": the samples are from July
 
 soc-sigma validate                  # structure, ATT&CK tags, taxonomy agreement
 soc-sigma test                      # 12 rules, 56 positive + 52 negative vectors
@@ -217,8 +210,7 @@ soc-sigma thresholds --db soc_events.db          # rate-based rules
 soc-sigma falsepositives --corpus samples/benign.log
 ```
 
-The dashboard runs on **5100**, so it sits alongside the IPS's own dashboard
-(5000) rather than replacing it.
+The dashboard runs on **5100**.
 
 Against your own running systems:
 
@@ -254,9 +246,9 @@ sensors watching the same request.
 $ soc-ingest correlate
 cross-sensor correlations (window=60s)
 
-  198.51.100.23  12:00:03  sensors=ips+labctl  events=10  alerts=10  classes=sqli,scanner
-  203.0.113.77   12:00:31  sensors=ips+labctl  events=4   alerts=4   classes=path_traversal,credential_access
-  203.0.113.9    12:00:44  sensors=ips+labctl  events=3   alerts=2   classes=exploit_public_app
+  198.51.100.23  07-03 12:00:03 to 07-03 12:00:06  sensors=ips+labctl  events=10  alerts=10  classes=sqli,scanner
+  203.0.113.77   07-03 12:00:31 to 07-03 12:00:32  sensors=ips+labctl  events=4   alerts=4   classes=path_traversal,credential_access
+  203.0.113.9    07-03 12:00:44 to 07-03 12:00:44  sensors=ips+labctl  events=3   alerts=3   classes=exploit_public_app
 ```
 
 Three attackers, each independently confirmed by an inline network sensor and
@@ -356,9 +348,8 @@ The load-bearing ones:
 ## Sensor integration
 
 The two sensors live in their own repositories and are **not** vendored here.
-[`integration/`](integration/) carries applyable patches against each, the
-changed files on their own, and [INTEGRATION.md](integration/INTEGRATION.md)
-explaining every change.
+Each carries its own side of the link: `ipsd/src/siem.rs` in IPS,
+`labctl/siem.py` in CLI_lab.
 
 Neither sensor gains a hard dependency on this project:
 `IPS_SIEM_EMIT=0` / `LABCTL_SIEM_EMIT=0` disable the hook, and both suites

@@ -15,14 +15,14 @@ of which can execute in the environment the rest was checked in.
 | | Needed for | Check |
 |---|---|---|
 | Python 3.10+ | everything | `py -3 --version` |
-| Rust (rustup) | `socd` only | `cargo --version` |
-| MSVC C++ build tools | `socd` only — `rusqlite` compiles SQLite from C | `link.exe` on PATH |
-| [Npcap](https://npcap.com) | live packet capture only | installed |
+| [Rust](https://rustup.rs) | `ipsd` (the IPS) and `socd` | `cargo --version` |
+| MSVC C++ build tools | everything in Rust, on Windows | `link.exe` on PATH |
 | Docker Desktop | real lab targets only | `docker ps` |
 | Node 18+ | rebuilding the dashboard UI only | `node --version` |
 
-Nothing except live capture needs Administrator. Nothing except the lab
-targets needs Docker.
+Nothing needs Administrator, except removing firewall rules that the old Python
+IPS left on Windows (section 8).
+Nothing except the lab targets, and the IPS watching them, needs Docker.
 
 **If `cargo` is not recognised:** rustup adds `%USERPROFILE%\.cargo\bin` to
 PATH at install time and an already-open shell keeps the PATH it started
@@ -73,7 +73,8 @@ Use **each project's own** interpreter. Running one project's suite with
 another's venv mostly works by accident and fails confusingly where it
 doesn't.
 
-The 8 skips are the `socd` parity tests, and they stay skipped until step 3.
+Skips that name `socd` or `ipsd` go away once those are built, in steps 3
+and 4.
 
 ## 3. Build `socd` (Rust)
 
@@ -109,17 +110,21 @@ Six processes, in an order that matters:
 | | Process | Role |
 |---|---|---|
 | 1 | `soc-ingest listen` | collector, TCP 5140, writes the event store |
-| 2 | `soc-ingest backfill` | the bundled samples, so the dashboard opens with history |
+| 2 | `soc-ingest backfill` | the bundled samples, so the dashboard has history under "All time" |
 | 3 | `soc-dashboard` | HTTP 5100 |
 | 4 | `labctl watch` | CLI_lab's live push into the collector |
 | 5 | `soc-ingest tail` | the IPS log into the store |
-| 6 | two simulators | one per sensor |
+| 6 | traffic | `ipsd` playing a recorded capture, and labctl's simulator writing an access log |
 
 The collector is first because the sensors push fire-and-forget: anything
-emitted before the socket binds is gone, with no error anywhere. Both
-simulators get the same seed deliberately — they draw source addresses from
-one pool, so some land on **both** sensors, which is what the correlation
-view exists to find.
+emitted before the socket binds is not sent again later. Most attacks in the
+capture come from the three addresses that labctl's simulator also uses, so
+some land on **both** sensors, which is what the correlation view exists to
+find.
+
+The IPS alerts are real detections in recorded packets
+(`IPS/demo/traffic.pcap`). Nothing is blocked, so the demo adds no blocks.
+The script builds `ipsd` first, which needs [Rust](https://rustup.rs).
 
 Step 5 of the script polls the dashboard itself and prints
 `/api/stats -> 200 OK`, or says plainly that it is not listening. All child
@@ -145,7 +150,7 @@ Invoke-WebRequest http://127.0.0.1:5100/api/stats -UseBasicParsing |
 ### If the dashboard will not answer
 
 ```powershell
-Test-Path .\.venv\Scripts\python.exe, .\IPS\.venv\Scripts\python.exe, .\CLI_lab\.venv\Scripts\python.exe
+Test-Path .\.venv\Scripts\python.exe, .\CLI_lab\.venv\Scripts\python.exe
 Test-NetConnection 127.0.0.1 -Port 5100 -InformationLevel Quiet
 .\.venv\Scripts\python.exe -m soc_core.dashboard     # run it alone, read the error
 Get-NetTCPConnection -LocalPort 5100 | Select-Object OwningProcess
@@ -193,19 +198,42 @@ npm run preview:mock  # one self-contained HTML file in ../.preview/
 layout can be reviewed with no collector, no store and no data. The shim is
 gated on a build-time flag and is absent from `npm run build` output.
 
-### The nine views
+### The views
 
 | Group | View | Reads |
 |---|---|---|
-| Monitor | Overview | `/api/stats` |
-| Monitor | Threat map | `/api/stats` (`geo` block) |
+| Monitor | Overview | `/api/overview`, `/api/health`, `/api/geo`, and `/api/events` for the newest alerts |
+| Monitor | Threat map | `/api/geo` |
 | Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
 | Detect | ATT&CK matrix | `/api/attack-matrix` |
-| Detect | Detections | `/api/events` filtered to alerts |
+| Detect | Detections | `/api/events`, `alerts_only=1` |
 | Investigate | Correlation | `/api/correlations` |
-| Investigate | Event explorer | `/api/events`, `/api/event/<uid>`, `/api/filters` |
+| Investigate | Event explorer | `/api/events`, `/api/filters` |
+| (not in the menu) | Attacker: click any address | `/api/source` and `/api/events`, `src_ip=` |
 | Operate | Sensor health | `/api/health` |
 | Operate | Honeypot | `/api/stats` and `/api/events`, `source=honeypot` |
+
+One time range, chosen at the top right, applies to every view: the last hour,
+24 hours (the default), 7 days, 30 days, or all time. It is part of the
+address, as in `#/detections?range=7d`, and so are the filters on Detections
+and the Event explorer, so a reload or a bookmark keeps them.
+The bundled samples are from July 2026: choose **All time** to see them. On
+Sensor health the range limits the counts; status and times are always the
+latest. On the attacker page it limits everything but First seen, Last seen and
+the IPS line, which cover the whole store. A click on an event shows it in
+words first and the OCSF record below (`/api/event/<uid>?summary=1`).
+"Blocked" means the IPS log says so. An IPS that only pushes to the collector
+reports what it decided, before the firewall answers, and is shown as that.
+Every alert is counted once: as High and critical, as a routine scan
+(a port or web scan below High), or as another alert.
+
+Overview is the page to look at every day. Sensors that are silent, down, out
+of reach, quiet or missing traffic are named at the top; once the page has
+loaded and nothing is there, all of them are well. The three alert counts are
+compared with the equally long period before, if the store has it. New
+addresses are the ones with no event before the chosen range. The numbers
+renew every 10 seconds, the countries every 30. Click a name above the chart
+to hide that kind of alert.
 
 The threat map draws nothing without a GeoLite2 database — see
 *Geolocation* below. That is deliberate: an empty map is honest, and
@@ -255,8 +283,8 @@ only the simulator writes, and reports zero however hard the target is
 driven. The dashboard filled up anyway, from the simulator, which is why
 this went unnoticed.
 
-`labctl attack` closes the packet half: real requests over loopback, which
-the IPS captures.
+`labctl attack` closes the packet half: real requests over loopback to the
+target, where the IPS captures them.
 
 ```powershell
 .\.venv\Scripts\labctl.exe attack juice-shop --list       # payloads, send nothing
@@ -275,203 +303,73 @@ a different one — the matcher returns whichever pattern ends earliest, so a
 traversal URL carrying `id_rsa` trips the `../../` rule first. Both are true
 positives.
 
-Full chain, three windows:
+Full chain, three windows, none of them elevated:
 
 ```powershell
 # 1  stack
 .\scripts\run-stack.ps1 -NoTraffic
 
-# 2  IPS, ELEVATED
-cd IPS; $env:IPS_MODE="alert"; $env:IPS_EXTRA_PORTS="3000"
-.\.venv\Scripts\ips-sniffer.exe
+# 2  the target, then the IPS beside it
+cd CLI_lab; .\.venv\Scripts\labctl.exe up juice-shop; cd ..
+.\.venv\Scripts\python.exe IPS\tools\watch_lab.py juice-shop
 
 # 3  traffic
-cd CLI_lab; .\.venv\Scripts\labctl.exe up juice-shop
-.\.venv\Scripts\labctl.exe attack juice-shop --count 100
+cd CLI_lab; .\.venv\Scripts\labctl.exe attack juice-shop --count 100
 ```
 
-Window 2's heartbeat should stop saying `nothing seen yet`. Detections land
-in `ips_events.log`, which `soc-ingest tail` is already feeding into the
-store, so they reach the dashboard.
+`watch_lab.py` runs `ipsd` in a Linux container that shares the target's
+network, so it sees that target's traffic and nothing else. It builds the
+image from `IPS/` first, which takes minutes once and seconds after that. It
+adds what `ipsd` reports to `ips_events.log`, which `soc-ingest tail` is
+already feeding into the store, so the alerts reach the dashboard. It only
+watches: nothing is blocked.
+
+The alerts name Docker's gateway, a private address, as the source, not
+`127.0.0.1`: that is who the target sees, too.
 
 ### Making the IPS see lab traffic — `IPS_EXTRA_PORTS`
 
 **Juice Shop listens on 3000, and no signature covers port 3000.** Without
-this setting the IPS captures nothing from it and prints a perfectly normal
-summary, so the gap does not look like a failure anywhere.
-
-```powershell
-$env:IPS_EXTRA_PORTS = "3000"        # treat 3000 as HTTP
-.\.venv\Scripts\ips-sniffer.exe
-```
+this setting the IPS captures nothing from it, and the gap does not look like
+a failure anywhere. `watch_lab.py` sets it for you, for every port of the
+target that no rule covers. Set it yourself where `ipsd` runs by hand.
 
 Syntax is `PORT` or `PORT:LIKE_PORT`, comma-separated. A bare port means
 `:80`. `IPS_EXTRA_PORTS=5433:5432` would treat a non-default Postgres as
 Postgres.
 
-It aliases rather than merely widening the capture filter, because widening
-alone does nothing: `find_matches()` gates every rule on
-`dst_port in rule["ports"]`, so packets on an unlisted port are captured and
-then rejected by all 95 signatures. The alias says whose signatures apply.
-Aliasing to a port no signature covers refuses to start rather than
-capturing traffic that could never match.
+It says whose signatures apply to the port. Widening the capture alone would
+do nothing, because every rule names its ports. Aliasing to a port no
+signature covers refuses to start rather than capturing traffic that could
+never match.
 
-DVWA needs nothing — **8080 already has signature coverage.** 443 and 8443
+DVWA needs nothing: it listens on 80 in its container. 443 and 8443
 have none, because what is on the wire there is normally encrypted. If a
 target speaks plain HTTP on one of them, add it: `IPS_EXTRA_PORTS=8443:80`.
 
-## 6. Live packet capture — needs Npcap **and Administrator**
+## 6. Live packet capture
 
-Read this before the first run: in `block` mode a detection installs a real
-firewall rule, and on Windows that rule **persists across reboots**. A false
-positive on your gateway or DNS resolver takes the machine off the network
-and keeps it there.
+`ipsd` captures on Linux only. On this computer that means in Docker, beside
+a lab target: section 5, "Getting real traffic out of a target". On a server
+it is section 6c. Start in `alert` mode, which records and never blocks, and
+watch what it *would* have blocked before you let it.
 
-### Getting an elevated shell
+It prints a line every 10 seconds whether or not traffic arrived, so a quiet
+network and a dead sensor do not look the same. `IPS_HEARTBEAT_SECONDS`
+changes the interval; `0` turns it off.
 
-Npcap's installer defaults to "Restrict Npcap driver's access to
-Administrators only", so capture normally needs elevation.
-
-**An integrated terminal cannot elevate itself.** The VS Code terminal, and
-any other embedded shell, inherits the token of the process that spawned it
-— there is no way to raise it from inside. `Start-Process -Verb RunAs` there
-either does nothing visible or opens a window you never see. Use a real
-PowerShell window:
-
-```powershell
-Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-Command','cd C:\Users\daane\OneDrive\Desktop\SIEM_Proj\IPS'
+```
+[2026-12-24 12:44:02.752] [INFO] sniffing -- 1284 captured, 310 inspected, 37/s
+[2026-12-24 12:44:12.761] [INFO] sniffing -- 0 captured, 0 inspected, 0/s -- nothing seen yet
 ```
 
-PowerShell 7: swap `powershell` for `pwsh`. Accept the UAC prompt.
+If it stays at `nothing seen yet`:
 
-**Check elevation in the NEW window, not the one you launched it from.**
-`Start-Process` returns immediately and the launching shell stays
-unprivileged, so checking there reports `False` while the new window is
-perfectly fine:
-
-```powershell
-([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-```
-
-`True` means Npcap will let you capture. A filtered-token admin account
-shows `BUILTIN\Administrators` as "Group used for deny only" in
-`whoami /groups` when unelevated — that is normal, and is not a permissions
-problem.
-
-Skip `Activate.ps1` in the elevated window and call the entry point
-directly; it is the same binary, and avoids any execution-policy complaint:
-
-```powershell
-.\.venv\Scripts\ips-sniffer.exe
-```
-
-### Confirming capture works at all
-
-Before blaming the IPS, confirm scapy can capture, in the same window you
-intend to run it from:
-
-```powershell
-.\.venv\Scripts\python.exe -c "import threading,socket,time; from scapy.all import conf,sniff; n=conf.loopback_name; print('loopback:',repr(n)); threading.Thread(target=lambda: (time.sleep(2), socket.socket().connect_ex(('127.0.0.1',5100))), daemon=True).start(); p=sniff(iface=n,timeout=10); print('captured',len(p),'packets')"
-```
-
-A non-zero count means capture works from that shell. Zero, or a permission
-error, means either the shell is not elevated or Npcap lacks loopback
-support — both are install/privilege problems, not IPS bugs.
-
-`conf.loopback_name` is `\Device\NPF_Loopback` on a current Npcap. It is a
-device name, not an adapter, so it does **not** appear in
-`get_windows_if_list()` — and `Loopback Pseudo-Interface 1`, which does
-appear, cannot be captured on. Binding to that one is what made an early run
-exit instantly with zero packets and a clean-looking summary.
-
-```powershell
-# a. which interfaces exist
-#    conf.ifaces, not get_windows_if_list: scapy.all stopped exporting that
-#    name in 2.6, so the old line failed with an ImportError on any current
-#    install. conf.ifaces is the documented, cross-platform accessor and
-#    prints the description alongside the name, which is what you actually
-#    need to recognise an adapter.
-cd IPS
-.\.venv\Scripts\python.exe -c "from scapy.all import conf; conf.ifaces.show()"
-
-# b. ELEVATED prompt (see above). Alert mode first -- detects and logs,
-#    installs nothing.
-$env:IPS_MODE = "alert"
-$env:IPS_ALLOWED_IPS = "<your gateway>,<your DNS>"
-$env:IPS_INTERFACE = "Ethernet"          # whatever (a) printed
-ips-sniffer
-```
-
-`IPS_INTERFACE` defaults to `conf.loopback_name`, which is safe and is where
-the lab targets listen. Loopback is always allowlisted. `block` mode on a
-non-loopback interface refuses to start without `IPS_CONFIRM_BLOCK=1`.
-
-### When it captures nothing — `diagnose_capture.py`
-
-Run this before anything else. It generates its own loopback traffic, so it
-needs no target and no second window:
-
-```powershell
-cd IPS
-.\.venv\Scripts\python.exe tools\diagnose_capture.py --port 3000
-```
-
-It reports the resolved interface, whether the filter compiles, and then
-captures **unfiltered and filtered** over the same traffic. That comparison
-is the decisive one:
-
-| Result | Meaning |
+| Check | Why |
 |---|---|
-| An error in step 3 or 4 | That error is the answer. The capture never started. |
-| Nothing even unfiltered | The interface carries no traffic, or the shell is not elevated. |
-| Loopback packets, none on your port | The traffic never crosses this interface. A Docker or VM published port may not traverse host loopback at all — serve the port natively with `python -m http.server 3000 --bind 127.0.0.1` as a control. |
-| Unfiltered sees the port, filtered does not | The capture filter is excluding everything despite compiling. |
-
-Why this exists: `AsyncSniffer` sets `running = True` as the **first
-statement** of its capture thread, before the interface is resolved, before
-the socket is opened and before the filter is installed. If the thread then
-raises, `running` stays `True` for ever and the only record is
-`.exception`. A capture that died in its first millisecond was therefore
-indistinguishable from a quiet network — it printed heartbeats, "nothing
-seen yet", and a clean shutdown summary for as long as you left it running.
-
-The IPS now reads `.exception`, refuses to start on a filter libpcap
-rejects or a loopback adapter that cannot be captured on, and exits
-non-zero when capture never ran.
-
-### Stopping it, and knowing it is alive
-
-`Ctrl+C` works. It did not used to: `sniff()` blocks inside libpcap's native
-read loop and CPython only runs the SIGINT handler between bytecodes, so on
-a quiet interface the interrupt sat queued until a packet happened to arrive
-and return the call -- on idle loopback, never. Capture now runs on its own
-thread with the main thread waiting in Python. If you meet an older build
-that will not quit, `Ctrl+Break` (Fn+B on a laptop) or
-`Stop-Process -Name python -Force` from another shell.
-
-A heartbeat prints every 10 seconds whether or not traffic arrived:
-
-```
-[2026-12-10 12:44:02.752] [INFO] sniffing -- 1,284 packets, 37/s
-[2026-12-10 12:44:12.761] [INFO] sniffing -- 0 packets, 0/s -- nothing seen yet
-```
-
-`IPS_HEARTBEAT_SECONDS` changes the interval; `0` turns it off. It carries
-the count and rate, not just the word, because a sensor watching a quiet
-interface and a sensor that has silently died otherwise produce identical
-output -- which is how `timeout: 0` went unnoticed for so long. Queue depth
-appears when the workers fall behind.
-
-Sit in `alert` and watch what it *would* have blocked. Only then:
-
-```powershell
-$env:IPS_MODE = "block"
-$env:IPS_CONFIRM_BLOCK = "1"
-ips-sniffer
-```
-
-To see the full live chain reach the SIEM, start `run-stack.ps1 -NoTraffic`
-first so the collector is listening on 5140.
+| `ipsd` watches the right interface | `IPS_INTERFACE`; `watch_lab.py` uses the target's `eth0` |
+| A rule covers the port | "Monitoring ports" at the start lists them; add others with `IPS_EXTRA_PORTS` |
+| The target gets the traffic | `labctl attack` prints a status such as `200` for each request that arrived |
 
 ## 6b. Honeypot on a disposable VPS
 
@@ -644,8 +542,9 @@ On the VPS: `soc-selftest`, `systemctl status cowrie honeypot ipsd`,
 Cowrie and our listener cannot open a connection or fill the system disk even
 if they are taken over. In alert mode `ipsd` cannot send either: it gives up
 the right to raw sockets once its capture is open and makes that one socket
-receive-only. In block mode it has to keep the right for the firewall tools,
-so there a taken-over `ipsd` could still send forged packets.
+receive-only. In block mode it does the same, but has to keep the right to
+change the network for the firewall tools, so there a taken-over `ipsd` could
+still do harm.
 
 ### What is stored about attackers
 
@@ -674,8 +573,18 @@ reads `unknown` and the map renders an honest empty state rather than
 invented dots.
 
 ```powershell
-pip install geoip2
+.\.venv\Scripts\python.exe -m pip install geoip2
 $env:SOC_GEOIP_DB = "C:\path\to\GeoLite2-Country.mmdb"
+```
+
+Set it before starting `soc-dashboard`, which opens the file once. Under
+Compose the package is in the image and the path is already set; copy the file
+onto the store volume and restart:
+
+```bash
+chmod 644 GeoLite2-Country.mmdb      # the container is not root
+docker compose cp GeoLite2-Country.mmdb dashboard:/var/lib/soc/
+docker compose restart dashboard
 ```
 
 Download it yourself from MaxMind — it is their data under their licence and
@@ -684,26 +593,23 @@ RFC 1918 private, loopback, CGNAT) resolve to a named scope and are never
 given coordinates, so the lab range cannot end up plotted at 0,0 in the Gulf
 of Guinea.
 
-## 6c. The Rust IPS sensor (`ipsd`) — not yet run on the VPS
+## 6c. The IPS sensor (`ipsd`) — not yet run on the VPS
 
-`IPS/ipsd` is the Rust rewrite of the IPS, held to the Python sensor by
-tests (same settings, log lines and SIEM messages, and for whole packets the
-same block decisions). Unlike the Python sensor it follows connections: it
-also finds a keyword cut over two packets, and blocks an attacker who resets
-every connection (on an ordinary Ethernet interface, which the log says at
-the start if it is not one, and unless the connection was silent for 30
-seconds before). Expect it to report more in a comparison. It has been
-tested in containers and Linux network namespaces, not on the VPS yet;
-the plan's next step is to run it there in alert mode beside the Python
-sensor and compare a day of events before trusting it.
+`ipsd` follows connections: it finds a keyword cut over two packets, and
+blocks an attacker who resets every connection (on an ordinary Ethernet
+interface, which the log says at the start if it is not one, and unless the
+connection was silent for 30 seconds before). It has been tested in
+containers and Linux network namespaces, not on the VPS yet. Run it there in
+alert mode for a day before trusting it to block.
 
 ```powershell
 cd IPS\ipsd
-cargo build --release                    # replay only, builds anywhere
+cargo build --release                    # everything but live capture, builds anywhere
 cargo test --release
 cd ..
-.\ipsd\target\release\ipsd replay --pcap eval-out\attack-vectors.pcap --events -
+.\ipsd\target\release\ipsd replay --pcap demo\traffic.pcap --events -
 .\ipsd\target\release\ipsd config --dump
+'{"payload": "GET /?q=1 union select 1", "port": 80}' | .\ipsd\target\release\ipsd match
 ```
 
 On the VPS (Linux), live:
@@ -711,7 +617,7 @@ On the VPS (Linux), live:
 ```bash
 apt install libpcap0.8 nftables conntrack            # build also needs libpcap-dev
 cargo build --release --features live
-sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables \
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert \
   ./target/release/ipsd run --rules ../Configurations/rules.json
 ipsd status                # 0 working, 1 losing packets or blocks, 2 stopped or silent
 ipsd list                  # what it blocked
@@ -720,7 +626,7 @@ ipsd unblock --all         # undo
 
 To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
 (install steps at the top of the file), or the container in
-`IPS/ipsd/Dockerfile`. Both start in alert mode with the nftables backend. Set
+`IPS/ipsd/Dockerfile`. Both start in alert mode. Set
 `IPS_ALLOWED_IPS` to your own address before switching to `IPS_MODE=block`.
 
 ## 7. Read the results
@@ -732,22 +638,30 @@ To run it as a service without root use `IPS/ipsd/deploy/ipsd.service`
 ```
 
 `correlate` is the thing neither sensor can do alone: source addresses seen
-by the network sensor *and* the application log inside the same window.
+by the network sensor *and* the application log inside the same window, one
+line for each address with everything it did in the last 24 hours of data.
 
 ## 8. Clean up after a live run
 
-```powershell
-cd IPS
-ips-unblock --list              # what this IPS has blocked
-ips-unblock --all               # remove every rule it installed
-ips-unblock --all --dry-run     # print the commands only
+Where `ipsd` ran in `block` mode:
+
+```bash
+ipsd list                      # what it has blocked
+ipsd unblock --all             # remove every block it made
+ipsd unblock --all --dry-run   # only say which
 ```
 
-For `ipsd` use `ipsd list` and `ipsd unblock`: `ips-unblock` does not see its
-nftables table.
+The blocks are read back from the firewall, not from process memory, because
+they outlive the process that made them.
 
-Rules are read back from the firewall, not from process memory, because they
-outlive the process that installed them.
+The Python IPS, gone since 2026-12, could leave rules in the Windows firewall,
+and `ipsd` does not know them. In an Administrator PowerShell window, the first
+line shows them and the second removes them:
+
+```powershell
+Get-NetFirewallRule -DisplayName 'IPS Block *'
+Get-NetFirewallRule -DisplayName 'IPS Block *' | Remove-NetFirewallRule
+```
 
 ## 8b. Measuring the detection content honestly
 
@@ -830,7 +744,6 @@ web-UI commits:
 
 ```powershell
 .\.venv\Scripts\python.exe tools\bench_store.py          # BENCH_N=200000 for a bigger run
-cd IPS; .\.venv\Scripts\python.exe tools\benchmark_matcher.py
 ```
 
 ---
@@ -850,7 +763,8 @@ cd IPS; .\.venv\Scripts\python.exe tools\benchmark_matcher.py
 | `SOC_INGEST_PORT` | `5140` | collector |
 | `SOC_DASHBOARD_PORT` | `5100` | dashboard |
 | `IPS_MODE` | `alert` | `alert` or `block`; refuses anything else |
-| `IPS_INTERFACE` | loopback adapter | auto-detected per platform |
+| `IPS_INTERFACE` | `lo` | what `ipsd` captures on |
 | `IPS_ALLOWED_IPS` | — | comma-separated; loopback always included |
+| `IPS_EXTRA_PORTS` | — | ports to inspect that no rule names, section 5 |
 | `IPS_CONFIRM_BLOCK` | — | `1` to allow blocking on a live adapter |
 | `LABCTL_ACCESS_LOG` | bundled | point `watch` and the simulator at one path |

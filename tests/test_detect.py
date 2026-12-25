@@ -506,7 +506,7 @@ def test_the_wheel_ships_the_rules(tmp_path):
     # Built from a copy, so the checkout gets no build/ or egg-info litter.
     src = tmp_path / "src"
     src.mkdir()
-    for name in ("pyproject.toml", "setup.py", "LICENSE"):
+    for name in ("pyproject.toml", "setup.py"):
         shutil.copy2(root / name, src / name)
     for name in ("soc_core", "rules"):
         shutil.copytree(root / name, src / name,

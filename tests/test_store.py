@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from soc_core import taxonomy
+from soc_core.ingest import protocol, receiver
 from soc_core.mappers import ips, labctl
 from soc_core.ocsf.constants import Severity
+from soc_core.ocsf.detection_finding import build_detection_finding
 from soc_core.store import EventStore
 
 SAMPLE_IPS = Path(__file__).resolve().parents[1] / "samples" / "ips_events.log"
@@ -144,6 +146,44 @@ def test_cross_sensor_correlation(store, sample_ips_log, sample_access_log):
     assert "192.0.2.14" not in rows
 
 
+def _alert(src_ip, time_ms, source="ips", attack="sqli"):
+    from soc_core import taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    return build_detection_finding(
+        time_ms=time_ms, source=source, src_ip=src_ip, title=attack,
+        finding_uid=f"{source}-{src_ip}-{time_ms}", attack=taxonomy.BY_UID[attack])
+
+
+def test_an_address_correlates_once_however_many_minutes_it_was_seen_in(store):
+    """It used to be one row a minute, each with that minute's counts."""
+    start = 1796000000000 // 60000 * 60000
+    for minute in (0, 1, 5):
+        store.insert_many([_alert("203.0.113.7", start + minute * 60000 + n, source)
+                           for n, source in enumerate(("ips", "honeypot"))])
+    # Both sensors, but never in the same minute.
+    store.insert_many([_alert("203.0.113.8", start, "ips"),
+                       _alert("203.0.113.8", start + 120000, "honeypot")])
+    # Alone in its minute, and still part of what the address did.
+    store.insert_many([_alert("203.0.113.7", start + 600000, "ips")])
+
+    rows = store.correlate_by_source_ip()
+    assert [(r["src_ip"], r["sensors"], r["events"]) for r in rows] == [
+        ("203.0.113.7", 2, 7)]
+    assert (rows[0]["first_ms"], rows[0]["last_ms"]) == (start, start + 600000)
+    assert store.correlate_by_source_ip(since_ms=start + 300000)[0]["events"] == 3
+    assert store.correlate_by_source_ip(since_ms=start + 300001) == []
+
+    # What a threshold rule concluded from one sensor is not a second sensor.
+    store.insert_many([_alert("203.0.113.9", start, "ips"),
+                       _alert("203.0.113.9", start + 1, "correlation")])
+    assert len(store.correlate_by_source_ip()) == 1
+    store.insert_many([_alert("203.0.113.10", start + n, source)
+                       for n, source in enumerate(("ips", "honeypot"))])
+    assert len(store.correlate_by_source_ip()) == 2
+    assert len(store.correlate_by_source_ip(limit=1)) == 1
+
+
 def test_store_survives_reopen(tmp_path, sample_ips_log):
     from soc_core.store import EventStore
 
@@ -164,6 +204,7 @@ T5_INDEXES = (
     "idx_events_class",
     "idx_events_attack_matrix",
     "idx_events_correlate",
+    "idx_events_facets",
 )
 
 
@@ -239,6 +280,181 @@ def test_the_aggregates_are_index_only(tmp_path, sql, expected):
         assert expected in plan, plan
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("filters", [
+    {"source": "honeypot"}, {"since_ms": 1}, {"min_severity": 4},
+    {"alerts_only": True}, {"attack_class": "sqli"},
+    {"source": "ips", "since_ms": 1, "min_severity": 2},
+])
+def test_a_filtered_aggregate_never_reads_the_documents(store, filters):
+    """One sensor's stats took 8 s at 500,000 events: the planner took the
+    index on the filter and read the table for every other column."""
+    statements = []
+    store._conn.set_trace_callback(statements.append)
+    store.stats(**filters)
+    store.timeline(**filters)
+    store.attack_matrix(**filters)
+    store.source_totals(**filters)
+    store._conn.set_trace_callback(None)
+
+    # The list of paths is the documented exception.
+    statements = [s for s in statements if "http_path" not in s]
+    assert len(statements) >= 12
+    for sql in statements:
+        plan = " ".join(row["detail"] for row in
+                        store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "COVERING INDEX idx_events_facets" in plan, (sql, plan)
+
+
+def test_unfiltered_alert_counts_never_read_the_documents(store):
+    statements = []
+    store._conn.set_trace_callback(statements.append)
+    store.stats()
+    store._conn.set_trace_callback(None)
+    sql, = [s for s in statements if "'scans'" in s]
+    plan = " ".join(row["detail"] for row in
+                    store._conn.execute("EXPLAIN QUERY PLAN " + sql))
+    assert "COVERING INDEX" in plan, plan
+
+
+# ---------------------------------------------------------------------------
+# The overview
+# ---------------------------------------------------------------------------
+
+NOW = 1_796_000_000_000
+HOUR = 3_600_000
+
+
+def _ips_line(ago_ms, level, src_ip, attack="SQL Injection (Union Based)"):
+    at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime((NOW - ago_ms) / 1000))
+    said = "Signature match on inbound packet" if level == "ALERT" else f"Blocked IP: {src_ip}"
+    return ips.map_line(f"[{at}.000] [{level}] {said} | SRC_IP: {src_ip} | "
+                        f"ATTACK: {attack} | PORT: 80 | RESPONSE_TIME: 0.84ms")
+
+
+def test_overview_compares_the_window_with_the_one_before(store):
+    store.insert_many([
+        _ips_line(30 * HOUR, "ALERT", "192.0.2.1"),
+        _ips_line(5 * HOUR // 2, "ALERT", "192.0.2.1"),
+        _ips_line(3 * HOUR // 2, "ALERT", "192.0.2.1"),
+        _ips_line(HOUR // 2, "ALERT", "192.0.2.1"),
+        _ips_line(HOUR // 3, "ALERT", "192.0.2.2"),
+    ])
+    hour = store.overview(3600, now_ms=NOW)
+    assert hour["counts"] == {"events": 2, "high": 2, "other": 0, "scans": 0}
+    assert hour["previous"] == {"high": 1, "other": 0, "scans": 0}
+    assert [row["src_ip"] for row in hour["new_sources"]] == ["192.0.2.2"]
+    assert {row["src_ip"] for row in hour["top_sources"]} == {"192.0.2.1", "192.0.2.2"}
+
+    # 30 hours are stored: enough for a day, not for the day before it too.
+    day = store.overview(24 * 3600, now_ms=NOW)
+    assert day["previous"] is None
+    assert [row["src_ip"] for row in day["new_sources"]] == ["192.0.2.2"]
+    # Everything stored is inside the window, so nobody can be told to be new.
+    assert store.overview(7 * 86_400, now_ms=NOW)["new_sources"] is None
+    everything = store.overview(now_ms=NOW)
+    assert (everything["previous"], everything["new_sources"]) == (None, None)
+    assert everything["counts"]["high"] == 5
+
+
+def test_overview_counts_only_confirmed_blocks(store):
+    alert, block = (_ips_line(HOUR // 2, level, "192.0.2.1") for level in ("ALERT", "BLOCK"))
+    # What the IPS decided, sent before the firewall answered.
+    pushed = receiver.message_to_event({
+        "v": protocol.PROTOCOL_VERSION, "kind": protocol.KIND_IPS_DETECTION,
+        "time_ms": NOW - HOUR // 2, "src_ip": "192.0.2.2", "dst_port": 80,
+        "rule": {"name": "SQL Injection (Union Based)", "pattern": "union"},
+        "payload": "x", "blocked": True})
+    store.insert_many([alert, block, pushed])
+    store.insert_ops_many([
+        {"uid": f"f{ago}", "time_ms": NOW - ago, "source": "ips", "level": "ERROR",
+         "kind": kind, "src_ip": "192.0.2.3", "message": "Failed to block",
+         "ingested_at_ms": NOW, "raw": ""}
+        for ago, kind in ((HOUR // 2, "block_timeout"), (2 * HOUR, "block_failure"))])
+    view = store.overview(3600, now_ms=NOW)
+    assert view["ips"] == {"detected": 2, "blocked": 1, "addresses_blocked": 1, "failed": 1}
+    assert sum(b["ips_detected"] for b in view["timeline"]) == 2
+    assert sum(b["ips_blocked"] for b in view["timeline"]) == 1
+    assert store.overview(now_ms=NOW)["ips"]["failed"] == 2
+
+
+def test_overview_puts_an_event_on_the_edge_in_one_period(store):
+    """None is counted twice and none is lost between the two hours."""
+    store.insert_many([_ips_line(ago, "ALERT", ip) for ip, ago in [
+        ("192.0.2.1", HOUR), ("192.0.2.2", HOUR + 1000),
+        ("192.0.2.3", 2 * HOUR), ("192.0.2.4", 2 * HOUR + 1000)]])
+    view = store.overview(3600, now_ms=NOW)
+    assert (view["counts"]["high"], view["previous"]["high"]) == (1, 2)
+    assert [row["src_ip"] for row in view["new_sources"]] == ["192.0.2.1"]
+
+
+def test_overview_does_not_compare_with_a_period_nobody_recorded(store):
+    """Old samples in the store do not make yesterday a quiet day."""
+    store.insert_many([_ips_line(900 * HOUR, "ALERT", "192.0.2.1"),
+                       _ips_line(1000, "ALERT", "192.0.2.1")])
+    assert store.overview(3600, now_ms=NOW)["previous"] is None
+
+
+def _finding(src_ip, attack, severity, i=0, ago_ms=1000, source="honeypot"):
+    return build_detection_finding(
+        time_ms=NOW - ago_ms - 1000 * i, finding_uid=f"{src_ip}{attack}{i}",
+        title=attack, severity_id=severity, source=source, src_ip=src_ip,
+        attack=taxonomy.BY_UID[attack])
+
+
+def _harmless(src_ip, ago_ms):
+    at = time.strftime("%d/%b/%Y:%H:%M:%S +0000", time.gmtime((NOW - ago_ms) / 1000))
+    return labctl.map_line(f'{src_ip} - - [{at}] "GET / HTTP/1.1" 200 5 "-" "Mozilla/5.0"')
+
+
+def test_overview_ranks_attackers_and_leaves_the_harmless_out(store):
+    store.insert_many([
+        _ips_line(90 * HOUR, "ALERT", "192.0.2.99"),
+        _harmless("192.0.2.98", 3 * HOUR // 2), _harmless("192.0.2.50", 60_000),
+        _finding(None, "xss", 4),
+        *(_finding("192.0.2.1", "scanner", 2, i) for i in range(5)),
+        _finding("192.0.2.2", "xss", 4),
+        *(_finding("192.0.2.3", "xss", 3, i) for i in range(2)),
+        *(_finding(f"198.51.100.{i}", "scanner", 2) for i in range(12)),
+        _ips_line(5000, "BLOCK", "192.0.2.4"), _ips_line(7000, "BLOCK", "192.0.2.4")])
+    view = store.overview(3600, now_ms=NOW)
+    top = view["top_sources"]
+    assert [row["src_ip"] for row in top[:4]] == [
+        "192.0.2.4", "192.0.2.2", "192.0.2.1", "192.0.2.3"]
+    assert top[2] == {"src_ip": "192.0.2.1", "events": 5, "alerts": 5, "high": 0, "total": 16}
+    assert len(top) == 10
+    # A harmless address is no attacker, but it is new.
+    assert view["new_sources"][0]["total"] == 17
+    assert view["previous"] == {"high": 0, "other": 0, "scans": 0}
+    assert view["ips"] == {"detected": 0, "blocked": 2, "addresses_blocked": 1, "failed": 0}
+    assert view["counts"] == {"events": 24, "high": 4, "other": 2, "scans": 17}
+
+
+@pytest.mark.parametrize("window", [3600, 86_400, 7 * 86_400, 30 * 86_400, None])
+def test_overview_bars_cover_the_window_and_add_up(store, window):
+    """A quiet hour is an empty bar, and a clock that is ahead or years
+    behind neither breaks the chart nor makes it endless."""
+    empty = store.overview(window, now_ms=NOW)
+    assert empty["counts"]["events"] == 0 and empty["timeline"]
+    store.insert_many([_ips_line(-9 * HOUR, "ALERT", "192.0.2.1")])
+    assert store.overview(window, now_ms=NOW)["timeline"][-1]["high"] == 1
+    store.insert_many([_ips_line(ago, "ALERT", "192.0.2.1")
+                       for ago in (1000, HOUR // 2, 20 * HOUR, 9 * 365 * 24 * HOUR)])
+    view = store.overview(window, now_ms=NOW)
+    bars, step = view["timeline"], view["bucket_seconds"] * 1000
+    assert len(bars) <= store.MAX_CHART_BUCKETS + 2
+    assert [b["bucket_ms"] for b in bars] == [bars[0]["bucket_ms"] + i * step
+                                              for i in range(len(bars))]
+    assert bars[-1]["bucket_ms"] <= NOW < bars[-1]["bucket_ms"] + step
+    for kind in ("high", "other", "scans"):
+        assert sum(b[kind] for b in bars) == view["counts"][kind]
+
+
+def test_overview_and_stats_count_alerts_alike(store, sample_ips_log, sample_access_log):
+    _load(store, sample_ips_log, sample_access_log)
+    view, stats = store.overview(), store.stats()
+    assert view["counts"] == {"events": stats["total_events"], **stats["alert_counts"]}
 
 
 # ---------------------------------------------------------------------------
@@ -745,3 +961,57 @@ def test_a_comment_in_the_schema_cannot_invent_an_object():
         "CREATE INDEX IF NOT EXISTS idx_real ON events(id);  -- CREATE INDEX IF NOT EXISTS idx_ghost\n"
     )
     assert _declared_schema_objects(sql) == {"events", "idx_real"}
+
+
+def test_a_time_range_limits_the_health_counts_and_nothing_else(tmp_path):
+    """One of everything two hours ago, one a minute ago."""
+    from soc_core import taxonomy
+    from soc_core.ocsf.detection_finding import build_detection_finding
+
+    now_ms = int(time.time() * 1000)
+    ages = {"old": 7_200_000, "new": 60_000}
+    kinds = {"startup": "INFO", "packet_drop": "WARNING", "block_failure": "ERROR"}
+    with EventStore(str(tmp_path / "health.db")) as store:
+        store.insert_ops_many(
+            {"uid": f"{source}-{age}-{kind}", "time_ms": now_ms - ms, "source": source,
+             "level": level, "kind": kind, "src_ip": None, "message": f"{kind} {age}",
+             "ingested_at_ms": now_ms, "raw": ""}
+            for age, ms in ages.items()
+            for source, kind, level in [
+                *(("ips", kind, level) for kind, level in kinds.items()),
+                ("cowrie", "check", "INFO")])
+        store.insert_many(
+            build_detection_finding(
+                time_ms=now_ms - ms, finding_uid=age, title="login", dst_port=22,
+                source="honeypot", src_ip="203.0.113.5",
+                attack=taxonomy.BY_UID["brute_force"])
+            for age, ms in ages.items())
+
+        def health(since_ms):
+            return {h["sensor"]: h for h in store.sensor_health(since_ms=since_ms)}
+
+        whole, hour, none = health(None), health(now_ms - 3_600_000), health(now_ms + 1)
+
+    for counts, n in ((whole, 2), (hour, 1), (none, 0)):
+        ips, cowrie = counts["ips"], counts["cowrie"]
+        assert {ips[key] for key in (
+            "errors", "block_failures", "packet_drops", "restarts")} == {n}
+        assert ips["ops_events"] == 3 * n
+        assert (cowrie["events"], cowrie["alerts"]) == (n, n)
+        for sensor, entry in counts.items():
+            for key in ("status", "detail", "last_event_ms", "last_ops_ms"):
+                assert entry[key] == whole[sensor][key], (sensor, key)
+    assert whole["ips"]["status"] == "degraded"
+
+
+def test_health_names_every_loss_and_no_threshold_rule(store):
+    now_ms = int(time.time() * 1000)
+    row = {"source": "ips", "src_ip": None, "ingested_at_ms": now_ms, "raw": ""}
+    store.insert_ops_many([
+        {**row, "uid": "a", "time_ms": now_ms - 9000, "level": "WARNING",
+         "kind": "packet_drop", "message": "dropped 4"},
+        {**row, "uid": "b", "time_ms": now_ms - 1000, "level": "ERROR",
+         "kind": "block_failure", "message": "Failed to block"}])
+    store.insert_many([_finding("192.0.2.1", "scanner", 4, source="correlation")])
+    sensor, = store.sensor_health()
+    assert (sensor["status"], sensor["detail"]) == ("degraded", "Failed to block; dropped 4")

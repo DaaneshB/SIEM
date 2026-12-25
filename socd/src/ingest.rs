@@ -44,9 +44,9 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_CLIENTS: usize = 8;
 
 /// How long a client must have been silent before it may be evicted, and then
-/// only when every slot is taken. Deliberately not a plain idle timeout: a
-/// quiet sensor's first send after the server closed its socket succeeds and
-/// is lost, so an idle sensor is left alone until its slot is needed.
+/// only when every slot is taken. Deliberately not a plain idle timeout:
+/// what a sensor sends after the server's close, before it notices, is lost
+/// without an error, so an idle sensor is left alone until its slot is needed.
 pub const EVICT_IDLE: Duration = Duration::from_secs(30);
 
 /// The connected clients: a handle to shut each one down, and when it last

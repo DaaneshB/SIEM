@@ -2,8 +2,7 @@
 
     python -m soc_core.dashboard.app      # http://127.0.0.1:5100
 
-Three properties inherited deliberately from the sensors' own dashboards,
-because they were right there:
+Three properties are deliberate:
 
   * **Read-only at the HTTP surface.** Every route is a GET that observes the store. There is no
     endpoint that can start a target, install a firewall rule, or change a
@@ -65,9 +64,6 @@ What is new: it reads the *store*, not a log file. That is the whole point.
 Tailing a file caps you at one sensor and one format; querying the store means
 both sensors, arbitrary filters, and cross-sensor correlation.
 
-Port 5100, not 5000, so it can run alongside the IPS's own dashboard
-without a collision.
-
 One caveat on "read-only": every route is a GET and nothing here mutates an
 event, but opening a store is not free. It used to be much worse --
 `EventStore.__init__` replayed `schema.sql` and committed on every open, so
@@ -97,7 +93,8 @@ from typing import Any, Optional
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from soc_core import taxonomy
+from soc_core import geoip, taxonomy
+from soc_core.dashboard.summary import describe
 from soc_core.store import EventStore
 from soc_core.store.sqlite_store import SCHEMA_VERSION
 
@@ -332,6 +329,17 @@ def _int_arg(name: str, default: Optional[int] = None,
     return value
 
 
+def _window_minutes() -> Optional[int]:
+    """The `window` (minutes) the client asked for, if any."""
+    return _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
+
+
+def _since_ms() -> Optional[int]:
+    """Start of the `window` the client asked for, if any."""
+    minutes = _window_minutes()
+    return int(time.time() * 1000) - minutes * 60_000 if minutes else None
+
+
 def _filters() -> dict[str, Any]:
     """Query-string filters, shared by /api/events and /api/stats.
 
@@ -339,18 +347,13 @@ def _filters() -> dict[str, Any]:
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
     """
-    window_minutes = _int_arg("window", minimum=1, maximum=10 * 525_600)  # 10 years
-    since_ms = None
-    if window_minutes:
-        since_ms = int(time.time() * 1000) - window_minutes * 60_000
-
     return {
         "source": request.args.get("source") or None,
         "attack_class": request.args.get("attack_class") or None,
         "src_ip": request.args.get("src_ip") or None,
         "min_severity": _int_arg("min_severity", minimum=1, maximum=99),
         "alerts_only": request.args.get("alerts_only") == "1",
-        "since_ms": since_ms,
+        "since_ms": _since_ms(),
     }
 
 
@@ -406,13 +409,34 @@ def api_event(uid: str):
 
     The feed shows a summary; this is the drill-down. Returning raw OCSF
     rather than a prettified projection is intentional -- being able to point
-    at the actual schema-conformant document is the demo.
+    at the actual schema-conformant document is the demo. With `summary=1` it
+    comes with the same event in words, as `{"summary": ..., "event": ...}`.
     """
     store = _store()
     event = store.get(uid)
     if event is None:
         return jsonify({"error": "not found"}), 404
-    return jsonify(event)
+    if request.args.get("summary") != "1":
+        return jsonify(event)
+    src_ip = (event.get("src_endpoint") or {}).get("ip")
+    ips = store.ips_record(src_ip) if src_ip else None
+    return jsonify({"summary": describe(event, ips), "event": event})
+
+
+@app.route("/api/source")
+def api_source():
+    """Everything about one address, given as `src_ip`: the attacker page."""
+    src_ip = request.args.get("src_ip")
+    if not src_ip:
+        raise BadRequest("'src_ip' is required")
+    store, since_ms = _store(), _since_ms()
+    return jsonify({
+        "src_ip": src_ip,
+        "place": geoip.place_name(src_ip),
+        "stats": store.stats(src_ip=src_ip, since_ms=since_ms),
+        "ips": store.ips_record(src_ip),
+        **store.source_activity(src_ip, since_ms=since_ms),
+    })
 
 
 @app.route("/api/stats")
@@ -430,11 +454,30 @@ def api_stats():
     return jsonify(stats)
 
 
+@app.route("/api/overview")
+def api_overview():
+    """The numbers on the first page. Sensors, countries and the newest
+    alerts come from the routes the other pages use."""
+    minutes = _window_minutes()
+    return jsonify(_store().overview(minutes * 60 if minutes else None))
+
+
+@app.route("/api/geo")
+def api_geo():
+    """Events per country, for the threat map.
+
+    Its own route, not part of /api/overview: it reads every distinct source
+    address, and Overview asks for the rest more often.
+    """
+    return jsonify(geoip.by_country(_store().source_totals(**_filters())))
+
+
 @app.route("/api/correlations")
 def api_correlations():
     store = _store()
     return jsonify(store.correlate_by_source_ip(
-        window_seconds=_int_arg("window_seconds", 60, minimum=1, maximum=86_400 * 30) or 60
+        window_seconds=_int_arg("window_seconds", 60, minimum=1, maximum=86_400 * 30) or 60,
+        since_ms=_since_ms(),
     ))
 
 
@@ -447,7 +490,7 @@ def api_attack_matrix():
     either the rule set doesn't cover it or nobody has tried it yet.
     """
     store = _store()
-    observed = store.attack_matrix()
+    observed = store.attack_matrix(**_filters())
     return jsonify({
         "observed": observed,
         "taxonomy": [
@@ -470,7 +513,8 @@ def api_attack_matrix():
 def api_health():
     store = _store()
     return jsonify({
-        "sensors": store.sensor_health(stale_after_seconds=STALE_AFTER),
+        "sensors": store.sensor_health(stale_after_seconds=STALE_AFTER,
+                                       since_ms=_since_ms()),
         "recent_errors": store.ops_events(level="ERROR", limit=10),
         "stale_after_seconds": STALE_AFTER,
     })
@@ -486,13 +530,6 @@ def api_ops():
     ))
 
 
-#: Where a sensor's own dashboard lives, if it has one and it is running.
-#: labctl has none any more.
-SENSOR_DASHBOARDS = {
-    "ips": os.environ.get("SOC_IPS_DASHBOARD_URL", "http://127.0.0.1:5000/"),
-}
-
-
 @app.route("/api/filters")
 def api_filters():
     store = _store()
@@ -501,7 +538,6 @@ def api_filters():
         "attack_classes": store.distinct_values("attack_class"),
         "store_path": DB_PATH,
         "total_events": store.count(),
-        "sensor_dashboards": SENSOR_DASHBOARDS,
     })
 
 
@@ -833,7 +869,7 @@ def metrics() -> Response:
 
     **Label cardinality.** The only label is `sensor`, whose values come
     from the store's `source` column -- the sensor names configured by the
-    operator, a set of two in this deployment. Nothing attacker-controlled
+    operator, a handful in this deployment. Nothing attacker-controlled
     is a label value, and `src_ip` in particular is not: the store's whole
     purpose is to accumulate distinct source addresses, and one label per
     address is one time series per address. A scanner sweeping from a /16
@@ -868,9 +904,12 @@ def metrics() -> Response:
     events: list[tuple[dict[str, str], Any]] = []
     alerts: list[tuple[dict[str, str], Any]] = []
     errors: list[tuple[dict[str, str], Any]] = []
+    up: list[tuple[dict[str, str], Any]] = []
     for sensor in sensors:
         labels = {"sensor": sensor["sensor"]}
-        last_ms = sensor.get("last_event_ms") or sensor.get("last_ops_ms")
+        up.append((labels, int(sensor["status"] not in (
+            "down", "stale", "unreachable", "unknown"))))
+        last_ms = sensor.get("last_seen_ms")
         if last_ms:
             # Seconds, not milliseconds, and an age rather than a
             # timestamp: alerting on `age > 300` needs no clock arithmetic
@@ -882,8 +921,14 @@ def metrics() -> Response:
         errors.append((labels, sensor.get("errors") or 0))
 
     _metric(out, "soc_sensor_last_seen_age_seconds",
-            "Seconds since this sensor's newest event or operational line. "
-            "Absent for a sensor that has never reported.", "gauge", ages)
+            "Seconds since this sensor's newest event or operational line, "
+            "health checks about it included. Absent for a sensor that has "
+            "never reported.", "gauge", ages)
+    # The age alone cannot say it: the VPS goes on reporting that a sensor is
+    # dead, and each report is a fresh line.
+    _metric(out, "soc_sensor_up",
+            "1 if /api/health calls this sensor healthy, quiet or degraded; "
+            "0 if down, stale, unreachable or unknown.", "gauge", up)
     _metric(out, "soc_sensor_events_total",
             "Events in the store from this sensor.", "counter", events)
     _metric(out, "soc_sensor_alerts_total",
@@ -893,7 +938,9 @@ def metrics() -> Response:
             errors)
     # Not labelled by sensor, and named so: it is one configured threshold
     # for the whole process, exposed so an alert rule can compare an age
-    # against the same number the UI uses instead of hardcoding its own.
+    # against the same number the UI uses instead of hardcoding its own. For
+    # a sensor the VPS checks, the UI compares the age of the last check, so
+    # `soc_sensor_up == 0` is the better alert.
     _metric(out, "soc_sensor_stale_threshold_seconds",
             "Age at which this dashboard calls a sensor stale.", "gauge",
             [({}, STALE_AFTER)])

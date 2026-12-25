@@ -33,10 +33,9 @@ pub fn normalize(text: &str) -> String {
         text.to_string()
     };
 
-    let decoded = percent_decode_str(&plus_expanded)
-        .decode_utf8()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|_| plus_expanded.clone());
+    // Lossy, like Python's errors="replace". Giving up on the whole text
+    // instead let one `%ff` hide every encoded attack next to it.
+    let decoded = percent_decode_str(&plus_expanded).decode_utf8_lossy();
 
     if decoded == text {
         text.to_lowercase()
@@ -83,6 +82,12 @@ mod tests {
     #[test]
     fn survives_malformed_encoding() {
         let _ = normalize("%zz%");
+    }
+
+    #[test]
+    fn a_byte_that_is_not_utf8_does_not_hide_the_rest() {
+        assert!(normalize("%ff%3Cscript%3E").contains("\u{fffd}<script>"));
+        assert!(normalize("%3Cscript%3E%c3").contains("<script>\u{fffd}"));
     }
 
     #[test]

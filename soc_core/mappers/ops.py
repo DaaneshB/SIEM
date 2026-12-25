@@ -26,8 +26,8 @@ SOURCE = "ips"
 # WARNING line fell through both -- while this module's own docstring claims
 # "the two mappers partition the log, they don't overlap."
 #
-# That mattered because the one WARNING at the time was sniffer.py's "Packet
-# queue full - dropping packet" (ipsd now has others too). A sensor shedding
+# That mattered because the one WARNING at the time was "Packet queue full -
+# dropping packet" (ipsd now has others too). A sensor shedding
 # packets under load therefore reported status: healthy, which is the precise
 # failure this module's header says it exists to prevent -- "a SIEM that
 # can't detect a dead sensor is worse than no SIEM: it shows a reassuring
@@ -38,8 +38,7 @@ _OPS_LEVELS = frozenset({"INFO", "WARNING", "ERROR"})
 def _classify_kind(level: str, message: str) -> str:
     """Bucket an operational line into a kind the health panel can count.
 
-    Substring matching against the messages post_detection.log_event() and
-    sniffer.py actually emit. Deliberately coarse: the goal is 'is the sensor
+    Substring matching against the messages ipsd writes. Deliberately coarse: the goal is 'is the sensor
     healthy', not a full ops taxonomy, and an over-specific classifier here
     would need updating every time a log string is reworded.
     """
