@@ -28,8 +28,10 @@ import argparse
 import json
 import os
 import hashlib
+import ipaddress
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -428,6 +430,8 @@ SCAN_EXEMPT_PATHS = frozenset({
 # shape instead, which cost nothing and shrank the unscanned surface by a
 # file. Every remaining entry is a file whose subject *is* the rule.
 
+CAPTURE = "packet capture -- ships whatever was on the wire"
+
 #: Files that should never be tracked, now or in any past commit. The .db entry
 #: is not hypothetical: a soc_events.db from a test run leaked into a generated
 #: patch once already. Matched case-insensitively -- Windows will happily
@@ -452,8 +456,9 @@ FORBIDDEN_TRACKED = (
     (r"(^|/)\.(netrc|npmrc|pypirc)$", "credential file"),
     (r"(^|/)credentials\.json$", "credential file"),
     (r"(^|/)secrets?\.ya?ml$", "secret file"),
-    # A capture ships real traffic for exactly the reason a .db does.
-    (r"\.pcap(ng)?$", "packet capture -- ships whatever was on the wire"),
+    # A capture ships real traffic for exactly the reason a .db does. A
+    # made-up one is let through: see why_not_made_up.
+    (r"\.pcap(ng)?$", CAPTURE),
 )
 
 LOG_ALLOWED_PREFIX = "samples/"
@@ -1252,8 +1257,8 @@ def _all_blob_paths(repo: Path) -> dict[str, set[str]]:
     # merge commit, so a blob introduced only in a merge was invisible here.
     # Combined with rev-list reporting one path per object, that let a blob
     # that also lived at an exempt path be recorded as exempt-only.
-    raw = git("log", "--all", "--raw", "--no-renames", "-z", "--abbrev=40",
-              "--diff-merges=first-parent", "--format=%x00commit", cwd=repo)
+    raw = git("-c", "log.showRoot=true", "log", "--all", "--raw", "--no-renames",
+              "-z", "--abbrev=40", "--diff-merges=first-parent", "--format=%x00commit", cwd=repo)
     items = raw.split("\0")
     index = 0
     while index < len(items):
@@ -1571,6 +1576,113 @@ def _forbidden(rel: str) -> str | None:
     return None
 
 
+#: Addresses reserved for documentation: RFC 5737, RFC 3849, RFC 9637.
+DOCUMENTATION_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32", "3fff::/20"))
+
+
+def why_not_made_up(data: bytes) -> str | None:
+    """Why these bytes may be a capture of real traffic; None if they are not.
+
+    Every packet must be plain Ethernet and IP between documentation
+    addresses, with network card addresses no maker assigned. Other places an
+    address could be (IP options, ICMP errors, ARP, IP protocols other than
+    TCP, UDP and ping, bytes left over, pcapng) are refused. What TCP, UDP or a
+    ping *carries* is not judged: a tunnel inside UDP would pass, and so would
+    a real capture with its addresses rewritten.
+    """
+    order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(data[:4])
+    if order is None or len(data) < 24:
+        return "not a plain .pcap file"
+    if struct.unpack(order + "I", data[20:24])[0] != 1:
+        return "not Ethernet"
+    at = 24
+    number = 0
+    while at < len(data):
+        number += 1
+        if len(data) - at < 16:
+            return f"packet {number}: cut short"
+        kept, sent = struct.unpack(order + "II", data[at + 8:at + 16])
+        frame = data[at + 16:at + 16 + kept]
+        at += 16 + kept
+        if len(frame) != kept or kept != sent:
+            return f"packet {number}: cut short"
+        problem = _why_not_made_up_frame(frame)
+        if problem:
+            return f"packet {number}: {problem}"
+    return None if number else "no packets in it"
+
+
+def _why_not_made_up_frame(frame: bytes) -> str | None:
+    if len(frame) < 14 + 20:
+        return "cut short"
+    # The second-lowest bit of the first byte: "locally administered".
+    if not (frame[0] & 2 and frame[6] & 2):
+        return "a network card's own address"
+    kind, ip = frame[12:14], frame[14:]
+    if kind == b"\x08\x00" and ip[0] == 0x45:
+        length = struct.unpack("!H", ip[2:4])[0]
+        header, protocol, addresses = 20, ip[9], (ip[12:16], ip[16:20])
+        later_fragment = struct.unpack("!H", ip[6:8])[0] & 0x1FFF
+        ping, echo = 1, (0, 8)
+    elif kind == b"\x86\xdd" and ip[0] >> 4 == 6 and len(ip) >= 40:
+        length = 40 + struct.unpack("!H", ip[4:6])[0]
+        header, protocol, addresses = 40, ip[6], (ip[8:24], ip[24:40])
+        later_fragment = 0
+        if protocol == 44 and len(ip) >= 48:
+            header, protocol = 48, ip[40]
+            later_fragment = struct.unpack("!H", ip[42:44])[0] >> 3
+        ping, echo = 58, (128, 129)
+    else:
+        return "not plain IPv4 or IPv6"
+    # Ethernet pads a short frame to 60 bytes.
+    padded = length < len(ip)
+    if not header <= length <= len(ip) or (padded and len(frame) > 60) or any(ip[length:]):
+        return "bytes that belong to no packet"
+    for raw in addresses:
+        address = ipaddress.ip_address(raw)
+        if not any(address in net for net in DOCUMENTATION_NETS):
+            return f"{address} is not a documentation address"
+    if protocol == ping:
+        if later_fragment or length == header or ip[header] not in echo:
+            return "ICMP other than a ping"
+    elif protocol not in (6, 17):
+        return f"IP protocol {protocol}, which could hold other addresses"
+    return None
+
+
+def _why_refused(repo: Path, sha: str) -> str | None:
+    # A folder, a submodule or a tag can be named like a capture too.
+    try:
+        size = int(git("cat-file", "-s", sha, cwd=repo))
+    except GuardError:
+        return "not a file in this repository"
+    if size > MAX_BLOB_BYTES:
+        return "too large to check"
+    done = subprocess.run(["git", "--no-replace-objects", "cat-file", "blob", sha],
+                          cwd=str(repo), capture_output=True, env=_clean_env())
+    return "not a file" if done.returncode != 0 else why_not_made_up(done.stdout)
+
+
+def _refused_captures(repo: Path, history: dict[str, set[str]]) -> dict[str, str]:
+    """path -> why, for each path that holds, in the index or in any commit, a
+    capture that may be real. What is in the index is named first."""
+    refused: dict[str, str] = {}
+    for record in git("ls-files", "-s", "-z", cwd=repo).split("\0"):
+        meta, _, path = record.partition("\t")
+        if path and path not in refused and _forbidden(path) == CAPTURE:
+            why = _why_refused(repo, meta.split()[1])
+            if why:
+                refused[path] = f"{CAPTURE} ({why})"
+    for sha, names in sorted(history.items()):
+        paths = [p for p in names if p not in refused and _forbidden(p) == CAPTURE]
+        why = _why_refused(repo, sha) if paths else None
+        if why:
+            for path in paths:
+                refused[path] = f"{CAPTURE} ({why}, in history as {sha[:12]})"
+    return refused
+
+
 def check_tracked_artefacts(repo: Path) -> Check:
     """Working tree and history both.
 
@@ -1578,16 +1690,23 @@ def check_tracked_artefacts(repo: Path) -> Check:
     is still in every clone. Applying "deleted isn't gone" to the authorship
     check but not to key material would be the wrong half.
     """
+    history = _all_blob_paths(repo)
+    refused = _refused_captures(repo, history)
+
+    def reason(rel: str) -> str | None:
+        why = _forbidden(rel)
+        return refused.get(rel) if why == CAPTURE else why
+
     findings: list[str] = []
     tracked = [path for _, path in _tracked_entries(repo)]
     for rel in tracked:
-        why = _forbidden(rel)
+        why = reason(rel)
         if why:
             findings.append(f"tracked now: {rel} -- {why}")
 
-    historical = {p for names in _all_blob_paths(repo).values() for p in names}
+    historical = {p for names in history.values() for p in names}
     for rel in sorted(historical - set(tracked)):
-        why = _forbidden(rel)
+        why = reason(rel)
         if why:
             findings.append(f"in history: {rel} -- {why} (still in every clone)")
 
