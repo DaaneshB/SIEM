@@ -14,9 +14,9 @@ Two sensors produce evidence. One collector normalises it into a shared
 schema. One store holds it. One dashboard reads it.
 
 The important property is that **the sensors do not depend on the SIEM**.
-Both run standalone, and the IPS has its own dashboard; `soc_core` is an
-optional consumer. That is why the emit path is fire-and-forget and why a dead
-collector cannot stop a sensor from inspecting traffic.
+Both run standalone; `soc_core` is an optional consumer. That is why the emit
+path is fire-and-forget and why a dead collector cannot stop a sensor from
+inspecting traffic.
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,7 @@ flowchart LR
 
     UI["Dashboard<br/>Flask 5100 + React"]
 
-    IPS -- "push: siem.emit_detection" --> RX
+    IPS -- "push: siem.rs" --> RX
     LAB -- "push: labctl watch" --> RX
     HP  -. "pull over SSH" .-> MAP
     IPS -- "ips_events.log" --> MAP
@@ -270,7 +270,7 @@ which is a different fact from one that was.
 
 | | |
 |---|---|
-| **push** | `siem.emit_detection` → NDJSON on TCP 5140 |
+| **push** | `IPS/ipsd/src/siem.rs` → NDJSON on TCP 5140 |
 | **file** | `[ALERT] Detected SQL Injection ...` appended to `ips_events.log` |
 
 Both reach `build_detection_finding` and produce the same document.

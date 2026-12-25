@@ -618,34 +618,6 @@ def test_counts_render_as_numbers_or_as_a_dash():
         assert "<" not in value and '"' not in value
 
 
-def test_sensor_link_hrefs_are_restricted_to_a_scheme_allowlist():
-    """esc() is the wrong tool for an href.
-
-    `<a href="${esc(url)}">` was the sensor-links markup. HTML-entity
-    escaping leaves `javascript:alert(1)` and `data:text/html,...`
-    completely intact -- the browser decodes the entities and then runs the
-    scheme. Only an allowlist stops that.
-    """
-    hostile = [
-        "javascript:alert(1)",
-        "JaVaScRiPt:alert(1)",
-        "  javascript:alert(1)",
-        "java\nscript:alert(1)",
-        "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
-        "vbscript:msgbox(1)",
-        "file:///etc/passwd",
-        "//evil.example/console",
-        "/\\evil.example/console",
-        HOSTILE,
-    ]
-    got = _eval(f"{json.dumps(hostile)}.map(safeUrl)")
-    for raw, out in zip(hostile, got):
-        assert out == "#", f"safeUrl({raw!r}) returned {out!r}, which still navigates"
-
-    allowed = ["http://127.0.0.1:5000/", "https://soc.example/ips/", "/legacy", "/"]
-    assert _eval(f"{json.dumps(allowed)}.map(safeUrl)") == allowed
-
-
 def test_every_interpolation_site_in_the_page_is_accounted_for():
     """A ratchet over the enumeration, not a substitute for executing it.
 
@@ -680,7 +652,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
             found.append(src[start + 2:k - 1])
             i = k
 
-    safe_calls = ("esc(", "num(", "sevClass(", "safeUrl(", "fmtTime(", "fmtDateTime(",
+    safe_calls = ("esc(", "num(", "sevClass(", "fmtTime(", "fmtDateTime(",
                   "timeLabel(", "bucketLabel(", "lagLabel(")
     # Interpolations that are safe for a reason other than escaping: each is
     # a literal chosen by the expression itself, a fragment assembled from
@@ -694,13 +666,11 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
         "feedRows.length",                               # textContent
     }
 
-    # An href is the one context where esc() is not enough, so it is pinned
-    # separately: the site, not just the helper, has to use safeUrl().
+    # An href is the one context where esc() is not enough: it leaves
+    # `javascript:` and `data:` URLs working. The page builds none from data;
+    # one that does needs a scheme allowlist.
     hrefs = re.findall(r'href="\$\{([^}]*)\}"', script)
-    assert hrefs, "no interpolated href found; has the markup moved?"
-    assert all(h.strip().startswith("safeUrl(") for h in hrefs), (
-        f"href interpolated through something other than safeUrl(): {hrefs}. "
-        f"Entity-escaping leaves javascript: and data: URLs working.")
+    assert not hrefs, f"href built from data: {hrefs}"
 
     offenders = []
     queue = interpolations(script)
@@ -716,7 +686,7 @@ def test_every_interpolation_site_in_the_page_is_accounted_for():
         offenders.append(expression)
     assert not offenders, (
         f"interpolated without an escaping helper: {offenders}. Wrap each in "
-        f"esc()/num()/sevClass()/safeUrl(), or add it to allowed_raw with the "
+        f"esc()/num()/sevClass(), or add it to allowed_raw with the "
         f"reason it is safe.")
 
 

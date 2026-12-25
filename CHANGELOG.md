@@ -57,8 +57,7 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
   The allowlist is in the kernel too, a flushed firewall is repaired within
   10 seconds, bans survive a restart, and an open connection is cut as well.
 - `ipsd` follows connections: a keyword cut over two packets or by HTTP chunk
-  sizes is found. `ipsd replay --no-reassembly` looks at single
-  packets, as the Python sensor does.
+  sizes is found.
 
 - One time range for every dashboard page (1 hour, 24 hours, 7 days, 30 days,
   all), kept in the page address. `/api/attack-matrix`, `/api/correlations`
@@ -177,6 +176,12 @@ deploy script tested end to end (in a systemd container, not yet on a VPS).
 - The honeypot page named `soc-ingest pull`, which the VPS refuses.
 
 ### Removed
+- The Python version of the IPS sensor and its Flask dashboard. `ipsd`, in Rust,
+  is the only sensor; entries that name "both sensors" are from before.
+  This dashboard no longer links to the other one, `/api/filters` has no
+  `sensor_dashboards`, and `SOC_IPS_DASHBOARD_URL` does nothing. The
+  `ips-sniffer`, `ips-simulate` and `ips-unblock` commands are gone: use
+  `IPS/tools/watch_lab.py`, `ipsd demo` and `ipsd unblock`.
 - `integration/`: old copies of the two sensors and patches against them.
 
 Fixes for the top 10 findings of the 2026-12-14 three-reviewer code review.

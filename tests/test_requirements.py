@@ -67,4 +67,4 @@ def test_requirements_cover_every_declared_dependency(project):
 def test_requirements_file_parses_into_known_names():
     # Guards the parser above: if it silently returned nothing, the coverage
     # test would pass for the wrong reason.
-    assert {"flask", "pyyaml", "scapy", "pyahocorasick", "pytest"} <= _requirements()
+    assert {"flask", "pyyaml", "scapy", "pytest"} <= _requirements()

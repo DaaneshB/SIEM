@@ -5,10 +5,8 @@ The IPS writes a human-readable line:
     [2026-07-03 12:00:00.123] [ALERT] Detected ... | SRC_IP: 192.0.2.9 |
         ATTACK: SQL Injection (Union Based) | PORT: 80 | RESPONSE_TIME: 4.10ms
 
-The regex below is intentionally the same shape as the one already living in
-the IPS's own dashboard/log_reader.py -- including the right-to-left field
-scan, because the free-text message can itself contain " | " (the startup
-banner does). Re-deriving a different parser would guarantee the two drift.
+Fields are read from right to left, because the free-text message can itself
+contain " | " (the startup banner does).
 
 This mapper is lossy by construction: the text line does not carry the
 matched pattern, the payload, or the destination IP. That loss is the
@@ -27,9 +25,9 @@ from soc_core.ocsf.detection_finding import build_detection_finding
 
 # --- timestamp normalization -------------------------------------------------
 #
-# post_detection.log_event() writes datetime.now() with no UTC offset, so the
-# IPS log is naive *local* time. The labctl access log, by contrast, carries an
-# explicit offset ("+0000") because Apache/nginx emit one.
+# ipsd writes its log's timestamps with no UTC offset, in *local* time. The
+# labctl access log, by contrast, carries an explicit offset ("+0000") because
+# Apache/nginx emit one.
 #
 # Left alone, that means the same attack recorded by both sensors lands hours
 # apart in the store, and the cross-sensor correlation silently returns nothing

@@ -146,8 +146,7 @@ native path — see `WEEK1_PLAN.md` §5.
 
 The two sensors disagree about timezone, and the disagreement is silent:
 
-- `post_detection.log_event()` writes `datetime.now()` — **naive local time**,
-  no offset.
+- `ipsd` writes its log in **local time, without an offset**.
 - Apache/nginx combined format writes an **explicit offset** (`+0000`).
 
 Left alone, the same incident lands hours apart in the store and
@@ -543,8 +542,7 @@ Week 1.
 RST arrives some round-trips later. The client checks for a dead peer before
 each send, but in the reference client (`IngestClient`), **measured, a collector restart
 costs two messages** — not one, which is what the code looks like it should do.
-The IPS sensors also wait for the next connection, and count what they do not
-send. Closing that gap needs an ack, and an ack is the coupling the protocol exists to avoid. The sensor still
+`ipsd` also waits for the next connection, and counts what it does not send. Closing that gap needs an ack, and an ack is the coupling the protocol exists to avoid. The sensor still
 writes its text log, so a restart costs the real-time copy of what was
 detected while the collector was away (with `ipsd`, up to 5 s more), never the
 forensic record.

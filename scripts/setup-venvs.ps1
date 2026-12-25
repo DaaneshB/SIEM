@@ -65,7 +65,7 @@ Write-Host "Using interpreter: $python $($pythonArgs -join ' ')" -ForegroundColo
 
 $projects = @(
     @{ Name = 'siem';    Dir = '.';       Install = @('-e', '.[dev,detect,dashboard]'); Checks = @('soc_core','yaml','flask','pytest') }
-    @{ Name = 'ips';     Dir = 'IPS';     Install = @('-e', '.[dev,dashboard]');        Checks = @('scapy','flask','pytest','ahocorasick') }
+    @{ Name = 'ips';     Dir = 'IPS';     Install = @('-e', '.[dev]');                  Checks = @('scapy','pytest') }
     @{ Name = 'cli_lab'; Dir = 'CLI_lab'; Install = @('-e', '.[dev]');                  Checks = @('labctl','yaml','pytest') }
 )
 
@@ -138,13 +138,7 @@ foreach ($p in $projects) {
     }
     Write-Host "ok" -ForegroundColor Green
 
-    # pyahocorasick is optional in the IPS -- the matcher falls back to a
-    # naive scan without it -- so a miss is a warning, never a failure.
     if ($p.Name -eq 'ips') {
-        & $vpy -c "import ahocorasick" 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "  note: pyahocorasick absent; the matcher will fall back to naive scanning" -ForegroundColor Yellow
-        }
         Write-Host "  note: live capture on this computer runs in Docker, see RUNBOOK.md, section 5" -ForegroundColor DarkGray
     }
 
@@ -193,7 +187,8 @@ Activate, then run:
              python -m soc_core.dashboard
              python tools\bench_store.py
 
-  IPS        cd IPS; .\.venv\Scripts\Activate.ps1
+  IPS        cd IPS\ipsd; cargo build --release; cd ..\..
+             cd IPS; .\.venv\Scripts\Activate.ps1
              python -m pytest -q
 
   CLI_lab    cd CLI_lab; .\.venv\Scripts\Activate.ps1

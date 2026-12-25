@@ -70,8 +70,8 @@ Agent 3 tests on fake data only. For this project that means:
 
 - **Allowed:** `samples/benign.log`, `samples/access.log`,
   `samples/ips_events.log`, anything from `tools/benign_traffic_generator.py`
-  or either repo's traffic simulator, and throwaway SQLite stores under a
-  scratch directory.
+  labctl's traffic simulator or the IPS's `demo/traffic.pcap`, and throwaway
+  SQLite stores under a scratch directory.
 - **Allowed addresses:** RFC 5737 documentation ranges only — `192.0.2.0/24`,
   `198.51.100.0/24`, `203.0.113.0/24` — plus `127.0.0.1`.
 - **Never:** real capture files, a store carrying traffic from a real network,

@@ -33,7 +33,7 @@ fi
 # name | directory | install arguments | import check
 PROJECTS=(
     "siem|.|-e .[dev,detect,dashboard]|soc_core,yaml,flask,pytest"
-    "ips|IPS|-e .[dev,dashboard]|scapy,flask,pytest,ahocorasick"
+    "ips|IPS|-e .[dev]|scapy,pytest"
     "cli_lab|CLI_lab|-e .[dev]|labctl,yaml,pytest"
 )
 
@@ -102,14 +102,6 @@ PYEOF
         continue
     fi
 
-    # pyahocorasick is optional in the IPS -- the matcher falls back to a
-    # naive scan without it -- so a miss is a warning, never a failure.
-    if [ "$name" = "ips" ]; then
-        if ! "$vpy" -c "import ahocorasick" 2>/dev/null; then
-            echo "  note: pyahocorasick absent; the matcher will fall back to naive scanning"
-        fi
-    fi
-
     if [ "$RUN_TESTS" = 1 ]; then
         echo "  running the test suite"
         (cd "$project" && IPS_SIEM_EMIT=0 "$vpy" -m pytest -q 2>&1 | tail -2) || failed=1
@@ -133,7 +125,8 @@ Activate, then run:
              python -m soc_core.dashboard
              python tools/bench_store.py
 
-  IPS        cd IPS && source .venv/bin/activate
+  IPS        (cd IPS/ipsd && cargo build --release)
+             cd IPS && source .venv/bin/activate
              python -m pytest -q
 
   CLI_lab    cd CLI_lab && source .venv/bin/activate

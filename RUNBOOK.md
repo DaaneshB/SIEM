@@ -20,7 +20,8 @@ of which can execute in the environment the rest was checked in.
 | Docker Desktop | real lab targets only | `docker ps` |
 | Node 18+ | rebuilding the dashboard UI only | `node --version` |
 
-Nothing needs Administrator, except removing old firewall rules (section 8).
+Nothing needs Administrator, except removing firewall rules that the old Python
+IPS left on Windows (section 8).
 Nothing except the lab targets, and the IPS watching them, needs Docker.
 
 **If `cargo` is not recognised:** rustup adds `%USERPROFILE%\.cargo\bin` to
@@ -652,13 +653,13 @@ ipsd unblock --all --dry-run   # print the commands only
 The blocks are read back from the firewall, not from process memory, because
 they outlive the process that made them.
 
-On Windows, the older Python IPS may have left firewall rules, which survive a
-reboot. In an Administrator window:
+The Python IPS, gone since 2026-12, could leave rules in the Windows firewall,
+and `ipsd` does not know them. In an Administrator PowerShell window, the first
+line shows them and the second removes them:
 
 ```powershell
-cd IPS
-.\.venv\Scripts\ips-unblock.exe --list
-.\.venv\Scripts\ips-unblock.exe --all
+Get-NetFirewallRule -DisplayName 'IPS Block *'
+Get-NetFirewallRule -DisplayName 'IPS Block *' | Remove-NetFirewallRule
 ```
 
 ## 8b. Measuring the detection content honestly

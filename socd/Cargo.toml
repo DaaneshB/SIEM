@@ -7,8 +7,6 @@ description = "SOC platform collector: tails logs, accepts pushed events, matche
 license = "MIT"
 
 [dependencies]
-# Same algorithm as the Python IPS's PatternMatcher, so the two are comparable
-# rather than merely both "fast".
 aho-corasick = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

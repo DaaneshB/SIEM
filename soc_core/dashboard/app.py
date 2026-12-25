@@ -2,8 +2,7 @@
 
     python -m soc_core.dashboard.app      # http://127.0.0.1:5100
 
-Three properties inherited deliberately from the sensors' own dashboards,
-because they were right there:
+Three properties are deliberate:
 
   * **Read-only at the HTTP surface.** Every route is a GET that observes the store. There is no
     endpoint that can start a target, install a firewall rule, or change a
@@ -64,9 +63,6 @@ not have. Nothing here pretends otherwise.
 What is new: it reads the *store*, not a log file. That is the whole point.
 Tailing a file caps you at one sensor and one format; querying the store means
 both sensors, arbitrary filters, and cross-sensor correlation.
-
-Port 5100, not 5000, so it can run alongside the IPS's own dashboard
-without a collision.
 
 One caveat on "read-only": every route is a GET and nothing here mutates an
 event, but opening a store is not free. It used to be much worse --
@@ -534,13 +530,6 @@ def api_ops():
     ))
 
 
-#: Where a sensor's own dashboard lives, if it has one and it is running.
-#: labctl has none any more.
-SENSOR_DASHBOARDS = {
-    "ips": os.environ.get("SOC_IPS_DASHBOARD_URL", "http://127.0.0.1:5000/"),
-}
-
-
 @app.route("/api/filters")
 def api_filters():
     store = _store()
@@ -549,7 +538,6 @@ def api_filters():
         "attack_classes": store.distinct_values("attack_class"),
         "store_path": DB_PATH,
         "total_events": store.count(),
-        "sensor_dashboards": SENSOR_DASHBOARDS,
     })
 
 

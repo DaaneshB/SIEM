@@ -7,8 +7,7 @@ The schema layer that joins two independent security sensors into one SIEM.
 - **[DaaneshB/CLI_lab](https://github.com/DaaneshB/CLI_lab)** — `labctl`, a
   Docker-based vulnerable-target range with HTTP access-log telemetry.
 
-Each already has its own dashboard. Neither can answer the one question that
-matters: *is the traffic my network sensor is alerting on the same traffic my
+Neither can answer the one question that matters: *is the traffic my network sensor is alerting on the same traffic my
 application logs are seeing?*
 
 `soc_core` answers it by normalizing both into
@@ -95,7 +94,7 @@ Then activate the one you want:
 | Project | Activate | Dependencies |
 |---|---|---|
 | soc-platform (root) | `.venv\Scripts\Activate.ps1` | `-e ".[dev,detect,dashboard]"` |
-| `IPS/` | `cd IPS; .venv\Scripts\Activate.ps1` | `-r REQUIREMENTS.txt` |
+| `IPS/` (its tests and tools) | `cd IPS; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 | `CLI_lab/` | `cd CLI_lab; .venv\Scripts\Activate.ps1` | `-e ".[dev]"` |
 
 `.venv/` is gitignored in all three. Two notes worth knowing: the IPS sensor
@@ -211,8 +210,7 @@ soc-sigma thresholds --db soc_events.db          # rate-based rules
 soc-sigma falsepositives --corpus samples/benign.log
 ```
 
-The dashboard runs on **5100**, so it sits alongside the IPS's own dashboard
-(5000) rather than replacing it.
+The dashboard runs on **5100**.
 
 Against your own running systems:
 

@@ -1,13 +1,7 @@
 //! The matcher: one Aho-Corasick automaton across every rule's keywords.
 //!
-//! Same algorithm as the Python IPS's `PatternMatcher`, so a throughput
-//! comparison between them measures the language and the implementation
-//! rather than two different algorithms.
-//!
-//! The structural win over the Python side is that **one** automaton spans
-//! all rules. Python builds one automaton over all patterns too, but then
-//! re-folds the haystack per call and walks rule lists to resolve a hit;
-//! here a pattern id indexes straight back to its rule.
+//! A pattern id indexes straight back to its rule, so a hit needs no search
+//! through rule lists.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::Result;
