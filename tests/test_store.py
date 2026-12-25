@@ -327,7 +327,7 @@ HOUR = 3_600_000
 
 
 def _ips_line(ago_ms, level, src_ip, attack="SQL Injection (Union Based)"):
-    at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime((NOW - ago_ms) / 1000))
+    at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime((NOW - ago_ms) / 1000))
     said = "Signature match on inbound packet" if level == "ALERT" else f"Blocked IP: {src_ip}"
     return ips.map_line(f"[{at}.000] [{level}] {said} | SRC_IP: {src_ip} | "
                         f"ATTACK: {attack} | PORT: 80 | RESPONSE_TIME: 0.84ms")

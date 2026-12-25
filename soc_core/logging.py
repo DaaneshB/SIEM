@@ -61,7 +61,7 @@ what a log line uses when it wants to describe a whole record: it allowlists
 the fields that are safe, so a new field added to a message shape is excluded
 until someone deliberately adds it here. It is not a filter on log output --
 nothing here can stop a call site interpolating a payload directly, which is
-why tests/test_ingest_protocol.py and honeypot/tests/test_listeners.py each
+why tests/test_ingest_protocol.py and honeypot/tests/test_service_log.py each
 send a credential through the real path and assert it appears in no log line
 at DEBUG.
 """
