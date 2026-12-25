@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { clsx } from "clsx";
 import { linkTo, openView } from "@/lib/route";
 
@@ -26,7 +27,8 @@ export function Address({ ip, className, onOpen }: {
       className={clsx("font-mono underline decoration-faint/50 underline-offset-2",
                       "text-link hover:text-ink hover:decoration-ink", className)}
     >
-      {ip}
+      {/* May wrap after a colon, and never inside a number. */}
+      {ip.split(/(?<=:)/).map((part, i) => <Fragment key={i}>{part}<wbr /></Fragment>)}
     </a>
   );
 }

@@ -96,6 +96,7 @@ const OVERVIEW = (() => {
     total: IPS.length, first_ms: NOW - (i + 1) * 5_400_000,
   });
   return {
+    since_ms: timeline[0].bucket_ms,
     counts: { events: 48_213, high: sum("high"), other: sum("other"), scans: sum("scans") },
     previous: { high: 498, other: 802, scans: 1_610 },
     ips: {
@@ -148,11 +149,19 @@ const MATRIX = {
   ],
 };
 
-const CORRELATIONS = [
-  { src_ip: "192.0.2.14", sensors: 3, sources: SOURCES, attack_classes: ["brute_force", "scanner", "sql_injection"], events: 4210, alerts: 610, first_ms: NOW - 72_000_000, last_ms: NOW - 40_000 },
-  { src_ip: "198.51.100.23", sensors: 2, sources: ["honeypot", "ips"], attack_classes: ["network_discovery", "credential_access"], events: 1890, alerts: 240, first_ms: NOW - 50_000_000, last_ms: NOW - 180_000 },
-  { src_ip: "203.0.113.5", sensors: 2, sources: ["ips", "labctl"], attack_classes: ["path_traversal"], events: 740, alerts: 96, first_ms: NOW - 20_000_000, last_ms: NOW - 900_000 },
-];
+const ATTACKERS = IPS.map((ip, i) => {
+  const activity = Array.from({ length: 24 }, (_, bar) => {
+    const alerts = Math.max(0, Math.round(9 * Math.sin((bar + i * 5) / (2 + (i % 3)))));
+    return { alerts, high: alerts > 6 && i < 7 ? 2 : 0 };
+  });
+  return {
+    src_ip: ip, sources: SOURCES.slice(0, Math.max(1, 3 - i)),
+    place: ["China", "Russia", "United States", "Brazil", "Private use"][i % 5],
+    events: 5_200 - i * 540, alerts: 410 - i * 44, high: Math.max(0, 92 - i * 14), activity,
+    last_ms: NOW - ((i * 5) % 8) * 1_900_000 - 40_000,
+    last_block_ms: i % 3 === 0 ? NOW - (i + 1) * 3_100_000 : null,
+  };
+});
 
 const HEALTH = {
   sensors: [
@@ -204,6 +213,12 @@ export function installMocks(): void {
       const srcIp = path.searchParams.get("src_ip");
       const minutes = Number(path.searchParams.get("window") ?? 0);
       let list = EVENTS;
+      const port = path.searchParams.get("dst_port");
+      const since = Number(path.searchParams.get("since_ms") ?? 0);
+      const until = Number(path.searchParams.get("until_ms") ?? Infinity);
+      list = list.filter((r) => r.time_ms >= since && r.time_ms <= until);
+      if (port) list = list.filter((r) => r.dst_port === Number(port));
+      if (path.searchParams.get("blocks_only") === "1") list = list.filter((r) => r.blocked);
       if (minutes) list = list.filter((r) => r.time_ms >= NOW - minutes * 60_000);
       if (path.searchParams.get("alerts_only") === "1") list = list.filter((r) => r.is_alert);
       if (source) list = list.filter((r) => r.source === source);
@@ -248,14 +263,21 @@ export function installMocks(): void {
         };
       });
       return json({
-        src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
+        since_ms: 0, src_ip: path.searchParams.get("src_ip"), place: "Documentation (TEST-NET-1)",
         first_ms: NOW - 9 * 86_400_000, last_ms: NOW - 12_000,
         ips: { events: 410, last_block_ms: NOW - 600_000, last_decision_ms: NOW - 600_000 },
         stats: STATS, bucket_seconds: step / 1000, sensors,
       });
     }
     if (path.pathname === "/api/attack-matrix") return json(MATRIX);
-    if (path.pathname === "/api/correlations") return json(CORRELATIONS);
+    if (path.pathname === "/api/attackers") {
+      const sort = path.searchParams.get("sort");
+      const rank = (a: (typeof ATTACKERS)[number]) =>
+        sort === "last" ? a.last_ms : sort === "high" ? a.high : a.sources.length;
+      return json({
+        total: ATTACKERS.length, several: 2, attackers: [...ATTACKERS].sort((a, b) => rank(b) - rank(a)),
+      });
+    }
     if (path.pathname === "/api/health") return json(HEALTH);
     if (path.pathname === "/api/filters") return json(FILTERS);
     if (path.pathname === "/api/ops") return json([]);
@@ -265,6 +287,7 @@ export function installMocks(): void {
   // A stub that emits rather than erroring: a preview with a dead stream
   // would exercise the reconnect path instead of the feed layout.
   class MockEventSource {
+    onopen: (() => void) | null = null;
     onmessage: ((e: MessageEvent) => void) | null = null;
     onerror: ((e: Event) => void) | null = null;
     private timer: number;
@@ -278,6 +301,7 @@ export function installMocks(): void {
         }));
       }, 1800);
     }
+    addEventListener() {}
     close() { window.clearInterval(this.timer); }
   }
   (window as unknown as { EventSource: unknown }).EventSource = MockEventSource;

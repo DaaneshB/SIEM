@@ -1,10 +1,11 @@
-import { Dispatch, ReactNode, SetStateAction, useState } from "react";
+import { Dispatch, KeyboardEvent, MouseEvent, ReactNode, SetStateAction, useRef, useState } from "react";
 import { clsx } from "clsx";
 import { TriangleAlert } from "lucide-react";
 import {
   Area, Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { api, EventRow, GeoTotals, OverviewData, SensorHealth, SourceRow } from "@/lib/api";
+import { openBar } from "@/lib/events";
 import { compact, count, dateTimeOf, sinceOf } from "@/lib/format";
 import { movementAllowed, useEntrance } from "@/lib/motion";
 import { linkTo, Range, useRoute } from "@/lib/route";
@@ -49,10 +50,9 @@ export function Overview() {
         <Card title="Intrusion prevention" className="md:max-xl:col-span-2">
           <State {...state}>{data && <Ips data={data} phrase={range.phrase} />}</State>
         </Card>
-        <Card title="Top attackers" action={
-          <span className="text-xxs text-muted">{by === "high" ? "High and critical alerts" : "Alerts"}</span>
-        }>
+        <Card title="Top attackers" action={<More href={linkTo("attackers")}>All attackers</More>}>
           <State {...state} empty={attackers.length === 0} emptyText={`No address caused an alert ${range.phrase}`}>
+            <p className="text-xxs text-muted -mt-2 mb-3">By {by === "high" ? "high and critical alerts" : "alerts"}</p>
             <div className="flex flex-col gap-3.5">
               {attackers.map((s) => (
                 <BarRow key={s.src_ip} label={<Address ip={s.src_ip} />} value={s[by]}
@@ -88,7 +88,7 @@ export function Overview() {
       {/* On a phone the alerts come right after the chart, before the cards. */}
       <div className="max-md:contents grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] gap-5 items-start">
         <Card title="Newest high and critical alerts" className="max-md:order-1" action={
-          <More href={linkTo("detections", { min_severity: "4" })}>All detections</More>
+          <More href={linkTo("events")}>All alerts</More>
         }>
           <AlertTable rows={newest.data ?? []} error={newest.error}
                       loading={newest.loading && !newest.data}
@@ -199,6 +199,48 @@ function edge(bars: Bucket[], i: number, kind: number, shown: Series[]): number 
   return shown.slice(0, kind + 1).reduce((sum, s) => sum + bars[i][s.key], 0);
 }
 
+const NO_HOVER = "(hover: none)";
+
+/**
+ * Opens the events of a bar in a chart over time, with the filters that
+ * `filtersFor` gives, if any: by a click, or by the arrow keys and Enter. On a
+ * touch screen the first tap only shows the numbers, and a second one on the
+ * same bar opens it.
+ */
+function useBars(data: OverviewData, filtersFor: (bar: Bucket) => Record<string, string> | false) {
+  const at = useRef<number>();
+  const open = (index: number | undefined) => {
+    const bar = index === undefined ? undefined : data.timeline[index];
+    const filters = bar && filtersFor(bar);
+    if (!bar || !filters) return;
+    openBar({ from: bar.bucket_ms, seconds: data.bucket_seconds, last: index === data.timeline.length - 1 },
+            data.since_ms, filters);
+  };
+  type At = { activeTooltipIndex?: number } | null;
+  const [tapped, setTapped] = useState<number>();
+  return {
+    // Stays after a tap. A mouse shows and hides it by itself.
+    tip: { active: tapped === undefined ? undefined : true, isAnimationActive: movementAllowed() },
+    chart: {
+      // The arrow keys. On a touch screen it would move the numbers to the
+      // first bar at every tap.
+      accessibilityLayer: !window.matchMedia(NO_HOVER).matches, className: "cursor-pointer",
+      onMouseMove: (state: At) => { at.current = state?.activeTooltipIndex; },
+      onClick: (state: At) => {
+        const index = state?.activeTooltipIndex;
+        if (tapped === index || !window.matchMedia(NO_HOVER).matches) open(index);
+        else setTapped(index);
+      },
+    },
+    frame: {
+      role: "group",
+      // A press would focus the chart, which moves the numbers to the first bar.
+      onMouseDown: (event: MouseEvent) => event.preventDefault(),
+      onKeyDown: (event: KeyboardEvent) => { if (event.key === "Enter") open(at.current); },
+    },
+  };
+}
+
 /** The chart, and beside it the numbers, which are its legend too. */
 function Attacks({ data, range, hidden, setHidden }: {
   data: OverviewData; range: Range; hidden: string[]; setHidden: Dispatch<SetStateAction<string[]>>;
@@ -214,6 +256,9 @@ function Attacks({ data, range, hidden, setHidden }: {
     ...(days < 10 && { hour: "2-digit", minute: "2-digit", hour12: false }),
   });
 
+  const { chart, frame, tip } = useBars(data, (bar) => shown.some((s) => bar[s.key] > 0) && {
+    min_severity: "1", ...(hidden.length > 0 && { kinds: shown.map((s) => s.key).join(",") }) });
+
   return (
     <Card hero>
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_230px] gap-x-8 gap-y-5">
@@ -221,11 +266,13 @@ function Attacks({ data, range, hidden, setHidden }: {
           <h2 className="sr-only lg:not-sr-only lg:mb-4 text-[18px] font-semibold">
             {range.window ? `Attacks ${range.phrase}` : "All attacks stored"}
           </h2>
-          <div className="h-56 md:h-72 lg:h-80" role="img"
+          <div {...frame} className="h-56 md:h-72 lg:h-80"
                aria-label={`Alerts ${dateTimeOf(bars[0].bucket_ms)} to now: ${data.counts.high} high or critical, `
-                 + `${data.counts.other} other, ${data.counts.scans} routine scans`}>
+                 + `${data.counts.other} other, ${data.counts.scans} routine scans. `
+                 + "Arrow keys choose a period, Enter opens it."}>
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={bars} margin={{ top: 4, right: 4, bottom: 0, left: -16 }}>
+              <ComposedChart data={bars} margin={{ top: 4, right: 4, bottom: 0, left: -16 }}
+                             {...chart}>
                 <defs>
                   {SERIES.map((s) => (
                     <linearGradient key={s.key} id={`fill-${s.key}`} x1="0" y1="0" x2="0" y2="1">
@@ -239,7 +286,7 @@ function Attacks({ data, range, hidden, setHidden }: {
                        scale="point" tick={{ fontSize: 12, fill: "rgb(var(--muted))" }} />
                 <YAxis allowDecimals={false} tickFormatter={compact} tickLine={false} axisLine={false}
                        tick={{ fontSize: 12, fill: "rgb(var(--muted))" }} />
-                <Tooltip cursor={{ stroke: "rgb(var(--muted))" }} isAnimationActive={movementAllowed()}
+                <Tooltip cursor={{ stroke: "rgb(var(--muted))" }} {...tip}
                          content={<BucketTip seconds={data.bucket_seconds} />} />
                 {/* monotoneX: a smooth line that never dips below the counts
                     it joins, so none of it is under zero. */}
@@ -298,8 +345,8 @@ function Ips({ data, phrase }: { data: OverviewData; phrase: string }) {
   return (
     <State empty={!detected && !blocked && !failed} emptyText={`The IPS detected and blocked nothing ${phrase}`}>
       <div className="flex flex-col gap-4">
-        <IpsRow data={data} field="ips_detected" label="detected" total={detected} color="rgb(var(--accent))" />
-        <IpsRow data={data} field="ips_blocked" label="blocked" total={blocked} color="rgb(var(--ok))"
+        <IpsRow data={data} field="ips_detected" filters={{ source: "ips", min_severity: "1" }} label="detected" total={detected} color="rgb(var(--accent))" />
+        <IpsRow data={data} field="ips_blocked" filters={{ tab: "all", source: "ips", blocks_only: "1" }} label="blocked" total={blocked} color="rgb(var(--ok))"
                 note={blocked > 0 ? `${count(addresses)} ${addresses === 1 ? "address" : "addresses"}` : undefined} />
       </div>
       {failed > 0 && (
@@ -314,10 +361,11 @@ function Ips({ data, phrase }: { data: OverviewData; phrase: string }) {
   );
 }
 
-function IpsRow({ data, field, label, total, note, color }: {
-  data: OverviewData; field: "ips_detected" | "ips_blocked"; label: string; total: number;
+function IpsRow({ data, field, filters, label, total, note, color }: {
+  data: OverviewData; filters: Record<string, string>; field: "ips_detected" | "ips_blocked"; label: string; total: number;
   note?: string; color: string;
 }) {
+  const { chart, frame, tip } = useBars(data, (bar) => bar[field] > 0 && filters);
   return (
     <div>
       <p className="flex items-baseline gap-2 mb-2">
@@ -325,11 +373,13 @@ function IpsRow({ data, field, label, total, note, color }: {
         <span className="text-[14px] text-muted">{label}</span>
         {note && <span className="ml-auto text-xxs text-muted">{note}</span>}
       </p>
-      <div className="h-11 border-b border-line" role="img" aria-label={`${total} ${label}, over time`}>
+      <div {...frame} className="h-11 border-b border-line"
+           aria-label={`${total} ${label}, over time. Arrow keys choose a period, Enter opens it.`}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data.timeline} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}
+                    {...chart}
                     barCategoryGap={data.timeline.length > 60 ? 0 : 1}>
-            <Tooltip cursor={{ fill: "rgb(var(--raised))" }} isAnimationActive={movementAllowed()} content={<BucketTip seconds={data.bucket_seconds} />}
+            <Tooltip cursor={{ fill: "rgb(var(--raised))" }} {...tip} content={<BucketTip seconds={data.bucket_seconds} />}
                      wrapperStyle={{ zIndex: 5 }} />
             <Bar dataKey={field} name={label} fill={color} maxBarSize={24} minPointSize={0}
                  radius={data.timeline.length > 60 ? 0 : [3, 3, 0, 0]} isAnimationActive={false} />
@@ -354,10 +404,11 @@ function BucketTip({ active, payload, seconds }: {
       <p className="text-muted mb-1">{short(from)} to {short(from + seconds * 1000)}</p>
       {kinds.map((p) => (
         <p key={p.name} className="flex items-center gap-1.5 tabular-nums">
-          <span className="w-2 h-2 rounded-sm" style={{ background: p.color }} />
+          <span className="w-2 h-2 rounded-sm" style={{ background: SERIES.find((s) => s.label === p.name)?.color ?? p.color }} />
           {p.name}<span className="ml-auto pl-3 font-medium">{p.value.toLocaleString()}</span>
         </p>
       ))}
+      {kinds.some((p) => p.value > 0) && <p className="text-muted mt-1">{window.matchMedia(NO_HOVER).matches ? "Tap again" : "Click"} to see them</p>}
     </div>
   );
 }
@@ -377,7 +428,7 @@ function NewSources({ rows }: { rows: SourceRow[] }) {
         {shown.map((s) => (
           <li key={s.src_ip} className="flex items-start justify-between gap-3 py-2.5 border-t border-line first:border-t-0">
             <div className="min-w-0">
-              <Address ip={s.src_ip} className="text-[13px] break-all" />
+              <Address ip={s.src_ip} className="text-[13px]" />
               <p className="text-xxs text-muted mt-0.5">
                 {s.alerts === 0 ? "No alert" : `${count(s.alerts)} ${s.alerts === 1 ? "alert" : "alerts"}`}
                 {s.high > 0 && `, ${count(s.high)} high`}

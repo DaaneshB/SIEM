@@ -2,6 +2,7 @@ import { ReactNode } from "react";
 import { clsx } from "clsx";
 import { Lock } from "lucide-react";
 import { api, EventRow, SensorActivity, SourceProfile } from "@/lib/api";
+import { openBar } from "@/lib/events";
 import { compact, count, dateTimeOf, titleOf, whenOf } from "@/lib/format";
 import { linkTo, useRoute } from "@/lib/route";
 import { sensorLabel, sensorStyle } from "@/lib/sensors";
@@ -81,7 +82,7 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
 
           <Card title="What each sensor saw">
             <State empty={data.sensors.length === 0}>
-              <Timeline sensors={data.sensors} bucketMs={data.bucket_seconds * 1000} />
+              <Timeline ip={ip} since={data.since_ms} sensors={data.sensors} bucketMs={data.bucket_seconds * 1000} />
             </State>
           </Card>
 
@@ -90,8 +91,10 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
               <State empty={classes.length === 0} emptyText={`No attack recognised ${phrase}`}>
                 <div className="flex flex-col gap-3.5">
                   {classes.map(([name, n]) => (
-                    <BarRow key={name} label={titleOf(name)} value={n} max={classes[0][1]}
-                            suffix={count(n)} tone="bg-accent" />
+                    <BarRow key={name} value={n} max={classes[0][1]}
+                            suffix={count(n)} tone="bg-accent" label={
+                              <Behind filters={{ src_ip: ip, attack_class: name }}>{titleOf(name)}</Behind>
+                            } />
                   ))}
                 </div>
               </State>
@@ -101,7 +104,9 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
                 <Table head={["Port", "Events", "Alerts"]}>
                   {data.stats.top_ports.map((p) => (
                     <tr key={p.port}>
-                      <td className="td tabular-nums">{p.port}</td>
+                      <td className="td tabular-nums">
+                        <Behind filters={{ src_ip: ip, dst_port: String(p.port) }}>{p.port}</Behind>
+                      </td>
                       <td className="td tabular-nums">{compact(p.events)}</td>
                       <td className="td tabular-nums">{compact(p.alerts)}</td>
                     </tr>
@@ -124,8 +129,8 @@ function Profile({ ip, phrase }: { ip: string; phrase: string }) {
           </div>
 
           <Card title="Newest events" action={
-            <a href={linkTo("explorer", { src_ip: ip })} className="text-[13px] text-link hover:underline">
-              Open in the event explorer
+            <a href={linkTo("events", { tab: "all", src_ip: ip })} className="text-[13px] text-link hover:underline max-md:py-3 max-md:-my-3">
+              All its events
             </a>
           }>
             <AlertTable hideAddress rows={events.data ?? []} error={events.error}
@@ -155,6 +160,12 @@ function IpsBadge({ ips }: { ips: SourceProfile["ips"] }) {
   return <span className="pill bg-raised text-muted text-[14px] px-3.5 py-2 whitespace-normal">{said}</span>;
 }
 
+/** A name in a list or a chart that opens the events it counts. */
+function Behind({ filters, children }: { filters: Record<string, string>; children: ReactNode }) {
+  return <a href={linkTo("events", { tab: "all", ...filters })} title="See these events"
+            className="inline-block max-md:min-w-[44px] max-md:py-3 max-md:-my-3 hover:underline">{children}</a>;
+}
+
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
@@ -171,7 +182,9 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
  * and on a 30-day axis that is one line. Height is the square root of the
  * count, on one scale for all rows, or one loud sensor would flatten the rest.
  */
-function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: number }) {
+function Timeline({ ip, since, sensors, bucketMs }: {
+  ip: string; since: number; sensors: SensorActivity[]; bucketMs: number;
+}) {
   const buckets = sensors.flatMap((s) => s.timeline);
   const from = Math.min(...buckets.map((b) => b.bucket_ms));
   const to = Math.max(...buckets.map((b) => b.bucket_ms)) + bucketMs;
@@ -183,25 +196,37 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
       {sensors.map(({ sensor, timeline, events, alerts, high, blocked }) => (
         <div key={sensor} className="flex flex-col gap-1 md:flex-row md:items-end md:gap-4">
           <div className="flex items-baseline gap-2 md:w-36 md:flex-col md:gap-1 shrink-0">
-            <span className={`pill ${sensorStyle(sensor).pill}`}>{sensorLabel(sensor)}</span>
+            <Behind filters={{ src_ip: ip, source: sensor }}>
+              <span className={`pill ${sensorStyle(sensor).pill}`}>{sensorLabel(sensor)}</span>
+            </Behind>
             <span className="text-xxs text-faint tabular-nums">
               {compact(events)} {events === 1 ? "event" : "events"}
               {high > 0 && `, ${compact(high)} high`}{blocked > 0 && `, ${compact(blocked)} blocked`}
             </span>
           </div>
           <div
-            role="img"
+            role="group"
+            onKeyDown={(event) => {
+              const bar = document.activeElement;
+              const next = event.key === "ArrowRight" ? bar?.nextElementSibling
+                : event.key === "ArrowLeft" ? bar?.previousElementSibling : null;
+              if (next instanceof HTMLElement) { event.preventDefault(); next.focus(); }
+            }}
             aria-label={`${sensorLabel(sensor)}: ${events} events, ${alerts} alerts, ${high} high or critical, `
               + `${blocked} blocked, ${dateTimeOf(timeline[0].bucket_ms)} to `
               + dateTimeOf(timeline[timeline.length - 1].bucket_ms + bucketMs)}
             className="relative h-14 md:flex-1 border-b border-line"
           >
-            {timeline.map((b) => (
-              <div
+            {timeline.map((b, i) => (
+              // One stop for the Tab key, and the arrow keys from there.
+              <button
+                type="button" tabIndex={i === 0 ? 0 : -1}
                 key={b.bucket_ms}
                 title={`${dateTimeOf(b.bucket_ms)}: ${b.events} events, ${b.alerts} alerts, `
-                  + `${b.high} high or critical, ${b.blocked} blocked`}
-                className="absolute bottom-0 min-w-[3px] flex flex-col items-center"
+                  + `${b.high} high or critical, ${b.blocked} blocked. Open them`}
+                onClick={() => openBar({ from: b.bucket_ms, seconds: bucketMs / 1000 }, since,
+                                       { tab: "all", src_ip: ip, source: sensor })}
+                className="absolute bottom-0 min-w-[3px] flex flex-col items-center cursor-pointer hover:opacity-70"
                 style={{
                   left: `min(${(100 * (b.bucket_ms - from)) / (to - from)}%, 100% - 3px)`,
                   width: `${(100 * bucketMs) / (to - from)}%`,
@@ -215,7 +240,7 @@ function Timeline({ sensors, bucketMs }: { sensors: SensorActivity[]; bucketMs: 
                                     : b.scans > 0 ? "bg-scan" : "bg-faint")}
                   style={{ height: 4 + 40 * Math.sqrt(b.events / most) }}
                 />
-              </div>
+              </button>
             ))}
           </div>
         </div>

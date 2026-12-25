@@ -1095,3 +1095,65 @@ def test_health_names_every_loss_and_no_threshold_rule(store):
     store.insert_many([_finding("192.0.2.1", "scanner", 4, source="correlation")])
     sensor, = store.sensor_health()
     assert (sensor["status"], sensor["detail"]) == ("degraded", "Failed to block; dropped 4")
+
+
+# --------------------------------------------------------------------------
+# The Attackers page, and the events behind a bar of a chart
+# --------------------------------------------------------------------------
+
+def test_attackers_lists_who_caused_an_alert_and_when(store):
+    now = int(time.time() * 1000)
+    hour = 3_600_000
+    store.insert_many([
+        _alert("192.0.2.1", now - hour, "ips"), _alert("192.0.2.1", now - 1, "honeypot"),
+        _alert("192.0.2.2", now - 3 * hour, "ips"), _alert("192.0.2.2", now - 2 * hour, "ips"),
+        _alert("192.0.2.2", now + hour, "ips"),              # a clock that is ahead
+        _alert("192.0.2.2", now - hour, "correlation"),      # an alert, not a sensor
+        {**_alert("192.0.2.3", now - 5, "labctl"), "is_alert": False},
+        _alert("192.0.2.4", now - 30 * hour, "ips"),
+    ])
+    found = store.attackers(since_ms=now - 24 * hour, now_ms=now)
+    assert (found["total"], found["several"]) == (2, 1)
+    first, second = found["attackers"]
+    assert (first["src_ip"], first["sources"]) == ("192.0.2.1", ["honeypot", "ips"])
+    assert (second["sources"], second["events"], second["alerts"]) == (["ips"], 4, 4)
+    for row in found["attackers"]:
+        assert len(row["activity"]) == store.ACTIVITY_BARS
+        assert sum(bar["alerts"] for bar in row["activity"]) == row["alerts"]
+        assert sum(bar["high"] for bar in row["activity"]) == row["high"]
+    assert second["activity"][-1]["alerts"] == 1
+
+    def order(sort):
+        return [r["src_ip"] for r in store.attackers(now - 24 * hour, sort)["attackers"]]
+    assert order("last") == ["192.0.2.2", "192.0.2.1"]
+    assert order("high") == ["192.0.2.2", "192.0.2.1"]
+    # The same numbers as on Overview.
+    top = {r["src_ip"]: r["alerts"] for r in store.overview(24 * 3600, now_ms=now)["top_sources"]}
+    assert top == {r["src_ip"]: r["alerts"] for r in found["attackers"]}
+    # Everything stored, and still the real totals when the list is cut.
+    everything = store.attackers(limit=1)
+    assert (everything["total"], len(everything["attackers"])) == (3, 1)
+
+
+def test_attackers_of_an_empty_store(store):
+    assert store.attackers()["attackers"] == []
+
+
+def test_an_attacker_shows_its_last_confirmed_block(store):
+    lines = [_ips_line(9000, "ALERT", "192.0.2.1"), _ips_line(8900, "BLOCK", "192.0.2.1"),
+             _ips_line(5000, "ALERT", "192.0.2.2")]
+    # Pushed to the collector: what the IPS decided, not what the firewall did.
+    pushed = {k: v for k, v in _ips_line(4000, "BLOCK", "192.0.2.2").items() if k != "raw_data"}
+    store.insert_many([*lines, {**pushed, "is_alert": True}])
+    blocks = {r["src_ip"]: r["last_block_ms"] for r in store.attackers()["attackers"]}
+    assert blocks == {"192.0.2.1": lines[1]["time"], "192.0.2.2": None}
+    # The same lines are what a click on the "blocked" chart lists.
+    assert [e["metadata"]["uid"] for e in store.query(blocks_only=True)] == [
+        lines[1]["metadata"]["uid"]]
+
+
+def test_a_period_includes_both_of_its_ends(store):
+    store.insert_many([_alert("192.0.2.1", at, "ips") for at in (
+        NOW - 9001, NOW - 9000, NOW - 8001, NOW - 8000)])
+    found = store.query(since_ms=NOW - 9000, until_ms=NOW - 8001)
+    assert [e["time"] for e in found] == [NOW - 8001, NOW - 9000]

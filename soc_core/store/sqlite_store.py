@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple, Optional, Union
+from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
 from soc_core import taxonomy
 from soc_core.ocsf.constants import DispositionId, Severity
@@ -223,6 +223,10 @@ def _build_where(
     alerts_only: bool = False,
     since_ms: Optional[int] = None,
     until_ms: Optional[int] = None,
+    dst_port: Optional[int] = None,
+    blocks_only: bool = False,
+    kinds: Sequence[str] = (),
+    up_to_rowid: Optional[int] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build a WHERE clause shared by query(), stats() and timeline().
 
@@ -257,6 +261,20 @@ def _build_where(
     if until_ms is not None:
         clauses.append("time_ms <= :until_ms")
         params["until_ms"] = until_ms
+    if dst_port is not None:
+        clauses.append("dst_port = :dst_port")
+        params["dst_port"] = dst_port
+    if blocks_only:
+        # The lines that say a block took effect. They are never alerts, and
+        # that much the indexes know, so only those few documents are read.
+        clauses.append(f"source = 'ips' AND is_alert = 0 AND {_BLOCK_LINE}")
+    if kinds:
+        names = [f"kind_{i}" for i in range(len(kinds))]
+        clauses.append(f"is_alert = 1 AND {_ALERT_KIND} IN ({', '.join(':' + n for n in names)})")
+        params.update(zip(names, kinds))
+    if up_to_rowid is not None:
+        clauses.append("rowid <= :up_to_rowid")
+        params["up_to_rowid"] = up_to_rowid
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
@@ -286,7 +304,8 @@ def _events(filters: dict[str, Any]) -> str:
     Not for one address, which has few rows and its own index, and not
     without a filter, where the smaller indexes are quicker.
     """
-    active = {name for name, value in filters.items() if value}
+    active = {name for name, value in filters.items()
+              if value is not None and value is not False and value != ()}
     if not active or "src_ip" in active:
         return "events"
     return "events INDEXED BY idx_events_facets"
@@ -564,14 +583,23 @@ class EventStore:
         alerts_only: bool = False,
         since_ms: Optional[int] = None,
         until_ms: Optional[int] = None,
+        dst_port: Optional[int] = None,
+        blocks_only: bool = False,
+        kinds: Sequence[str] = (),
+        up_to_rowid: Optional[int] = None,
         limit: int = 200,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """Filtered event query returning full OCSF documents, newest first."""
+        """Filtered event query returning full OCSF documents, newest first.
+
+        `up_to_rowid`, from `max_rowid()`, leaves out what was stored since:
+        without it an offset runs over a list that moves.
+        """
         where, params = _build_where(
             source=source, attack_class=attack_class, src_ip=src_ip,
             min_severity=min_severity, alerts_only=alerts_only,
-            since_ms=since_ms, until_ms=until_ms,
+            since_ms=since_ms, until_ms=until_ms, dst_port=dst_port,
+            blocks_only=blocks_only, kinds=kinds, up_to_rowid=up_to_rowid,
         )
         params.update(limit=limit, offset=offset)
         sql = (
@@ -864,7 +892,7 @@ class EventStore:
         new = None if first_ms >= since_ms else sources(
             "AND NOT EXISTS (SELECT 1 FROM events AS old "
             "WHERE old.src_ip = e.src_ip AND old.time_ms < :since) GROUP BY src_ip")
-        return {"counts": counts, "previous": previous, "ips": ips,
+        return {"since_ms": since_ms, "counts": counts, "previous": previous, "ips": ips,
                 "bucket_seconds": bucket_ms // 1000, "timeline": bars,
                 "top_sources": sources("GROUP BY src_ip HAVING SUM(is_alert) > 0"),
                 "new_sources": new}
@@ -903,6 +931,75 @@ class EventStore:
             sensor["timeline"].append({"bucket_ms": row["bucket_ms"], **bucket})
         return {"first_ms": seen["first_ms"], "last_ms": seen["last_ms"],
                 "bucket_seconds": seconds, "sensors": list(sensors.values())}
+
+    #: What `attackers` can be sorted by. Each ends in the address, so that two
+    #: calls agree on the order.
+    ATTACKER_SORTS = {
+        "sensors": "sensors DESC, high DESC, alerts DESC, last_ms DESC, src_ip",
+        "high": "high DESC, alerts DESC, last_ms DESC, src_ip",
+        "last": "last_ms DESC, src_ip",
+    }
+    #: Bars in the small chart beside each address.
+    ACTIVITY_BARS = 24
+
+    def attackers(self, since_ms: Optional[int] = None, sort: str = "sensors",
+                  limit: int = 100, now_ms: Optional[int] = None) -> dict[str, Any]:
+        """The addresses that caused an alert, and what each did over time.
+
+        `total` is how many there are, `several` how many of them more than
+        one sensor saw. A finding of the threshold rules counts as an alert,
+        as on every page, but the rules are not a sensor. `last_block_ms` is over the whole store,
+        whatever `since_ms` is.
+        """
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        if since_ms is None:
+            since_ms = self._conn.execute("SELECT MIN(time_ms) FROM events").fetchone()[0]
+        start = now_ms if since_ms is None else min(since_ms, now_ms)
+        bar_ms = max(1, -(-(now_ms + 1 - start) // self.ACTIVITY_BARS))
+        result: dict[str, Any] = {"total": 0, "several": 0, "start_ms": start,
+                                  "bar_ms": bar_ms, "attackers": []}
+        params = {"since": start, "limit": limit}
+        scope = "events INDEXED BY idx_events_facets WHERE time_ms >= :since"
+        high = f"(is_alert AND severity_id >= {int(Severity.HIGH)})"
+        sensor = "NULLIF(source, 'correlation')"
+        rows: dict[str, dict[str, Any]] = {}
+        for row in self._conn.execute(
+            f"SELECT src_ip, COUNT(DISTINCT {sensor}) AS sensors, "
+            f"GROUP_CONCAT(DISTINCT {sensor}) AS sources, COUNT(*) AS events, "
+            f"SUM(is_alert) AS alerts, SUM({high}) AS high, MAX(time_ms) AS last_ms, "
+            f"COUNT(*) OVER () AS total, "
+            f"SUM(COUNT(DISTINCT {sensor}) > 1) OVER () AS several "
+            f"FROM {scope} AND src_ip IS NOT NULL "
+            f"GROUP BY src_ip HAVING SUM(is_alert) > 0 "
+            f"ORDER BY {self.ATTACKER_SORTS[sort]} LIMIT :limit", params,
+        ):
+            result["total"], result["several"] = row["total"], row["several"]
+            rows[row["src_ip"]] = {
+                **{key: row[key] for key in ("src_ip", "events", "alerts", "high", "last_ms")},
+                "sources": sorted(filter(None, (row["sources"] or "").split(","))), "last_block_ms": None,
+                "activity": [{"alerts": 0, "high": 0} for _ in range(self.ACTIVITY_BARS)]}
+        if not rows:
+            return result
+
+        marks = ", ".join("?" * len(rows))
+        for row in self._conn.execute(
+            f"SELECT src_ip, (MIN(time_ms, ?) - ?) / ? AS bar, "
+            f"SUM(is_alert) AS alerts, SUM({high}) AS high "
+            f"FROM events INDEXED BY idx_events_facets WHERE time_ms >= ? AND is_alert = 1 "
+            f"AND src_ip IN ({marks}) GROUP BY src_ip, bar",
+            (now_ms, start, bar_ms, start, *rows),
+        ):
+            rows[row["src_ip"]]["activity"][row["bar"]] = {
+                "alerts": row["alerts"], "high": row["high"]}
+        for row in self._conn.execute(
+            f"SELECT src_ip, MAX(time_ms) AS at FROM events INDEXED BY idx_events_source_alert "
+            f"WHERE source = 'ips' AND is_alert = 0 AND src_ip IN ({marks}) AND {_BLOCK_LINE} "
+            f"GROUP BY src_ip", tuple(rows),
+        ):
+            rows[row["src_ip"]]["last_block_ms"] = row["at"]
+        result["attackers"] = list(rows.values())
+        return result
 
     def ips_record(self, src_ip: str) -> dict[str, Any]:
         """How often the IPS reported this address, when it last blocked it

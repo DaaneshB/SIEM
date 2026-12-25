@@ -4,17 +4,15 @@ import { useRoute } from "@/lib/route";
 
 // Every pane is split, Overview included. Keeping Overview eager would pull
 // recharts into the entry chunk and defeat the point: the shell is then
-// 570 kB before anything is drawn, even for someone who opens the event
-// explorer, which has no charts at all.
+// 570 kB before anything is drawn, even for someone who opens the events,
+// which have no charts at all.
 const PANES: Record<string, ComponentType> = {
   overview: lazy(() => import("@/views/Overview").then((m) => ({ default: m.Overview }))),
   map: lazy(() => import("@/views/ThreatMap").then((m) => ({ default: m.ThreatMap }))),
-  feed: lazy(() => import("@/views/LiveFeed").then((m) => ({ default: m.LiveFeed }))),
+  events: lazy(() => import("@/views/Events").then((m) => ({ default: m.Events }))),
   matrix: lazy(() => import("@/views/Matrix").then((m) => ({ default: m.Matrix }))),
-  detections: lazy(() => import("@/views/Detections").then((m) => ({ default: m.Detections }))),
-  correlation: lazy(() => import("@/views/Correlation").then((m) => ({ default: m.Correlation }))),
+  attackers: lazy(() => import("@/views/Attackers").then((m) => ({ default: m.Attackers }))),
   attacker: lazy(() => import("@/views/Attacker").then((m) => ({ default: m.Attacker }))),
-  explorer: lazy(() => import("@/views/Explorer").then((m) => ({ default: m.Explorer }))),
   sensors: lazy(() => import("@/views/Sensors").then((m) => ({ default: m.Sensors }))),
   honeypot: lazy(() => import("@/views/Honeypot").then((m) => ({ default: m.Honeypot }))),
 };

@@ -48,7 +48,7 @@ def client(tmp_path, sample_ips_log, sample_access_log, monkeypatch):
 
 ROUTES = [
     "/", "/api/filters", "/api/stats", "/api/overview", "/api/events", "/api/correlations",
-    "/api/attack-matrix", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
+    "/api/attack-matrix", "/api/attackers", "/api/geo", "/api/source?src_ip=198.51.100.23", "/api/health", "/api/ops",
     "/healthz", "/readyz", "/metrics",
 ]
 
@@ -78,10 +78,34 @@ def test_feed_and_stats_agree_on_every_filter(client):
     filtered the table and left every chart showing unfiltered totals -- with
     nothing on screen admitting the two disagreed."""
     for query in ["", "source=ips", "source=labctl&alerts_only=1",
-                  "attack_class=sqli", "src_ip=198.51.100.23"]:
+                  "attack_class=sqli", "src_ip=198.51.100.23", "dst_port=80",
+                  "blocks_only=1", "kinds=high", "kinds=other,scans"]:
         feed = client.get(f"/api/events?limit=500&{query}").get_json()
         stats = client.get(f"/api/stats?{query}").get_json()
         assert len(feed) == stats["total_events"], f"disagreement on {query!r}"
+        assert len(feed) == sum(b["total"] for b in stats["timeline"])
+
+
+def test_a_bar_of_the_chart_and_the_list_behind_it_agree(client):
+    view = client.get("/api/overview").get_json()
+    step = view["bucket_seconds"] * 1000
+    full = [bar for bar in view["timeline"][:-1] if bar["high"] or bar["other"] or bar["scans"]]
+    assert full
+    for bar in full:
+        period = f"since_ms={max(bar['bucket_ms'], view['since_ms'])}&until_ms={bar['bucket_ms'] + step - 1}"
+        for kinds in (["high"], ["other", "scans"], ["high", "other", "scans"]):
+            rows = client.get(f"/api/events?limit=500&kinds={','.join(kinds)}&{period}").get_json()
+            assert len(rows) == sum(bar[kind] for kind in kinds)
+
+
+def test_pages_do_not_move_when_events_come_in(client, sample_ips_log):
+    first = client.get("/api/events?limit=5")
+    newest = first.headers["X-Newest-Row"]
+    before = client.get("/api/events?limit=5&offset=5").get_json()
+    _ingest_more(20, sample_ips_log)
+    after = client.get(f"/api/events?limit=5&offset=5&up_to_row={newest}").get_json()
+    assert [e["uid"] for e in after] == [e["uid"] for e in before]
+    assert client.get("/api/events?limit=5&offset=5").get_json() != before
 
 
 def test_summary_shape_matches_what_the_ui_reads(client):
@@ -115,6 +139,30 @@ def test_a_blocked_alert_is_marked(client):
     summary = client.get(f"/api/event/{blocked[0]['uid']}?summary=1").get_json()["summary"]
     assert summary["blocked"]
     assert any(f["label"] == "Block log line" for f in summary["facts"])
+
+
+def test_an_exact_period_wins_over_the_window(client):
+    """What a click on a bar of a chart asks for."""
+    at = client.get("/api/events?limit=1").get_json()[0]["time_ms"]
+    exact = client.get(f"/api/events?since_ms={at}&until_ms={at}&window=1").get_json()
+    assert exact and {e["time_ms"] for e in exact} == {at}
+    assert client.get("/api/events?since_ms=yesterday").status_code == 400
+
+
+def test_events_of_one_port_and_the_blocks(client):
+    on_80 = client.get("/api/events?limit=500&dst_port=80").get_json()
+    assert on_80 and {e["dst_port"] for e in on_80} == {80}
+    blocks = client.get("/api/events?blocks_only=1").get_json()
+    assert len(blocks) == client.get("/api/overview").get_json()["ips"]["blocked"] == 2
+    assert client.get("/api/events?dst_port=70000").status_code == 400
+
+
+def test_attackers(client):
+    found = client.get("/api/attackers?sort=high").get_json()
+    high = [row["high"] for row in found["attackers"]]
+    assert high == sorted(high, reverse=True) and found["total"] == len(high)
+    assert all(row["place"] for row in found["attackers"])
+    assert client.get("/api/attackers?sort=src_ip").status_code == 400
 
 
 def test_address_search(client):
@@ -740,6 +788,8 @@ def test_the_external_script_is_pinned_by_hash():
     ("min_severity=abc", "returned UNFILTERED rows as though a filter had "
                          "been applied"),
     ("window=abc", "same"),
+    ("until_ms=abc", "same"),
+    ("kinds=high,low", "same"),
     ("offset=-9999999999999999999999", "raised OverflowError at SQLite's "
                                        "bind and escaped as a 500"),
 ])
@@ -1398,7 +1448,7 @@ def test_the_time_range_reaches_every_view(client):
             assert sensor[key] == old[key]
 
 
-@pytest.mark.parametrize("path", ["attack-matrix", "correlations", "health"])
+@pytest.mark.parametrize("path", ["attack-matrix", "attackers", "correlations", "health"])
 def test_a_bad_time_range_is_refused(client, path):
     assert client.get(f"/api/{path}?window=soon").status_code == 400
     assert client.get(f"/api/{path}?window=0").status_code == 400

@@ -96,6 +96,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from soc_core import geoip, taxonomy
 from soc_core.dashboard.summary import describe
 from soc_core.store import EventStore
+from soc_core.store.sqlite_store import ALERT_KINDS
 from soc_core.store.sqlite_store import SCHEMA_VERSION
 
 DB_PATH = os.environ.get("SOC_STORE_PATH", "soc_events.db")
@@ -346,14 +347,25 @@ def _filters() -> dict[str, Any]:
     Both endpoints must honour the same filters or the feed and the charts
     would disagree about what the user is looking at -- which is worse than
     having no filters at all.
+
+    `since_ms` and `until_ms` name an exact period, both ends included, and
+    then `window` does not count.
     """
+    since_ms = _int_arg("since_ms", minimum=0)
+    kinds = tuple(filter(None, request.args.get("kinds", "").split(",")))
+    if not set(kinds) <= set(ALERT_KINDS):
+        raise BadRequest(f"'kinds' must be some of {', '.join(ALERT_KINDS)}")
     return {
         "source": request.args.get("source") or None,
         "attack_class": request.args.get("attack_class") or None,
         "src_ip": request.args.get("src_ip") or None,
         "min_severity": _int_arg("min_severity", minimum=1, maximum=99),
         "alerts_only": request.args.get("alerts_only") == "1",
-        "since_ms": _since_ms(),
+        "since_ms": _since_ms() if since_ms is None else since_ms,
+        "until_ms": _int_arg("until_ms", minimum=0),
+        "dst_port": _int_arg("dst_port", minimum=0, maximum=65_535),
+        "blocks_only": request.args.get("blocks_only") == "1",
+        "kinds": kinds,
     }
 
 
@@ -394,14 +406,25 @@ def ui_asset(name: str) -> Response:
 
 @app.route("/api/events")
 def api_events():
-    """Filtered event feed, newest first."""
+    """Filtered event feed, newest first.
+
+    `X-Newest-Row` says where the store ended. Sent back as `up_to_row` with
+    the next `offset`, it keeps events that came in between from moving the
+    pages.
+    """
     store = _store()
+    newest = _int_arg("up_to_row", minimum=0)
+    if newest is None:
+        newest = store.max_rowid()
     events = store.query(
+        up_to_rowid=newest,
         limit=_int_arg("limit", 100, minimum=1, maximum=MAX_LIMIT) or 100,
         offset=_int_arg("offset", 0, minimum=0, maximum=2**31) or 0,
         **_filters())
-    return jsonify([
+    response = jsonify([
         {**_summarize(e), "blocked": store.block_line_for(e) is not None} for e in events])
+    response.headers["X-Newest-Row"] = str(newest)
+    return response
 
 
 @app.route("/api/event/<uid>")
@@ -444,6 +467,7 @@ def api_source():
     store, since_ms = _store(), _since_ms()
     return jsonify({
         "src_ip": src_ip,
+        "since_ms": since_ms or 0,
         "place": geoip.place_name(src_ip),
         "stats": store.stats(src_ip=src_ip, since_ms=since_ms),
         "ips": store.ips_record(src_ip),
@@ -472,6 +496,20 @@ def api_overview():
     alerts come from the routes the other pages use."""
     minutes = _window_minutes()
     return jsonify(_store().overview(minutes * 60 if minutes else None))
+
+
+@app.route("/api/attackers")
+def api_attackers():
+    """Who caused an alert, the busiest or the most widely seen first."""
+    sort = request.args.get("sort") or "sensors"
+    if sort not in EventStore.ATTACKER_SORTS:
+        raise BadRequest(f"'sort' must be one of {', '.join(EventStore.ATTACKER_SORTS)}")
+    found = _store().attackers(
+        since_ms=_since_ms(), sort=sort,
+        limit=_int_arg("limit", 100, minimum=1, maximum=500) or 100)
+    for row in found["attackers"]:
+        row["place"] = geoip.place_name(row["src_ip"])
+    return jsonify(found)
 
 
 @app.route("/api/geo")

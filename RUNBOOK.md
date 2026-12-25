@@ -119,7 +119,7 @@ Six processes, in an order that matters:
 The collector is first because the sensors push fire-and-forget: anything
 emitted before the socket binds is not sent again later. Most attacks in the
 capture come from the three addresses that labctl's simulator also uses, so
-some land on **both** sensors, which is what the correlation view exists to
+some land on **both** sensors, which is what the Attackers page exists to
 find.
 
 The IPS alerts are real detections in recorded packets
@@ -203,20 +203,18 @@ gated on a build-time flag and is absent from `npm run build` output.
 | Group | View | Reads |
 |---|---|---|
 | Monitor | Overview | `/api/overview`, `/api/health`, `/api/geo`, and `/api/events` for the newest alerts |
-| Monitor | Threat map | `/api/geo` |
-| Monitor | Live feed | `/api/stream` (SSE), seeded from `/api/events` |
-| Detect | ATT&CK matrix | `/api/attack-matrix` |
-| Detect | Detections | `/api/events`, `alerts_only=1` |
-| Investigate | Correlation | `/api/correlations` |
-| Investigate | Event explorer | `/api/events`, `/api/filters` |
+| Monitor | Events | `/api/events`, `/api/filters`, and `/api/stream` (SSE) while Live is on |
+| Investigate | Attackers | `/api/attackers` |
 | (not in the menu) | Attacker: click any address | `/api/source` and `/api/events`, `src_ip=` |
-| Operate | Sensor health | `/api/health` |
+| Monitor | Threat map | `/api/geo` |
+| Detect | ATT&CK matrix | `/api/attack-matrix` |
 | Operate | Honeypot | `/api/stats` and `/api/events`, `source=honeypot` |
+| Operate | Sensor health | `/api/health` |
 
 One time range, chosen at the top right, applies to every view: the last hour,
 24 hours (the default), 7 days, 30 days, or all time. It is part of the
-address, as in `#/detections?range=7d`, and so are the filters on Detections
-and the Event explorer, so a reload or a bookmark keeps them.
+address, as in `#/events?range=7d`, and so are the filters on Events, so a
+reload or a bookmark keeps them.
 The bundled samples are from July 2026: choose **All time** to see them. On
 Sensor health the range limits the counts; status and times are always the
 latest. On the attacker page it limits everything but First seen, Last seen and
@@ -234,6 +232,18 @@ compared with the equally long period before, if the store has it. New
 addresses are the ones with no event before the chosen range. The numbers
 renew every 10 seconds, the countries every 30. Click a name above the chart
 to hide that kind of alert.
+
+Events opens on the High and Critical alerts and stands still until
+**Refresh**. **Everything** lists what caused no alert too. **Live** adds
+events as they are stored; **Pause** holds the list still, and **Continue**
+goes on with the newest 300. A
+click on a chart opens the events of that moment, and the exact period then
+stands above the list: remove it, or choose a time range, to leave it.
+
+Attackers lists every address that caused an alert, those that several sensors
+saw first. Click Sensors, High alerts or Last seen to sort by it. At most the
+first 100 are shown. Old bookmarks to Live feed, Detections, Event explorer
+and Correlation open the page that replaced them.
 
 The threat map draws nothing without a GeoLite2 database — see
 *Geolocation* below. That is deliberate: an empty map is honest, and

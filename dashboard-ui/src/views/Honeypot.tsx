@@ -1,6 +1,5 @@
 import { api, EventRow, Stats } from "@/lib/api";
-import { movementAllowed } from "@/lib/motion";
-import { useRoute } from "@/lib/route";
+import { linkTo, useRoute } from "@/lib/route";
 import { useRangePoll } from "@/lib/usePoll";
 import { useState } from "react";
 import { BarRow, Card, State, Stat, Table } from "@/components/ui";
@@ -8,9 +7,9 @@ import { Address } from "@/components/Address";
 import { EventDrawer } from "@/components/EventDrawer";
 import { REQUEST_HEAD, RequestCells } from "@/components/RequestCells";
 import { PORT_NAMES, compact, dateTimeOf, titleOf } from "@/lib/format";
-import {
-  Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis,
-} from "recharts";
+
+/** On the Events page: whatever the honeypot saw. */
+const HERE = { tab: "all", source: "honeypot" };
 
 /**
  * Honeypot-only slice: everything here is unsolicited inbound traffic to a
@@ -31,10 +30,7 @@ export function Honeypot() {
 
   const rows = events.data ?? [];
   // Counted by the server over every event, not over the page of rows above.
-  const ports = (stats.data?.top_ports ?? []).map(({ port, events: n }) => ({
-    port, n, label: PORT_NAMES[port] ?? String(port),
-  }));
-
+  const ports = stats.data?.top_ports ?? [];
   const classes = Object.entries(stats.data?.by_attack_class ?? {})
     .sort((a, b) => b[1] - a[1]);
 
@@ -59,7 +55,7 @@ export function Honeypot() {
               <Stat label="Connections" value={compact(stats.data.total_events)} tone="ink" />
               <Stat label="High and critical" value={compact(stats.data.alert_counts.high)} tone="danger" />
               <Stat label="Other alerts" value={compact(stats.data.alert_counts.other)} />
-              <Stat label="Routine scans" value={compact(stats.data.alert_counts.scans)} tone="ink" />
+              <Stat label="Routine scans" value={compact(stats.data.alert_counts.scans)} tone="scan" />
               <Stat label="Unique sources" value={compact(stats.data.unique_sources)} tone="ink" />
               <Stat label="Last seen"
                     value={<span className="text-[15px]">{dateTimeOf(stats.data.last_event_ms)}</span>} />
@@ -68,31 +64,14 @@ export function Honeypot() {
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <Card title="Connections by port">
                 <State empty={ports.length === 0}>
-                  <div className="h-[260px]">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={ports} layout="vertical"
-                                margin={{ left: 8, right: 16, top: 4, bottom: 4 }}>
-                        <CartesianGrid horizontal={false} stroke="rgb(var(--line))" />
-                        <XAxis type="number" tick={{ fontSize: 11, fill: "rgb(var(--faint))" }}
-                               stroke="rgb(var(--line))" />
-                        <YAxis type="category" dataKey="label" width={70}
-                               tick={{ fontSize: 11, fill: "rgb(var(--muted))" }}
-                               stroke="rgb(var(--line))" />
-                        <Tooltip
-                          isAnimationActive={movementAllowed()}
-                          contentStyle={{
-                            background: "rgb(var(--surface))",
-                            border: "1px solid rgb(var(--line))",
-                            borderRadius: 10, fontSize: 12,
-                          }}
-                        />
-                        <Bar dataKey="n" radius={[0, 4, 4, 0]}>
-                          {ports.map((p) => (
-                            <Cell key={p.port} fill="rgb(var(--accent))" />
-                          ))}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
+                  <div className="flex flex-col gap-3.5">
+                    {ports.map(({ port, events: n }) => (
+                      <BarRow key={port} value={n} max={ports[0].events} suffix={compact(n)} tone="bg-accent" label={
+                        <a href={linkTo("events", { ...HERE, dst_port: String(port) })} className="hover:underline">
+                          {PORT_NAMES[port] ? `${PORT_NAMES[port]}, port ${port}` : `Port ${port}`}
+                        </a>
+                      } />
+                    ))}
                   </div>
                 </State>
               </Card>
@@ -101,9 +80,12 @@ export function Honeypot() {
                 <State empty={classes.length === 0}>
                   <div className="flex flex-col gap-3.5">
                     {classes.map(([name, n]) => (
-                      <BarRow key={name} label={titleOf(name)} value={n}
+                      <BarRow key={name} value={n} label={
+                        name === "(benign)" ? "No attack"
+                          : <a href={linkTo("events", { ...HERE, attack_class: name })} className="hover:underline">{titleOf(name)}</a>
+                      }
                               max={Math.max(1, ...classes.map(([, v]) => v))}
-                              suffix={compact(n)} />
+                              suffix={compact(n)} tone="bg-accent" />
                     ))}
                   </div>
                 </State>

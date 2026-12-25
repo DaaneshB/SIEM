@@ -81,6 +81,7 @@
   /* A payload is shown as it was sent, so `!=` stays two characters. */
   code, pre, .font-mono { font-variant-ligatures: none; }
   :focus-visible { outline: 2px solid rgb(var(--link)); outline-offset: 2px; }
+  .recharts-surface:focus:not(:focus-visible) { outline: none; }
   /* A scrollbar that does not fight the theme. */
   * { scrollbar-width: thin; scrollbar-color: rgb(var(--line)) transparent; }
   *::-webkit-scrollbar { width: 10px; height: 10px; }

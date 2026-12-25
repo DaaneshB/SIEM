@@ -1,8 +1,7 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { clsx } from "clsx";
 import {
-  Activity, Crosshair, Globe2, Grid3x3, HeartPulse, Layers, LayoutDashboard,
-  Menu, Moon, Search, Server, ShieldAlert, Sun, X,
+  Crosshair, Globe2, Grid3x3, HeartPulse, LayoutDashboard, Menu, Moon, Server, ShieldAlert, Sun, X,
 } from "lucide-react";
 import { RANGES, linkTo, openView, setRange, useRoute } from "@/lib/route";
 import { useTheme } from "@/lib/useTheme";
@@ -15,6 +14,8 @@ export interface ViewDef {
   /** Under the icon in the menu. Left out for a view that is not in it. */
   short?: string;
   icon: ReactNode;
+  /** The view in the menu that it belongs to, if it is not there itself. */
+  within?: string;
   /** Has a tab of its own on a phone. The others are under "More". */
   tab?: boolean;
 }
@@ -26,34 +27,32 @@ export interface ViewDef {
  */
 export const VIEWS: ViewDef[] = [
   { id: "overview", label: "Overview", short: "Overview", tab: true, icon: <LayoutDashboard size={20} /> },
+  { id: "events", label: "Events", short: "Events", tab: true, icon: <ShieldAlert size={20} /> },
+  { id: "attackers", label: "Attackers", short: "Attackers", tab: true, icon: <Crosshair size={20} /> },
+  { id: "attacker", label: "Attacker", within: "attackers", icon: null },
   { id: "map", label: "Threat map", short: "Map", tab: true, icon: <Globe2 size={20} /> },
-  { id: "feed", label: "Live feed", short: "Live feed", tab: true, icon: <Activity size={20} /> },
   { id: "matrix", label: "ATT&CK matrix", short: "ATT&CK", icon: <Grid3x3 size={20} /> },
-  { id: "detections", label: "Detections", short: "Detections", tab: true, icon: <ShieldAlert size={20} /> },
-  { id: "correlation", label: "Correlation", short: "Correlation", icon: <Layers size={20} /> },
-  { id: "attacker", label: "Attacker", icon: <Crosshair size={20} /> },
-  { id: "explorer", label: "Event explorer", short: "Explorer", icon: <Search size={20} /> },
-  { id: "sensors", label: "Sensor health", short: "Sensors", icon: <HeartPulse size={20} /> },
   { id: "honeypot", label: "Honeypot", short: "Honeypot", icon: <Server size={20} /> },
+  { id: "sensors", label: "Sensor health", short: "Sensors", icon: <HeartPulse size={20} /> },
 ];
 
 const MENU = VIEWS.filter((v) => v.short);
 
 /** A link, so a view can be opened in a new tab. */
 function ViewLink({ view, current, className, onOpen }: {
-  view: ViewDef; current: boolean; className: string; onOpen?: () => void;
+  view: ViewDef; current: ViewDef; className: string; onOpen?: () => void;
 }) {
   return (
     <a
       href={linkTo(view.id)}
-      aria-current={current ? "page" : undefined}
+      aria-current={current.id === view.id ? "page" : undefined}
       onClick={(event) => {
         if (event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         openView(view.id);
         onOpen?.();
       }}
-      className={clsx("rail-item", current && "rail-item-active", className)}
+      className={clsx("rail-item", (current.id === view.id || current.within === view.id) && "rail-item-active", className)}
     >
       {view.icon}
       <span>{view.short}</span>
@@ -76,7 +75,7 @@ export function Shell({ view, children }: { view: string; children: ReactNode })
            className="rail hidden md:flex flex-col items-center gap-1 shrink-0 w-[92px] m-5 mr-0 py-4 rounded-3xl overflow-y-auto">
         <ShieldAlert size={30} aria-hidden className="text-white shrink-0 mb-3 mt-1" />
         {MENU.map((v) => (
-          <ViewLink key={v.id} view={v} current={v.id === view} className="w-[78px] h-[58px] [@media(max-height:680px)]:h-12 shrink-0" />
+          <ViewLink key={v.id} view={v} current={current} className="w-[78px] h-[58px] [@media(max-height:680px)]:h-12 shrink-0" />
         ))}
       </nav>
 
@@ -94,22 +93,22 @@ export function Shell({ view, children }: { view: string; children: ReactNode })
            className="rail md:hidden fixed z-20 inset-x-3 bottom-3 flex p-1 rounded-2xl"
            style={{ marginBottom: "env(safe-area-inset-bottom)" }}>
         {MENU.filter((v) => v.tab).map((v) => (
-          <ViewLink key={v.id} view={v} current={v.id === view} className="flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]" />
+          <ViewLink key={v.id} view={v} current={current} className="flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]" />
         ))}
         <button type="button" aria-haspopup="dialog" onClick={() => setMore(true)}
-                className={clsx("rail-item flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]", !current.tab && current.short && "rail-item-active")}>
+                className={clsx("rail-item flex-1 min-w-0 h-14 text-[11px] min-[360px]:text-[12px]", !current.tab && !current.within && "rail-item-active")}>
           <Menu size={20} />
           <span>More</span>
         </button>
       </nav>
-      {more && <MoreSheet view={view} theme={theme} onClose={() => setMore(false)} />}
+      {more && <MoreSheet current={current} theme={theme} onClose={() => setMore(false)} />}
     </div>
   );
 }
 
 /** On a phone: the views without a tab, the address search and the theme. */
-function MoreSheet({ view, theme, onClose }: {
-  view: string; theme: ReturnType<typeof useTheme>; onClose: () => void;
+function MoreSheet({ current, theme, onClose }: {
+  current: ViewDef; theme: ReturnType<typeof useTheme>; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   // Closed and only then taken down, so the focus goes back where it was.
@@ -145,7 +144,7 @@ function MoreSheet({ view, theme, onClose }: {
         <AddressSearch onOpen={close} />
         <div className="rail grid grid-cols-3 gap-1 p-1.5 rounded-2xl">
           {MENU.filter((v) => !v.tab).map((v) => (
-            <ViewLink key={v.id} view={v} current={v.id === view} className="h-16" onOpen={close} />
+            <ViewLink key={v.id} view={v} current={current} className="h-16" onOpen={close} />
           ))}
         </div>
       </div>
